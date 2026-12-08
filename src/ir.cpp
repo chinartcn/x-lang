@@ -33,7 +33,12 @@ static const OpInfo INFOS[OP__COUNT] = {
     {"GET_ITER", "none"}, {"FOR_ITER", "i32"},
     {"RETURN", "none"}, {"YIELD", "none"},
     {"ASSERT", "u8"}, {"IMPORT_MODULE", "u32"}, {"IMPORT_ATTR", "u32"},
-    {"LOAD_LOCALS", "none"}, {"HALT", "none"},
+    {"LOAD_LOCALS", "none"},
+    {"TYPE_CHECK", "u32,u8"}, {"NON_NULL", "none"}, {"TYPEOF", "none"},
+    {"CHAN_SEND", "none"}, {"CHAN_RECV", "none"},
+    {"CHAN_TRY_RECV", "none"}, {"CHAN_TRY_SEND", "none"},
+    {"GO", "none"}, {"DEFER", "none"}, {"AWAIT", "none"},
+    {"HALT", "none"},
 };
 
 const OpInfo& opInfo(uint8_t op) {
@@ -76,6 +81,21 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
             d.u16a = rdU16(p);
             d.u16b = rdU16(p + 2);
             size_t off = 4;
+            for (uint16_t i = 0; i < d.u16b; i++) {
+                if (!need(off + 4)) break;
+                d.varU32.push_back(rdU32(p + off));
+                off += 4;
+            }
+            d.length = 1 + off;
+            return d;
+        }
+        case OP_GO: case OP_DEFER: {
+            // u8 isMethod, u16 npos, u16 nkw, nkw*u32
+            if (!need(5)) break;
+            d.u8a = p[0];
+            d.u16a = rdU16(p + 1);
+            d.u16b = rdU16(p + 3);
+            size_t off = 5;
             for (uint16_t i = 0; i < d.u16b; i++) {
                 if (!need(off + 4)) break;
                 d.varU32.push_back(rdU32(p + off));
@@ -127,6 +147,11 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
         }
         case OP_IMPORT_MODULE:
         case OP_IMPORT_ATTR:
+        case OP_TYPE_CHECK:
+            if (d.op == OP_TYPE_CHECK) {
+                if (!need(5)) break;
+                d.u32a = rdU32(p); d.u8a = p[4]; d.length = 6; return d;
+            }
             if (!need(4)) break;
             d.u32a = rdU32(p); d.length = 5; return d;
         case OP_BUILD_OBJECT: {
@@ -331,6 +356,9 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
         w.str(ename);
         w.bytes(ebytes);
     }
+    // 概念
+    w.u32((uint32_t)prog.concepts.size());
+    for (auto& [cname, cmethods] : prog.concepts) { w.str(cname); w.str(cmethods); }
     // 模块表
     w.u32((uint32_t)prog.modules.size());
     for (auto& m : prog.modules) {
@@ -431,6 +459,9 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
     uint32_t next_ = r.u32();
     p.extensions.resize(next_);
     for (auto& [ename, ebytes] : p.extensions) { ename = r.str(); ebytes = r.bytes(); }
+    uint32_t nc_ = r.u32();
+    p.concepts.resize(nc_);
+    for (auto& [cname, cmethods] : p.concepts) { cname = r.str(); cmethods = r.str(); }
 
     n = r.u32();
     p.modules.resize(n);
@@ -524,6 +555,8 @@ std::string disassemble(const IRProgram& prog) {
                     os << " module=" << prog.modules[d.u32a].name; break;
                 case OP_IMPORT_ATTR:
                     os << " attr=" << nm(d.u32a); break;
+                case OP_TYPE_CHECK:
+                    os << " type=" << constRepr(prog, d.u32a) << " mode=" << (int)d.u8a; break;
                 default: break;
             }
             os << "\n";

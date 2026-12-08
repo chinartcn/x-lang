@@ -67,6 +67,17 @@ enum Op : uint8_t {
     OP_IMPORT_MODULE,     // u32 module_idx（push 模块对象）
     OP_IMPORT_ATTR,       // u32 name_idx（栈顶模块 → push 属性）
     OP_LOAD_LOCALS,       // 当前帧 locals → dict（反射）
+    // ---- 新特性指令 ----
+    OP_TYPE_CHECK,        // u32 descIdx, u8 mode(0=as,1=satisfies,2=instanceof)
+    OP_NON_NULL,          // 非空断言 x!
+    OP_TYPEOF,            // typeof x → 类型对象
+    OP_CHAN_SEND,         // ch <- v
+    OP_CHAN_RECV,         // <-ch
+    OP_CHAN_TRY_RECV,     // select 用：非阻塞接收（成功压值+true，失败压 false）
+    OP_CHAN_TRY_SEND,     // select 用：非阻塞发送
+    OP_GO,                // go call（异步执行）
+    OP_DEFER,             // 压入帧 defer 列表
+    OP_AWAIT,             // await（协程驱动）
     OP_HALT,              // 主程序结束
     OP__COUNT
 };
@@ -175,6 +186,8 @@ struct IRProgram {
     std::vector<std::pair<uint32_t, uint32_t>> moduleVarAnnots;  // 模块级变量注解
     // 内嵌扩展（name + .so 字节）——build --ext 时填充
     std::vector<std::pair<std::string, std::vector<uint8_t>>> extensions;
+    // 概念注册（ConceptDef）：名 → 方法列表
+    std::vector<std::pair<std::string, std::string>> concepts;
 
     // 查找/创建
     uint32_t addConst(const IRConst& c);     // 去重

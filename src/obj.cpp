@@ -40,6 +40,7 @@ std::string typeNameOf(const Value& v) {
                 case ObjType::ExceptionObj: return v.as<ExceptionObj>()->type;
                 case ObjType::Token: return "token";
                 case ObjType::AstNode: return "ast." + v.as<AstNodeObj>()->typeName;
+                case ObjType::Channel: return "chan";
                 case ObjType::ArgParser: return "ArgumentParser";
                 case ObjType::ArgNamespace: return "Namespace";
                 case ObjType::BoundProperty: return "property";
@@ -691,8 +692,13 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
         return true;
     }
     if (container.isObj() && container.u.obj->type == ObjType::Instance) {
-        // __getitem__
         auto* inst = container.as<InstanceObj>();
+        // 结构化绑定/通用键访问：Instance 的 attrs 作为下标目标
+        if (idx.isObj() && idx.u.obj->type == ObjType::Str) {
+            auto it = inst->attrs.find(idx.as<StrObj>()->s);
+            if (it != inst->attrs.end()) { out = it->second; return true; }
+        }
+        // __getitem__ 方法
         if (inst->cls) {
             auto it = inst->cls->methods.find("__getitem__");
             if (it != inst->cls->methods.end()) {
@@ -1690,6 +1696,7 @@ const std::unordered_map<std::string, NativeMethod>& patternMethods();
 const std::unordered_map<std::string, NativeMethod>& regexMatchMethods();
 const std::unordered_map<std::string, NativeMethod>& tokenMethods();
 const std::unordered_map<std::string, NativeMethod>& parserMethods();
+const std::unordered_map<std::string, NativeMethod>& chanMethods();
 
 const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t) {
     switch (t) {
@@ -1707,6 +1714,7 @@ const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t) {
         case ObjType::RegexMatch: return &regexMatchMethods();
         case ObjType::Token: return &tokenMethods();
         case ObjType::ArgParser: return &parserMethods();
+        case ObjType::Channel: return &chanMethods();
         case ObjType::Int: return nullptr;   // 标量类型方法在 loadAttr 特判
         case ObjType::Float: return nullptr;
         case ObjType::Bool: return nullptr;
@@ -2385,7 +2393,56 @@ std::vector<std::string> dirOf(const Value& v) {
 // ---------------------------------------------------------------- 二元运算
 static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm);
 
+// 装箱值拆箱（若为箱类实例）
+static bool unboxValue(const Value& v, Value& out) {
+    if (v.isObj() && v.u.obj->type == ObjType::Instance) {
+        auto* inst = v.as<InstanceObj>();
+        if (inst->cls && inst->cls->isBuiltin &&
+            (inst->cls->name == "Integer" || inst->cls->name == "Double" ||
+             inst->cls->name == "Boolean" || inst->cls->name == "String")) {
+            auto it = inst->attrs.find("value");
+            if (it != inst->attrs.end()) { out = it->second; return true; }
+        }
+    }
+    return false;
+}
+
 bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
+    // 自动拆箱（装箱类型参与运算）
+    Value ua, ub;
+    bool aBox = unboxValue(a, ua), bBox = unboxValue(b, ub);
+    if (aBox || bBox) {
+        const Value& aa = aBox ? ua : a;
+        const Value& bb = bBox ? ub : b;
+        return binaryOpValues(op, aa, bb, out, vm);
+    }
+    // 运算符重载：a.__op__(b)
+    if (a.isObj() && a.u.obj->type == ObjType::Instance) {
+        const char* mm = overloadingMethod(op);
+        if (mm) {
+            Value m;
+            if (loadAttr(vm, a, mm, m)) {
+                CallArgs ca;
+                ca.pos.push_back(b);
+                out = vm.callValue(m, ca);
+                return true;
+            }
+        }
+    }
+    // 反向：b.__rop__(a)
+    if (b.isObj() && b.u.obj->type == ObjType::Instance) {
+        const char* mm = overloadingMethod(op);
+        if (mm) {
+            std::string rname = std::string("__r") + (mm + 2);   // __add__ → __radd__
+            Value m;
+            if (loadAttr(vm, b, rname, m)) {
+                CallArgs ca;
+                ca.pos.push_back(a);
+                out = vm.callValue(m, ca);
+                return true;
+            }
+        }
+    }
     // 字符串拼接/重复
     if (op == OP_BINARY_ADD) {
         if (a.isObj() && a.u.obj->type == ObjType::Str &&
@@ -2577,6 +2634,33 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
 
 // ---------------------------------------------------------------- 比较
 bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
+    // 比较运算符重载：a.__eq__(b) 等
+    if (a.isObj() && a.u.obj->type == ObjType::Instance) {
+        const char* mm = overloadingMethod(op);
+        if (mm) {
+            Value m;
+            if (loadAttr(vm, a, mm, m)) {
+                CallArgs ca;
+                ca.pos.push_back(b);
+                out = vm.callValue(m, ca);
+                return true;
+            }
+        }
+    }
+    if (b.isObj() && b.u.obj->type == ObjType::Instance) {
+        const char* mm = overloadingMethod(op);
+        if (mm && (op == OP_COMPARE_EQ || op == OP_COMPARE_NE)) {
+            // 反向相等
+            std::string rname = std::string("__r") + (mm + 2);
+            Value m;
+            if (loadAttr(vm, b, rname, m)) {
+                CallArgs ca;
+                ca.pos.push_back(a);
+                out = vm.callValue(m, ca);
+                return true;
+            }
+        }
+    }
     switch (op) {
         case OP_COMPARE_EQ: out = Value(equalValue(a, b)); return true;
         case OP_COMPARE_NE: out = Value(!equalValue(a, b)); return true;
@@ -2942,6 +3026,283 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
         }
     }
     return false;
+}
+
+
+// ==================== 通道（Go 风格 chan）====================
+void ChanObj::send(VM& vm, const Value& v) {
+    std::unique_lock<std::mutex> lock(mu);
+    if (closed) throw RuntimeError("send on closed channel");
+    if (capacity == 0) {
+        // 无缓冲：等待接收者（简化：放入容量1的等待槽——用条件变量等待 buf 空位）
+        // 简化实现：无缓冲通道视为容量1的 rendezvous
+        cv.wait(lock, [&] { return buf.size() < 1 || closed; });
+        if (closed) throw RuntimeError("send on closed channel");
+        buf.push_back(v);
+        lock.unlock();
+        cv.notify_all();
+        // 等待被取走（rendezvous 语义简化：不等待取走，直接返回）
+        return;
+    }
+    cv.wait(lock, [&] { return buf.size() < capacity || closed; });
+    if (closed) throw RuntimeError("send on closed channel");
+    buf.push_back(v);
+    lock.unlock();
+    cv.notify_all();
+}
+
+bool ChanObj::recv(VM& vm, Value& out) {
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, [&] { return !buf.empty() || closed; });
+    if (buf.empty()) return false;   // closed 且空
+    out = buf.front();
+    buf.pop_front();
+    lock.unlock();
+    cv.notify_all();
+    return true;
+}
+
+bool ChanObj::trySend(const Value& v) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (closed) return false;
+    size_t cap = capacity == 0 ? 1 : capacity;
+    if (buf.size() >= cap) return false;
+    buf.push_back(v);
+    cv.notify_all();
+    return true;
+}
+
+bool ChanObj::tryRecv(Value& out) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (buf.empty()) return false;
+    out = buf.front();
+    buf.pop_front();
+    cv.notify_all();
+    return true;
+}
+
+// ==================== 类型描述检查 ====================
+static std::vector<std::string> splitTop(const std::string& s, char sep) {
+    std::vector<std::string> parts;
+    int depth = 0;
+    std::string cur;
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        if (c == '<' || c == '(' || c == '[') depth++;
+        else if (c == '>' || c == ')' || c == ']') depth--;
+        if (c == sep && depth == 0) { parts.push_back(cur); cur.clear(); }
+        else cur += c;
+    }
+    if (!cur.empty()) parts.push_back(cur);
+    return parts;
+}
+
+static std::string trimStr(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t");
+    if (b == std::string::npos) return "";
+    size_t e = s.find_last_not_of(" \t");
+    return s.substr(b, e - b + 1);
+}
+
+static bool typeCheckOne(VM& vm, const std::string& desc0, const Value& v);
+
+// 实例是否满足"方法集"概念（concept 描述 "m1,m2"）
+static bool satisfyConcept(VM& vm, const Value& v, const std::string& methods) {
+    auto names = splitTop(methods, ',');
+    for (auto& m : names) {
+        Value tmp;
+        std::string mn = trimStr(m);
+        if (!loadAttr(vm, v, mn, tmp)) return false;
+    }
+    return true;
+}
+
+static bool typeCheckOne(VM& vm, const std::string& desc0In, const Value& v) {
+    std::string desc = trimStr(desc0In);
+    if (desc.empty() || desc == "any" || desc == "object" || desc == "unknown") return true;
+    // 可空 T?
+    if (!desc.empty() && desc.back() == '?') {
+        if (v.isNone()) return true;
+        return typeCheckOne(vm, desc.substr(0, desc.size() - 1), v);
+    }
+    // 字面量类型（引号字符串/数字/true/false/null）
+    if (desc.size() >= 2 && (desc.front() == '"' || desc.front() == char(39))) {
+        std::string lit = desc.substr(1, desc.size() - 2);
+        return v.isObj() && v.u.obj->type == ObjType::Str && v.as<StrObj>()->s == lit;
+    }
+    if (desc == "true" || desc == "false") {
+        return v.isBool() && v.u.b == (desc == "true");
+    }
+    if (desc == "null" || desc == "None" || desc == "undefined") return v.isNone();
+    if (!desc.empty() && (isdigit((unsigned char)desc[0]) || desc[0] == '-')) {
+        // 数字字面量
+        if (v.isInt()) return std::to_string(v.u.i) == desc;
+        if (v.isFloat()) {
+            std::ostringstream os; os << v.u.d;
+            return os.str() == desc;
+        }
+        return false;
+    }
+    // typeof 查询描述："typeof X" → 与运行时类型名比较（宽松：跳过）
+    if (desc.rfind("typeof ", 0) == 0) return true;   // 编译期查询宽松通过
+    if (desc.rfind("keyof ", 0) == 0) return true;
+    if (desc.rfind("infer ", 0) == 0) return true;
+    if (desc.find(" in ") != std::string::npos && desc.front() == '{') return true;   // 映射类型
+    if (desc.find("extends") != std::string::npos) return true;                       // 条件类型
+    // chan T
+    if (desc.rfind("chan ", 0) == 0) {
+        return v.isObj() && v.u.obj->type == ObjType::Channel;
+    }
+    // 概念约束 "T:Concept" 或裸概念名（在 conceptRegistry）
+    {
+        auto it = vm.conceptMethods.find(desc);
+        if (it != vm.conceptMethods.end())
+            return satisfyConcept(vm, v, it->second);
+        // "T:Concept" 形式
+        auto colon = desc.find(':');
+        if (colon != std::string::npos) {
+            std::string cname = trimStr(desc.substr(colon + 1));
+            auto it2 = vm.conceptMethods.find(cname);
+            if (it2 != vm.conceptMethods.end())
+                return satisfyConcept(vm, v, it2->second);
+        }
+    }
+    // 模板字面量 `...`：宽松
+    if (desc.size() >= 2 && desc.front() == '`') return true;
+    // 交叉 A & B：全部满足
+    if (desc.find(" & ") != std::string::npos) {
+        auto parts = splitTop(desc, '&');
+        for (auto& p : parts) if (!typeCheckOne(vm, p, v)) return false;
+        return true;
+    }
+    // 联合 A | B：任一满足（在调用方递归处理——此处处理单个）
+    // 标量类型
+    if (desc == "int") return v.isInt() && !v.isBool();
+    if (desc == "float") return v.isFloat();
+    if (desc == "number") return v.isNum();
+    if (desc == "string") return v.isObj() && v.u.obj->type == ObjType::Str;
+    if (desc == "bool") return v.isBool();
+    if (desc == "boolean") return v.isBool();
+    if (desc == "none" || desc == "None") return v.isNone();
+    if (desc == "void") return v.isNone();
+    if (desc == "list" || desc == "array")
+        return v.isObj() && v.u.obj->type == ObjType::List;
+    if (desc == "tuple")
+        return v.isObj() && v.u.obj->type == ObjType::Tuple;
+    if (desc == "dict" || desc == "object" && false)
+        return v.isObj() && v.u.obj->type == ObjType::Dict;
+    if (desc == "set")
+        return v.isObj() && v.u.obj->type == ObjType::Set;
+    if (desc == "function")
+        return v.isObj() && (v.u.obj->type == ObjType::Func ||
+                             v.u.obj->type == ObjType::BoundMethod);
+    if (desc == "any") return true;
+    // 类名（用户类/接口/内建类对象名）
+    if (v.isObj()) {
+        if (v.u.obj->type == ObjType::Instance) {
+            auto* inst = v.as<InstanceObj>();
+            std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                if (c->name == desc) return true;
+                for (auto& in : c->interfaces) if (in == desc) return true;
+                for (auto* b : c->bases) if (find(b)) return true;
+                return false;
+            };
+            if (inst->cls && find(inst->cls)) return true;
+            // 接口/概念（方法集）
+            auto it = vm.conceptMethods.find(desc);
+            if (it != vm.conceptMethods.end())
+                return satisfyConcept(vm, v, it->second);
+        }
+        // 类型对象名匹配
+        std::string tn = typeNameOf(v);
+        if (tn == desc) return true;
+    } else {
+        std::string tn = typeNameOf(v);
+        if (tn == desc) return true;
+        // 装箱类型（未拆箱的箱实例）
+        if (v.isObj() && v.u.obj->type == ObjType::Instance) {
+            auto* bi = v.as<InstanceObj>();
+            if (bi->cls && bi->cls->isBuiltin && bi->cls->name == desc) {
+                auto it = bi->attrs.find("value");
+                if (it != bi->attrs.end()) return typeCheckOne(vm, desc, it->second);
+            }
+        }
+        if (desc == "Integer" && v.isInt()) return true;
+        if (desc == "Double" && v.isFloat()) return true;
+        if (desc == "Boolean" && v.isBool()) return true;
+        if (desc == "String" && v.isObj() && v.u.obj->type == ObjType::Str) return true;
+    }
+    return false;
+}
+
+bool typeCheckDesc(VM& vm, const std::string& desc, const Value& v) {
+    // 联合类型 A | B
+    if (desc.find(" | ") != std::string::npos) {
+        auto parts = splitTop(desc, '|');
+        for (auto& p : parts) if (typeCheckOne(vm, p, v)) return true;
+        return false;
+    }
+    return typeCheckOne(vm, desc, v);
+}
+
+// ==================== 运算符重载魔术方法名 ====================
+const char* overloadingMethod(int op) {
+    switch (op) {
+        case OP_BINARY_ADD: return "__add__";
+        case OP_BINARY_SUB: return "__sub__";
+        case OP_BINARY_MUL: return "__mul__";
+        case OP_BINARY_DIV: return "__div__";
+        case OP_BINARY_MOD: return "__mod__";
+        case OP_BINARY_POW: return "__pow__";
+        case OP_BINARY_FLOORDIV: return "__floordiv__";
+        case OP_COMPARE_EQ: return "__eq__";
+        case OP_COMPARE_NE: return "__ne__";
+        case OP_COMPARE_LT: return "__lt__";
+        case OP_COMPARE_LE: return "__le__";
+        case OP_COMPARE_GT: return "__gt__";
+        case OP_COMPARE_GE: return "__ge__";
+        default: return nullptr;
+    }
+}
+
+// ==================== chan 元方法（lua 风格）====================
+const std::unordered_map<std::string, NativeMethod>& chanMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"send", [](VM& vm, Value self, CallArgs& a) -> Value {
+            self.as<ChanObj>()->send(vm, a.get("value", 0, Value()));
+            return Value();
+        }},
+        {"recv", [](VM& vm, Value self, CallArgs&) -> Value {
+            Value out;
+            bool ok = self.as<ChanObj>()->recv(vm, out);
+            return ok ? out : Value();
+        }},
+        {"try_send", [](VM&, Value self, CallArgs& a) -> Value {
+            return Value(self.as<ChanObj>()->trySend(a.get("value", 0, Value())));
+        }},
+        {"try_recv", [](VM&, Value self, CallArgs&) -> Value {
+            Value out;
+            if (self.as<ChanObj>()->tryRecv(out)) return out;
+            return Value(false);   // 无值 → False
+        }},
+        {"close", [](VM&, Value self, CallArgs&) -> Value {
+            auto* c = self.as<ChanObj>();
+            { std::lock_guard<std::mutex> lk(c->mu); c->closed = true; }
+            c->cv.notify_all();
+            return Value();
+        }},
+        {"__len__", [](VM&, Value self, CallArgs&) -> Value {
+            auto* c = self.as<ChanObj>();
+            std::lock_guard<std::mutex> lk(c->mu);
+            return Value((int64_t)c->buf.size());
+        }},
+        {"__iter__", [](VM&, Value self, CallArgs&) -> Value {
+            // 迭代通道：直到关闭（简化：包装为迭代器——用 IteratorObj CustomIt 复杂）
+            // 简化：返回 self（依赖 next协议——此处不支持，报错更清晰）
+            throw RuntimeError("通道不可直接迭代，请用 for + <-ch 或 recv()");
+        }},
+    };
+    return m;
 }
 
 } // namespace lax

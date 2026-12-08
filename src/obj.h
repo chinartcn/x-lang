@@ -264,6 +264,21 @@ struct ArgNamespaceObj : Obj {
     ArgNamespaceObj() : Obj(ObjType::ArgNamespace) {}
 };
 
+// 通道（Go 风格 chan）
+struct ChanObj : Obj {
+    static const ObjType TYPE = ObjType::Channel;
+    std::deque<Value> buf;
+    size_t capacity = 0;      // 0 = 无缓冲（同步通道）
+    bool closed = false;
+    std::mutex mu;
+    std::condition_variable cv;
+    explicit ChanObj(size_t cap) : Obj(ObjType::Channel), capacity(cap) {}
+    void send(VM& vm, const Value& v);       // 阻塞
+    bool recv(VM& vm, Value& out);           // false = 已关闭且空
+    bool trySend(const Value& v);            // 非阻塞
+    bool tryRecv(Value& out);                // 非阻塞
+};
+
 // compile() 产生的代码对象
 struct CodeObj : Obj {
     static const ObjType TYPE = ObjType::Code;
@@ -319,6 +334,10 @@ bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm)
 // 内建类型类对象（单例）
 class ClassObj;
 Value builtinTypeClass(ObjType t);   // 内建类型类对象（单例，返回持有引用的 Value）
+// 类型描述检查（as/satisfies/instanceof 运行时）
+bool typeCheckDesc(VM& vm, const std::string& desc, const Value& v);
+// 运算符重载魔术方法名（OP_BINARY_ADD → "__add__" 等）
+const char* overloadingMethod(int op);
 // 正则匹配创建（subject 存入对象成员，smatch 指向该持久副本）
 // mode: 0=search, 1=match(锚定开头), 2=fullmatch；失败返回 None
 Value makeRegexMatch(PatternObj* p, const std::string& subj, int mode = 0);

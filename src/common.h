@@ -17,6 +17,11 @@
 #include <initializer_list>
 #include <variant>
 #include <type_traits>
+#include <deque>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <atomic>
 
 namespace lax {
 

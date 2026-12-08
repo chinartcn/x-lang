@@ -12,6 +12,9 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name);
 // YIELD 返回的值（跨 execute 边界传递）
 thread_local Value g_yieldedValue;
 
+// 活动帧（每线程独立——goroutine 支持）
+thread_local std::vector<Frame*> VM::callStack;
+
 VM::VM() {
     registerBuiltins(*this);
     jit = std::make_unique<JitEngine>();
@@ -419,6 +422,8 @@ Value VM::execute(Frame& frame) {
                         else
                             cls->attrs[nm] = v;
                     }
+                    // implements（编译期记录）
+                    for (auto& in : ic.interfaces) cls->interfaces.push_back(in);
                     // 基类
                     for (auto& b : bases) {
                         if (b.isObj() && b.u.obj->type == ObjType::Class) {
@@ -601,6 +606,15 @@ Value VM::execute(Frame& frame) {
                 }
                 case OP_RETURN: {
                     Value v = pop();
+                    // 执行 defer（LIFO）
+                    for (auto it = frame.defers.rbegin(); it != frame.defers.rend(); ++it) {
+                        try {
+                            callValue(it->first, it->second);
+                        } catch (XError& e) {
+                            fprintf(stderr, "defer 执行错误: %s\n", e.what());
+                        }
+                    }
+                    frame.defers.clear();
                     callStack.pop_back();
                     return v;
                 }
@@ -659,6 +673,161 @@ Value VM::execute(Frame& frame) {
                             d->set(Value(new StrObj(names[ni])), frame.locals[i]);
                         }
                         push(Value(d));
+                    }
+                    break;
+                }
+                case OP_TYPE_CHECK: {
+                    uint32_t di = frame.rdU32();
+                    uint8_t mode = frame.rdU8();
+                    const std::string& desc = prog->consts[di].s;
+                    Value v = pop();
+                    if (mode == 0) {
+                        // 装箱值 as 标量 → 拆箱
+                        if (v.isObj() && v.u.obj->type == ObjType::Instance) {
+                            auto* bi = v.as<InstanceObj>();
+                            if (bi->cls && bi->cls->isBuiltin) {
+                                auto it = bi->attrs.find("value");
+                                if (it != bi->attrs.end()) {
+                                    Value un = it->second;
+                                    bool ok = typeCheckDesc(*this, desc, un);
+                                    if (ok) { push(un); break; }
+                                    if (desc == "string") { push(Value(new StrObj(strValue(un)))); break; }
+                                }
+                            }
+                        }
+                        // as：先尝试标量转换
+                        if (desc == "string" && !v.isObj()) {
+                            push(Value(new StrObj(strValue(v))));
+                            break;
+                        }
+                        if (desc == "int") {
+                            if (v.isFloat()) { push(Value((int64_t)v.u.d)); break; }
+                            if (v.isBool()) { push(Value((int64_t)(v.u.b ? 1 : 0))); break; }
+                            if (v.isObj() && v.u.obj->type == ObjType::Str) {
+                                auto& s = v.as<StrObj>()->s;
+                                try {
+                                    size_t p = 0;
+                                    long long r = stoll(s, &p, 10);
+                                    if (p == s.size()) { push(Value((int64_t)r)); break; }
+                                } catch (...) {}
+                            }
+                        }
+                        if (desc == "float" && v.isInt()) { push(Value((double)v.u.i)); break; }
+                        bool ok = typeCheckDesc(*this, desc, v);
+                        if (!ok)
+                            throw RuntimeError(strfmt("TypeError: 值 ", reprValue(v),
+                                                      " 不能断言为类型 '", desc, "'"));
+                        push(v);
+                    } else if (mode == 1) {
+                        // satisfies：仅检查
+                        if (!typeCheckDesc(*this, desc, v))
+                            throw RuntimeError(strfmt("TypeError: 值 ", reprValue(v),
+                                                      " 不满足类型 '", desc, "'"));
+                        push(v);
+                    } else {
+                        // instanceof → bool
+                        push(Value(typeCheckDesc(*this, desc, v)));
+                    }
+                    break;
+                }
+                case OP_NON_NULL: {
+                    Value v = pop();
+                    if (v.isNone())
+                        throw RuntimeError("NonNullError: 断言值不为 null");
+                    push(v);
+                    break;
+                }
+                case OP_TYPEOF: {
+                    Value v = pop();
+                    push(Value(new StrObj(typeNameOf(v))));
+                    break;
+                }
+                case OP_CHAN_SEND: {
+                    Value val = pop();
+                    Value ch = pop();
+                    if (!ch.isObj() || ch.u.obj->type != ObjType::Channel)
+                        throw RuntimeError("TypeError: 不是通道");
+                    ch.as<ChanObj>()->send(*this, val);
+                    break;
+                }
+                case OP_CHAN_RECV: {
+                    Value ch = pop();
+                    if (!ch.isObj() || ch.u.obj->type != ObjType::Channel)
+                        throw RuntimeError("TypeError: 不是通道");
+                    Value out;
+                    bool ok = ch.as<ChanObj>()->recv(*this, out);
+                    if (!ok) push(Value());   // 关闭且空 → None
+                    else push(out);
+                    break;
+                }
+                case OP_CHAN_TRY_RECV: {
+                    Value ch = pop();
+                    if (!ch.isObj() || ch.u.obj->type != ObjType::Channel)
+                        throw RuntimeError("TypeError: 不是通道");
+                    Value out;
+                    bool ok = ch.as<ChanObj>()->tryRecv(out);
+                    if (ok) { push(out); push(Value(true)); }
+                    else { push(Value()); push(Value(false)); }
+                    break;
+                }
+                case OP_CHAN_TRY_SEND: {
+                    Value val = pop();
+                    Value ch = pop();
+                    if (!ch.isObj() || ch.u.obj->type != ObjType::Channel)
+                        throw RuntimeError("TypeError: 不是通道");
+                    bool ok = ch.as<ChanObj>()->trySend(val);
+                    push(Value(ok));
+                    break;
+                }
+                case OP_GO: case OP_DEFER: {
+                    uint8_t isMethod = frame.rdU8();
+                    uint16_t npos = frame.rdU16();
+                    uint16_t nkw = frame.rdU16();
+                    std::vector<uint32_t> kwIdx(nkw);
+                    for (uint16_t i = 0; i < nkw; i++) kwIdx[i] = frame.rdU32();
+                    size_t n = stack.size();
+                    size_t extra = isMethod ? 2 : 1;   // func (+ self)
+                    size_t need = (size_t)npos + nkw + extra;
+                    if (n < need) throw RuntimeError("内部错误：栈下溢");
+                    size_t funcIdx = n - need;
+                    Value callable = std::move(stack[funcIdx]);
+                    Value selfMarker;
+                    if (isMethod) selfMarker = std::move(stack[funcIdx + 1]);
+                    CallArgs args;
+                    size_t posBase = funcIdx + extra;
+                    for (uint16_t i = 0; i < npos; i++)
+                        args.pos.push_back(std::move(stack[posBase + i]));
+                    for (uint16_t i = 0; i < nkw; i++)
+                        args.kw.emplace_back(names[kwIdx[i]], std::move(stack[n - nkw + i]));
+                    stack.resize(funcIdx);
+                    if (isMethod && !selfMarker.isNone())
+                        args.pos.insert(args.pos.begin(), selfMarker);
+                    if (op == OP_GO) {
+                        // 新线程执行（goroutine）
+                        std::thread([this, callable, args]() mutable {
+                            try {
+                                callValue(callable, args);
+                            } catch (XError& e) {
+                                fprintf(stderr, "goroutine 错误: %s\n", e.what());
+                            }
+                        }).detach();
+                    } else {
+                        frame.defers.emplace_back(std::move(callable), std::move(args));
+                    }
+                    break;
+                }
+                case OP_AWAIT: {
+                    Value v = pop();
+                    if (v.isObj() && v.u.obj->type == ObjType::Generator) {
+                        // 协程驱动到完成，取最后 yield 值
+                        auto* g = v.as<GeneratorObj>();
+                        Value last;
+                        try {
+                            while (true) last = generatorNext(g);
+                        } catch (XError&) { /* StopIteration */ }
+                        push(last);
+                    } else {
+                        push(v);   // 非协程直接返回
                     }
                     break;
                 }
@@ -803,6 +972,33 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                     }
                     return Value(d);
                 }
+                if (n == "Integer" || n == "Double" || n == "Boolean" || n == "String") {
+                    // 装箱构造：Integer(7) → Instance{attrs.value=标量}
+                    auto* inst = new InstanceObj();
+                    inst->cls = cls;
+                    Value arg = args.pos.empty() ? Value() : args.pos[0];
+                    if (n == "Integer") {
+                        if (arg.isInt()) inst->attrs["value"] = arg;
+                        else if (arg.isFloat()) inst->attrs["value"] = Value((int64_t)arg.u.d);
+                        else if (arg.isBool()) inst->attrs["value"] = Value((int64_t)(arg.u.b ? 1 : 0));
+                        else if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
+                            try {
+                                inst->attrs["value"] = Value((int64_t)stoll(arg.as<StrObj>()->s));
+                            } catch (...) { throw RuntimeError("无法转换为 Integer"); }
+                        } else throw RuntimeError("无法转换为 Integer");
+                    } else if (n == "Double") {
+                        if (arg.isNum()) inst->attrs["value"] = Value(arg.isInt() ? (double)arg.u.i : arg.u.d);
+                        else if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
+                            try { inst->attrs["value"] = Value(stod(arg.as<StrObj>()->s)); }
+                            catch (...) { throw RuntimeError("无法转换为 Double"); }
+                        } else throw RuntimeError("无法转换为 Double");
+                    } else if (n == "Boolean") {
+                        inst->attrs["value"] = Value(truthy(arg));
+                    } else {
+                        inst->attrs["value"] = Value(new StrObj(strValue(arg)));
+                    }
+                    return Value(inst);
+                }
                 if (n == "range") {
                     auto* r = new RangeObj();
                     if (args.pos.size() == 1) { r->start = 0; r->stop = args.pos[0].u.i; r->step = 1; }
@@ -903,7 +1099,7 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
     bindArgs(frame.locals, irf, fn->defaults, args, names());
     syncCellParams(frame.locals, frame.cells, irf);
     // ---- JIT：热点函数编译执行 ----
-    if (jit && jit->enabled && !(irf.flags & FF_GENERATOR) &&
+    if (jit && jit->enabled && !inGoroutine && !(irf.flags & FF_GENERATOR) &&
         !jit->disabled.count(&irf)) {
         JitFn jf = jit->lookup(&irf);
         if (!jf) {
@@ -1117,6 +1313,8 @@ Value VM::doEval(const Value& expr, ModuleObj* globals) {
 void VM::run(const IRProgram& program) {
     prog = &program;
     if (jit) jit->consts = &program.consts;
+    for (auto& [cname, cmethods] : program.concepts)
+        conceptMethods[cname] = cmethods;
     auto* mainMod = new ModuleObj(program.source_name);
     Frame frame;
     frame.fn = &program.funcs[program.main_func];

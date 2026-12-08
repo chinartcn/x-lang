@@ -82,11 +82,12 @@ std::vector<AST*> Parser::parseStatement() {
             decorators.push_back(parseTest());
             expectNewline();
         }
-        if (checkName("def")) return {parseFunctionDef(decorators)};
+        if (checkName("def") || checkName("async"))
+            return {parseFunctionDef(decorators)};
         if (checkName("class")) return {parseClassDef(decorators)};
         err("装饰器后面必须是 def 或 class");
     }
-    if (checkName("def")) return {parseFunctionDef({})};
+    if (checkName("def") || checkName("async")) return {parseFunctionDef({})};
     if (checkName("class")) return {parseClassDef({})};
     if (checkName("interface")) return {parseInterfaceDef()};
     if (checkName("enum")) return {parseEnumDef()};
@@ -94,7 +95,47 @@ std::vector<AST*> Parser::parseStatement() {
     if (checkName("while")) return {parseWhile()};
     if (checkName("for")) return {parseFor()};
     if (checkName("match")) return {parseMatch()};
-    if (checkName("case")) err("case 只能出现在 match 语句中");
+    if (checkName("go")) {
+        AST* n = parseGo();
+        expectNewline();
+        return {n};
+    }
+    if (checkName("defer")) {
+        AST* n = parseDefer();
+        expectNewline();
+        return {n};
+    }
+    if (checkName("select")) return {parseSelect()};
+    if (checkName("switch")) return {parseSwitch()};
+    if (checkName("concept")) return {parseConceptDef()};
+    if (checkName("constexpr")) return {parseConstexprDecl()};
+    // type Name = ...（类型别名；type 后必须跟 NAME 且其后为 '='）
+    if (checkName("type") && peek().type == TokType::NAME &&
+        peek(2).type == TokType::OP && peek(2).text == "=") {
+        return {parseTypeAlias()};
+    }
+    // 标签语句：name:（行尾）
+    if (cur().type == TokType::NAME && !isKeyword(cur().text) &&
+        peek().type == TokType::OP && peek().text == ":" &&
+        (peek(2).type == TokType::NEWLINE || peek(2).type == TokType::INDENT)) {
+        Labeled* lab = make<Labeled>();
+        lab->label = cur().text;
+        pos += 2;   // name :
+        if (checkType(TokType::NEWLINE)) pos++;
+        if (checkType(TokType::INDENT)) {
+            // 缩进块：标签附着块内语句（通常为循环）
+            pos++;
+            auto stmts = parseStmtList();
+            expectType(TokType::DEDENT, "块结束");
+            if (stmts.empty()) err("标签块不能为空");
+            lab->body = stmts[0];
+        } else {
+            auto stmts = parseStatement();
+            if (!stmts.empty()) lab->body = stmts[0];
+        }
+        return {lab};
+    }
+    if (checkName("case")) err("case 只能出现在 match/switch 语句中");
     if (checkName("elif") || checkName("else")) err("意外的 'else'/'elif'（没有匹配的 if）");
 
     // 简单语句行（可含分号）
@@ -114,16 +155,45 @@ std::vector<AST*> Parser::parseStatement() {
 AST* Parser::parseSimpleStmt() {
     if (checkName("return")) return parseReturn();
     if (checkName("pass")) { AST* n = make<Pass>(); pos++; return n; }
-    if (checkName("break")) { AST* n = make<Break>(); pos++; return n; }
-    if (checkName("continue")) { AST* n = make<Continue>(); pos++; return n; }
+    if (checkName("break")) {
+        Break* n = make<Break>(); pos++;
+        if (cur().type == TokType::NAME && !isKeyword(cur().text)) {
+            n->label = cur().text; pos++;
+        }
+        return n;
+    }
+    if (checkName("continue")) {
+        Continue* n = make<Continue>(); pos++;
+        if (cur().type == TokType::NAME && !isKeyword(cur().text)) {
+            n->label = cur().text; pos++;
+        }
+        return n;
+    }
     if (checkName("global")) return parseGlobalNonlocal(true);
     if (checkName("nonlocal")) return parseGlobalNonlocal(false);
     if (checkName("assert")) return parseAssert();
     if (checkName("import")) return parseImport();
     if (checkName("from")) return parseImport();
 
-    // 赋值 / 注解赋值 / 增强赋值 / 表达式语句
+    // 通道发送语句：ch <- v
+    //（先按普通表达式解析左边；若见 <- 则为发送）
+    // —— 在此处先行探测：解析表达式后判断
     AST* first = parseExprList();
+    // Go 短声明：v := expr
+    if (checkOp(":=")) {
+        Assign* n = make<Assign>();
+        n->targets.push_back(first);
+        pos++;
+        n->value = parseExprList();
+        return n;
+    }
+    if (checkOp("<-")) {
+        ChanSend* cs = make<ChanSend>();
+        pos++;
+        cs->chan = first;
+        cs->value = parseExprList();
+        return cs;
+    }
 
     // 增强赋值
     static const std::unordered_map<std::string, int64_t> augOps = {
@@ -143,12 +213,12 @@ AST* Parser::parseSimpleStmt() {
         return n;
     }
 
-    // 注解赋值：x: T = v 或 x: T
+    // 注解赋值：x: T = v 或 x: T（T 为类型表达式）
     if (checkOp(":") && first->clsName() == std::string("Name")) {
         pos++;
         AnnAssign* n = make<AnnAssign>();
         n->target = first;
-        n->annotation = parseTest();
+        n->annotation = parseType();
         if (matchOp("=")) n->value = parseExprList();
         return n;
     }
@@ -240,11 +310,20 @@ AST* Parser::parseArguments(bool allowDefaults, bool /*allowAnnotations*/) {
         // *args 可变参数
         bool isVararg = false;
         if (checkOp("*")) { pos++; isVararg = true; }
+        // 参数属性：private / public / readonly
+        std::string visibility;
+        if (cur().type == TokType::NAME &&
+            (cur().text == "private" || cur().text == "public" || cur().text == "readonly") &&
+            peek().type == TokType::NAME) {
+            visibility = cur().text;
+            pos++;
+        }
         Token name = expectName("参数名");
         arg* a = make<arg>();
         a->name = name.text;
         a->vararg = isVararg;
-        if (matchOp(":")) a->annotation = parseTest();
+        a->visibility = visibility;
+        if (matchOp(":")) a->annotation = parseType();
         AST* def = nullptr;
         if (allowDefaults && matchOp("=")) {
             def = parseTest();
@@ -263,20 +342,23 @@ AST* Parser::parseArguments(bool allowDefaults, bool /*allowAnnotations*/) {
 
 AST* Parser::parseFunctionDef(std::vector<AST*> decorators) {
     FunctionDef* n = make<FunctionDef>();
+    if (checkName("async")) { n->isAsync = true; pos++; }
     pos++;   // def
     n->name = expectName("函数名").text;
-    // 泛型参数 <T, U>
+    // 泛型参数 <T, U> 或带约束 <T: Numeric>
     if (checkOp("<")) {
         pos++;
         while (true) {
-            n->type_params.push_back(expectName("泛型参数").text);
+            std::string tp = expectName("泛型参数").text;
+            if (matchOp(":")) tp += ":" + expectName("约束概念").text;
+            n->type_params.push_back(tp);
             if (matchOp(",")) continue;
             break;
         }
         expectOp(">");
     }
     n->args = parseArguments(true, true);
-    if (matchOp("->")) n->returns = parseTest();
+    if (matchOp("->")) n->returns = parseType();
     n->body = parseBlock();
     n->decorator_list = std::move(decorators);
     return n;
@@ -302,6 +384,15 @@ AST* Parser::parseClassDef(std::vector<AST*> decorators) {
             pos++;
         }
         expectOp(")");
+    }
+    // implements I1, I2
+    if (checkName("implements")) {
+        pos++;
+        while (true) {
+            n->implements.push_back(expectName("接口名").text);
+            if (!checkOp(",")) break;
+            pos++;
+        }
     }
     n->body = parseBlock();
     n->decorator_list = std::move(decorators);
@@ -544,8 +635,25 @@ AST* Parser::parseExprList() {
 
 AST* Parser::parseTest() {
     if (checkName("yield")) return parseYield();
+    if (checkName("await")) {
+        Await* n = make<Await>();
+        pos++;
+        n->value = parseTest();
+        return n;
+    }
     if (checkName("lambda")) return parseLambda();
-    return parseOr();
+    AST* e = parseOr();
+    // as / satisfies 类型断言链（低优先级）
+    while (checkName("as") || checkName("satisfies")) {
+        bool sat = checkName("satisfies");
+        pos++;
+        TypeAssert* ta = make<TypeAssert>();
+        ta->value = e;
+        ta->type = parseType();
+        ta->satisfies = sat;
+        e = ta;
+    }
+    return e;
 }
 
 AST* Parser::parseYield() {
@@ -644,6 +752,7 @@ AST* Parser::parseComparison() {
             checkOp("<=") || checkOp(">="))
             return true;
         if (checkName("in") || checkName("is")) return true;
+        if (checkName("instanceof")) return true;
         if (checkName("not") && peek().type == TokType::NAME && peek().text == "in")
             return true;
         return false;
@@ -659,6 +768,15 @@ AST* Parser::parseComparison() {
         else if (checkOp(">")) { op = Gt; pos++; }
         else if (checkOp("<=")) { op = LtE; pos++; }
         else if (checkOp(">=")) { op = GtE; pos++; }
+        else if (checkName("instanceof")) {
+            // instanceof 单独处理：不走 ops/comparators（结构不同）
+            pos++;
+            Instanceof* io = make<Instanceof>();
+            io->value = left;
+            io->type = parseType();
+            // 继续链（把已有 ops 合并——简化：instanceof 结束链）
+            return io;
+        }
         else if (checkName("in")) { op = In; pos++; }
         else if (checkName("is")) { pos++; op = matchName("not") ? IsNot : Is; }
         else if (checkName("not")) {
@@ -754,6 +872,11 @@ AST* Parser::parseFactor() {
         UnaryOp* n = make<UnaryOp>(); n->op = Invert; pos++;
         n->operand = parseFactor(); return n;
     }
+    if (checkOp("!")) {
+        // 逻辑非（前缀）——与后缀非空断言 x! 区分
+        UnaryOp* n = make<UnaryOp>(); n->op = Not; pos++;
+        n->operand = parseFactor(); return n;
+    }
     return parsePower();
 }
 AST* Parser::parsePower() {
@@ -767,8 +890,60 @@ AST* Parser::parsePower() {
     return base;
 }
 
+// 前瞻：NAME < ... > 形式是否为类型参数化（内部仅含 名称/,/尖括号/字符串/数字）
+static bool looksLikeTypeArgs(const std::vector<Token>& toks, size_t pos) {
+    if (pos >= toks.size() || toks[pos].type != TokType::OP || toks[pos].text != "<")
+        return false;
+    int depth = 0;
+    size_t i = pos;
+    for (; i < toks.size(); i++) {
+        const Token& t = toks[i];
+        if (t.type == TokType::OP && t.text == "<") depth++;
+        else if (t.type == TokType::OP && t.text == ">") { depth--; if (depth == 0) break; }
+        else if (t.type == TokType::OP && t.text == ">>") {
+            depth -= 2;
+            if (depth <= 0) { depth = 0; break; }
+        }
+        else if (t.type == TokType::NAME || (t.type == TokType::OP && t.text == ",") ||
+                 t.type == TokType::STRING || t.type == TokType::NUMBER) {
+            // 允许
+        }
+        else return false;
+    }
+    if (depth != 0) return false;
+    // 结束符必须是 > 或 >>，且下一个 token 是运算符/分隔符（非 NAME/NUMBER——避免 a < b > c）
+    if (i >= toks.size()) return false;
+    bool endOk = (toks[i].type == TokType::OP && (toks[i].text == ">" || toks[i].text == ">>"));
+    if (!endOk) return false;
+    // < 后必须是 NAME（类型参数起始）
+    if (pos + 1 >= toks.size() || toks[pos + 1].type != TokType::NAME) return false;
+    return true;
+}
+
 AST* Parser::parsePostfix() {
     AST* e = parseAtom();
+    // 类型参数化字面量：name<Args> → TypeName
+    if (e->clsName() == std::string("Name") && pos < toks.size() &&
+        toks[pos].type == TokType::OP && toks[pos].text == "<" &&
+        looksLikeTypeArgs(toks, pos)) {
+        TypeName* tn = make<TypeName>();
+        tn->name = static_cast<Name*>(e)->id;
+        pos++;   // <
+        while (true) {
+            tn->typeArgs.push_back(parseType());
+            if (matchOp(",")) continue;
+            if (checkOp(">>")) {
+                // 拆 >> 为单个 >
+                Token gt = cur();
+                gt.text = ">";
+                toks[pos] = gt;
+                break;
+            }
+            break;
+        }
+        expectOp(">");
+        e = tn;
+    }
     while (true) {
         if (checkOp(".")) {
             pos++;
@@ -841,6 +1016,12 @@ AST* Parser::parsePostfix() {
                 expectOp("]");
             }
             e = n;
+        } else if (checkOp("!")) {
+            // 非空断言 x!
+            pos++;
+            TypeNonNull* nn = make<TypeNonNull>();
+            nn->value = e;
+            e = nn;
         } else break;
     }
     return e;
@@ -906,15 +1087,41 @@ AST* Parser::parseAtom() {
     if (t.type == TokType::STRING) {
         pos++;
         if (t.fstring) return parseFString(t);
+        // 反引号模板（含 ${}）→ 模板字面量类型
+        if (t.strVal.find("${") != std::string::npos) {
+            TypeTemplate* tt = make<TypeTemplate>();
+            const std::string& s = t.strVal;
+            std::string buf;
+            for (size_t i = 0; i < s.size(); i++) {
+                if (s[i] == '$' && i + 1 < s.size() && s[i + 1] == '{') {
+                    tt->literals.push_back(buf);
+                    buf.clear();
+                    std::string inner;
+                    i += 2;
+                    int depth = 0;
+                    for (; i < s.size(); i++) {
+                        if (s[i] == '{') depth++;
+                        else if (s[i] == '}') { if (depth == 0) break; depth--; }
+                        inner += s[i];
+                    }
+                    tt->types.push_back(parseSubexpr(inner, t.line, t.col));
+                    continue;
+                }
+                buf += s[i];
+            }
+            tt->literals.push_back(buf);
+            return tt;
+        }
         Constant* n = make<Constant>();
         n->value = t.strVal;
         return n;
     }
-    // 关键字常量
-    if (checkName("True") || checkName("False") || checkName("None")) {
+    // 关键字常量（含 Go 风格 true/false/null 别名）
+    if (checkName("True") || checkName("False") || checkName("None") ||
+        (t.type == TokType::NAME && (t.text == "true" || t.text == "false" || t.text == "null"))) {
         Constant* n = make<Constant>();
-        if (t.text == "True") n->value = true;
-        else if (t.text == "False") n->value = false;
+        if (t.text == "True" || t.text == "true") n->value = true;
+        else if (t.text == "False" || t.text == "false") n->value = false;
         else n->value = nullptr;
         pos++;
         return n;
@@ -933,6 +1140,27 @@ AST* Parser::parseAtom() {
         }
         expectOp("}");
         return n;
+    }
+    // typeof x（类型查询，表达式上下文）
+    if (checkName("typeof")) {
+        TypeQuery* q = make<TypeQuery>();
+        pos++;
+        q->expr = parsePostfix();
+        return q;
+    }
+    // chan T（通道类型，表达式上下文：make(chan int)）
+    if (checkName("chan")) {
+        ChanType* ct = make<ChanType>();
+        pos++;
+        ct->elem = parseTypePostfix();
+        return ct;
+    }
+    // <-ch（通道接收表达式）
+    if (checkOp("<-")) {
+        ChanRecv* cr = make<ChanRecv>();
+        pos++;
+        cr->chan = parsePostfix();
+        return cr;
     }
     // 名称
     if (t.type == TokType::NAME) {
@@ -959,14 +1187,23 @@ AST* Parser::parseAtom() {
         expectOp(")");
         return e;
     }
-    // 列表
+    // 列表 / 列表推导式
     if (checkOp("[")) {
         pos++;
+        if (checkOp("]")) { pos++; List* e = make<List>(); return e; }
+        AST* first = parseTest();
+        if (checkName("for")) {
+            ListComp* lc = make<ListComp>();
+            lc->elt = first;
+            lc->generators = parseComprehensions();
+            expectOp("]");
+            return lc;
+        }
         List* n = make<List>();
-        while (!checkOp("]")) {
+        n->elts.push_back(first);
+        while (matchOp(",")) {
+            if (checkOp("]")) break;
             n->elts.push_back(parseTest());
-            if (!checkOp(",")) break;
-            pos++;
         }
         expectOp("]");
         return n;
@@ -977,10 +1214,19 @@ AST* Parser::parseAtom() {
         if (checkOp("}")) { pos++; Dict* n = make<Dict>(); return n; }
         AST* first = parseTest();
         if (checkOp(":")) {
-            Dict* n = make<Dict>();
             pos++;
+            AST* firstVal = parseTest();
+            if (checkName("for")) {
+                DictComp* dc = make<DictComp>();
+                dc->key = first;
+                dc->value = firstVal;
+                dc->generators = parseComprehensions();
+                expectOp("}");
+                return dc;
+            }
+            Dict* n = make<Dict>();
             n->keys.push_back(first);
-            n->values.push_back(parseTest());
+            n->values.push_back(firstVal);
             while (checkOp(",")) {
                 pos++;
                 if (checkOp("}")) break;
@@ -990,6 +1236,14 @@ AST* Parser::parseAtom() {
             }
             expectOp("}");
             return n;
+        }
+        // 集合 / 集合推导式
+        if (checkName("for")) {
+            SetComp* sc = make<SetComp>();
+            sc->elt = first;
+            sc->generators = parseComprehensions();
+            expectOp("}");
+            return sc;
         }
         Set* n = make<Set>();
         n->elts.push_back(first);
@@ -1002,6 +1256,361 @@ AST* Parser::parseAtom() {
     }
 
     err(strfmt("意外的符号 '", t.text, "'"));
+}
+
+
+// ==================== 新特性语句 ====================
+AST* Parser::parseGo() {
+    Go* n = make<Go>();
+    pos++;   // go
+    AST* e = parsePostfix();
+    if (auto* c = dynamic_cast<Call*>(e)) n->call = c;
+    else {
+        Call* wrap = make<Call>();
+        wrap->func = e;
+        n->call = wrap;
+    }
+    return n;
+}
+
+AST* Parser::parseDefer() {
+    Defer* n = make<Defer>();
+    pos++;   // defer
+    n->value = parsePostfix();
+    if (!dynamic_cast<Call*>(n->value)) {
+        Call* c = make<Call>();
+        c->func = n->value;
+        n->value = c;
+    }
+    return n;
+}
+
+AST* Parser::parseSelect() {
+    Select* n = make<Select>();
+    pos++;   // select
+    expectOp(":");
+    expectType(TokType::NEWLINE, "换行");
+    expectType(TokType::INDENT, "缩进块");
+    while (checkName("case")) {
+        pos++;
+        SelectCase* sc = make<SelectCase>();
+        // case <-ch:  /  case ch <- v:  /  case v := <-ch:
+        if (checkName("default")) {
+            err("default 不带 case 关键字");
+        }
+        AST* lhs = parseTest();
+        if (checkOp(":=")) {
+            pos++;
+            if (auto* nm = dynamic_cast<Name*>(lhs)) sc->target = nm;
+            if (!checkOp("<-")) err("select case 期望 <-");
+            pos++;
+            sc->isRecv = true;
+            sc->chan = parseTest();
+        } else if (checkOp("<-")) {
+            pos++;
+            sc->isRecv = true;
+            sc->chan = parseTest();
+        } else if (auto* cr = dynamic_cast<ChanRecv*>(lhs)) {
+            // case <-ch:（parseTest 已把 <-ch 解析为 ChanRecv）
+            sc->isRecv = true;
+            sc->chan = cr->chan;
+        } else {
+            if (!checkOp("<-")) err("select case 需要 <- 形式");
+            pos++;
+            sc->isRecv = false;
+            sc->chan = lhs;
+            sc->value = parseTest();
+        }
+        sc->body = parseBlock();
+        n->cases.push_back(sc);
+    }
+    // default 分支
+    if (checkName("default")) {
+        pos++;
+        SelectCase* sc = make<SelectCase>();
+        sc->isDefault = true;
+        sc->isRecv = false;
+        sc->body = parseBlock();
+        n->cases.push_back(sc);
+    }
+    expectType(TokType::DEDENT, "块结束");
+    return n;
+}
+
+AST* Parser::parseSwitch() {
+    Switch* n = make<Switch>();
+    pos++;   // switch
+    n->subject = parseExprList();
+    expectOp(":");
+    expectType(TokType::NEWLINE, "换行");
+    expectType(TokType::INDENT, "缩进块");
+    while (checkName("case") || checkName("default")) {
+        SwitchCase* sc = make<SwitchCase>();
+        if (checkName("default")) {
+            pos++;
+            sc->isDefault = true;
+        } else {
+            pos++;   // case
+            while (true) {
+                sc->tests.push_back(parseTest());
+                if (!checkOp(",")) break;
+                pos++;
+            }
+        }
+        sc->body = parseBlock();
+        n->cases.push_back(sc);
+    }
+    expectType(TokType::DEDENT, "块结束");
+    if (n->cases.empty()) err("switch 至少需要一个 case");
+    return n;
+}
+
+AST* Parser::parseTypeAlias() {
+    TypeAlias* n = make<TypeAlias>();
+    pos++;   // type
+    n->name = expectName("类型名").text;
+    expectOp("=");
+    n->type = parseType();
+    expectNewline();
+    return n;
+}
+
+AST* Parser::parseConceptDef() {
+    ConceptDef* n = make<ConceptDef>();
+    pos++;   // concept
+    n->name = expectName("概念名").text;
+    expectOp(":");
+    expectType(TokType::NEWLINE, "换行");
+    expectType(TokType::INDENT, "缩进块");
+    while (!checkType(TokType::DEDENT) && !atEnd()) {
+        if (checkName("def") || checkName("async")) {
+            n->body.push_back(parseFunctionDef({}));
+        } else {
+            err("concept 体内只允许 def 签名");
+        }
+    }
+    expectType(TokType::DEDENT, "块结束");
+    return n;
+}
+
+AST* Parser::parseConstexprDecl() {
+    ConstexprDecl* n = make<ConstexprDecl>();
+    pos++;   // constexpr
+    if (checkName("def") || checkName("async")) {
+        n->isFunction = true;
+        n->value = parseFunctionDef({});
+        if (auto* fd = dynamic_cast<FunctionDef*>(n->value)) n->name = fd->name;
+    } else {
+        n->name = expectName("常量名").text;
+        expectOp("=");
+        n->value = parseTest();
+    }
+    expectNewline();
+    return n;
+}
+
+// ==================== 推导式 ====================
+std::vector<AST*> Parser::parseComprehensions() {
+    std::vector<AST*> gens;
+    while (checkName("for")) {
+        pos++;
+        Comprehension* c = make<Comprehension>();
+        bool saved = noCmp;
+        noCmp = true;
+        c->target = parseExprList();
+        noCmp = saved;
+        if (!checkName("in")) err("推导式缺少 in");
+        pos++;
+        c->iter = parseTest();
+        while (checkName("if")) {
+            pos++;
+            c->ifs.push_back(parseTest());
+        }
+        gens.push_back(c);
+    }
+    return gens;
+}
+
+// ==================== 类型表达式 ====================
+AST* Parser::parseType() {
+    AST* t = parseTypeConditional();
+    return t;
+}
+
+AST* Parser::parseTypeConditional() {
+    AST* check = parseTypeUnion();
+    if (checkName("extends")) {
+        pos++;
+        TypeConditional* tc = make<TypeConditional>();
+        tc->checkType = check;
+        // extends 目标不含 ? 后缀（? 是条件分隔符）
+        tc->extendsType = parseTypePrimary();
+        expectOp("?");
+        tc->thenType = parseType();
+        expectOp(":");
+        tc->elseType = parseType();
+        return tc;
+    }
+    return check;
+}
+
+AST* Parser::parseTypeUnion() {
+    AST* first = parseTypeIntersect();
+    if (!checkOp("|")) return first;
+    TypeUnion* u = make<TypeUnion>();
+    u->types.push_back(first);
+    while (matchOp("|")) u->types.push_back(parseTypeIntersect());
+    return u;
+}
+
+AST* Parser::parseTypeIntersect() {
+    AST* first = parseTypePostfix();
+    if (!checkOp("&")) return first;
+    TypeIntersect* it = make<TypeIntersect>();
+    it->types.push_back(first);
+    while (matchOp("&")) it->types.push_back(parseTypePostfix());
+    return it;
+}
+
+AST* Parser::parseTypePostfix() {
+    AST* t = parseTypePrimary();
+    // 可空后缀 T?
+    while (checkOp("?")) {
+        pos++;
+        TypeOptional* o = make<TypeOptional>();
+        o->inner = t;
+        t = o;
+    }
+    // 泛型后缀（在 NAME 上：Foo<Bar>）——primary已处理；此处仅处理别名后的
+    return t;
+}
+
+AST* Parser::parseTypePrimary() {
+    // typeof expr
+    if (checkName("typeof")) {
+        TypeQuery* q = make<TypeQuery>();
+        pos++;
+        q->expr = parsePostfix();
+        return q;
+    }
+    // keyof T
+    if (checkName("keyof")) {
+        TypeKeyof* k = make<TypeKeyof>();
+        pos++;
+        k->inner = parseTypePostfix();
+        return k;
+    }
+    // infer U
+    if (checkName("infer")) {
+        TypeInfer* inf = make<TypeInfer>();
+        pos++;
+        inf->name = expectName("推断变量").text;
+        return inf;
+    }
+    // chan T
+    if (checkName("chan")) {
+        ChanType* ct = make<ChanType>();
+        pos++;
+        ct->elem = parseTypePostfix();
+        return ct;
+    }
+    // ( type )
+    if (checkOp("(")) {
+        pos++;
+        AST* t = parseType();
+        expectOp(")");
+        return t;
+    }
+    // 模板字面量类型 `a${T}b`
+    if (cur().type == TokType::STRING && cur().text.find('$') != std::string::npos &&
+        !cur().text.empty()) {
+        // 反引号内容含 ${}——解析
+        const std::string& s = cur().strVal;
+        pos++;
+        TypeTemplate* tt = make<TypeTemplate>();
+        std::string buf;
+        for (size_t i = 0; i < s.size(); i++) {
+            if (s[i] == '$' && i + 1 < s.size() && s[i + 1] == '{') {
+                tt->literals.push_back(buf);
+                buf.clear();
+                std::string inner;
+                i += 2;
+                int depth = 0;
+                for (; i < s.size(); i++) {
+                    if (s[i] == '{') depth++;
+                    else if (s[i] == '}') { if (depth == 0) break; depth--; }
+                    inner += s[i];
+                }
+                tt->types.push_back(parseSubexpr(inner, cur().line, cur().col));
+                continue;
+            }
+            buf += s[i];
+        }
+        tt->literals.push_back(buf);
+        return tt;
+    }
+    // 字面量类型
+    if (cur().type == TokType::STRING) {
+        TypeLiteral* tl = make<TypeLiteral>();
+        tl->value = cur().strVal;
+        pos++;
+        return tl;
+    }
+    if (cur().type == TokType::NUMBER) {
+        TypeLiteral* tl = make<TypeLiteral>();
+        if (cur().isFloat) tl->value = cur().floatVal;
+        else tl->value = cur().intVal;
+        pos++;
+        return tl;
+    }
+    if (checkName("True") || checkName("False") || checkName("None")) {
+        TypeLiteral* tl = make<TypeLiteral>();
+        if (cur().text == "True") tl->value = true;
+        else if (cur().text == "False") tl->value = false;
+        else tl->value = nullptr;
+        pos++;
+        return tl;
+    }
+    // 映射类型 {[K in keyof T]: V}
+    if (checkOp("{")) {
+        pos++;
+        TypeMapped* tm = make<TypeMapped>();
+        expectOp("[");
+        tm->keyVar = expectName("映射键变量").text;
+        if (!checkName("in")) err("映射类型缺少 in");
+        pos++;
+        tm->sourceType = parseType();
+        expectOp("]");
+        expectOp(":");
+        tm->valueType = parseType();
+        expectOp("}");
+        return tm;
+    }
+    // 名称类型（含泛型参数）
+    if (cur().type == TokType::NAME) {
+        TypeName* tn = make<TypeName>();
+        tn->name = cur().text;
+        pos++;
+        if (checkOp("<")) {
+            pos++;
+            while (true) {
+                tn->typeArgs.push_back(parseType());
+                if (matchOp(",")) continue;
+                // 兼容 >> 结束（嵌套泛型 List<List<int>>）
+                if (checkOp(">>")) {
+                    // 拆成两个 '>'：手动消费一个
+                    Token gt = cur();
+                    gt.text = ">";
+                    toks[pos] = gt;   // 原地改为单个 >（下次消费）
+                    break;
+                }
+                break;
+            }
+            expectOp(">");
+        }
+        return tn;
+    }
+    err(strfmt("意外的类型起始符号 '", cur().text, "'"));
 }
 
 } // namespace lax

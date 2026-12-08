@@ -207,7 +207,13 @@ std::vector<std::string> allNodeTypes() {
             "BoolOp", "Compare", "Call", "Attribute", "Subscript", "Slice", "Lambda",
             "List", "Tuple", "Set", "Dict", "ObjectLit", "Yield", "arguments", "arg",
             "Alias", "MatchValue", "MatchSingleton", "MatchSequence", "MatchMapping",
-            "MatchAs", "MatchOr"};
+            "MatchAs", "MatchOr",
+            "TypeAlias", "TypeAssert", "TypeNonNull", "TypeQuery", "Await", "Go",
+            "Defer", "Select", "SelectCase", "ChanType", "Switch", "SwitchCase",
+            "Labeled", "ListComp", "DictComp", "SetComp", "Comprehension",
+            "Instanceof", "ConceptDef", "ConstexprDecl",
+            "TypeName", "TypeLiteral", "TypeOptional", "TypeUnion", "TypeIntersect",
+            "TypeKeyof", "TypeConditional", "TypeMapped", "TypeInfer", "TypeTemplate"};
 }
 
 } // namespace ast

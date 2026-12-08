@@ -21,7 +21,7 @@ enum class ObjType : uint8_t {
     Func, NativeFunc, Class, Instance, BoundMethod,
     Cell, Generator, Iterator, File, Module, Code, Slice,
     Pattern, RegexMatch, ExceptionObj, Token, AstNode, ArgParser, ArgNamespace,
-    BoundProperty, EnumItem,
+    BoundProperty, EnumItem, Channel, Code2,
     // 标量类型标记（仅用于内建类型类对象，不用于实际对象）
     Int, Float, Bool, NoneType,
 };

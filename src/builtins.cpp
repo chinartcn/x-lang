@@ -79,8 +79,14 @@ void registerBuiltins(VM& vm) {
         if (v.isBool()) return builtinTypeClass(ObjType::Bool);
         if (v.isNone()) return builtinTypeClass(ObjType::NoneType);
         if (v.isObj()) {
-            if (v.u.obj->type == ObjType::Instance)
-                return Value(v.as<InstanceObj>()->cls);
+            if (v.u.obj->type == ObjType::Instance) {
+                ClassObj* c = v.as<InstanceObj>()->cls;
+                if (c) {
+                    c->incref();   // 共享对象：Value(Obj*) 不自动 incref
+                    return Value(c);
+                }
+                return builtinTypeClass(ObjType::Instance);
+            }
             return builtinTypeClass(v.u.obj->type);
         }
         return Value();
@@ -532,6 +538,54 @@ void registerBuiltins(VM& vm) {
         }
         return vm2.doExec(codeV, nullptr);
     });
+
+    // sleep1ms（select 无 default 时轮询让步）
+    vm.registerBuiltin("sleep1ms", [](VM&, CallArgs&) -> Value {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return Value();
+    });
+
+    // make(chan T, cap?)：创建通道（参数为类型描述字符串）
+    vm.registerBuiltin("make", [](VM& vm2, CallArgs& a) -> Value {
+        if (a.pos.empty()) vm2.runtimeError("make() 需要参数");
+        // make(chan int, 5) / make(chan T)
+        if (a.pos[0].isObj() && a.pos[0].u.obj->type == ObjType::Str) {
+            std::string t = strValue(a.pos[0]);
+            if (t.rfind("chan", 0) == 0) {
+                size_t cap = 0;
+                if (a.pos.size() >= 2 && a.pos[1].isInt()) cap = (size_t)a.pos[1].u.i;
+                return Value(new ChanObj(cap));
+            }
+            vm2.runtimeError(strfmt("make 不支持类型 '", t, "'"));
+        }
+        vm2.runtimeError("make 需要类型参数（如 make(chan int, 5)）");
+    });
+
+    // 装箱类型 Integer/Double/Boolean/String（对象包装 + 自动拆箱）
+    auto makeBoxClass = [&](const char* name, ObjType scalar) {
+        auto* c = new ClassObj();
+        c->name = name;
+        c->isBuiltin = true;
+        c->builtinType = (int)scalar;
+        // 构造：Integer(5) → Instance{attrs.value=标量}
+        auto* initFn = new FuncObj();
+        initFn->name = "__init__";
+        initFn->native = [](VM&, CallArgs& a) -> Value {
+            // self, value（BoundMethod 已传 self）
+            if (a.pos.size() >= 2) {
+                Value self = a.pos[0];
+                if (self.isObj() && self.u.obj->type == ObjType::Instance)
+                    self.as<InstanceObj>()->attrs["value"] = a.pos[1];
+            }
+            return Value();
+        };
+        c->methods["__init__"] = Value(initFn);
+        vm.builtins[name] = Value(c);
+    };
+    makeBoxClass("Integer", ObjType::Int);
+    makeBoxClass("Double", ObjType::Float);
+    makeBoxClass("Boolean", ObjType::Bool);
+    makeBoxClass("String", ObjType::Str);
 
     // 内建类型名 → 类型对象（可调用转换 + isinstance 识别）
     vm.builtins["str"] = builtinTypeClass(ObjType::Str);

@@ -19,6 +19,7 @@ struct Frame {
     ModuleObj* module = nullptr;
     Frame* prev = nullptr;
     GeneratorObj* gen = nullptr;  // 非空：属于该生成器（YIELD 时保存状态）
+    std::vector<std::pair<Value, CallArgs>> defers;   // defer 列表（LIFO）
 
     // 读写操作数
     uint8_t rdU8() { return fn->code[ip++]; }
@@ -92,7 +93,12 @@ public:
 
     const IRProgram* prog = nullptr;
     std::vector<std::string> argv;        // 命令行参数（sys.argv）
-    std::vector<Frame*> callStack;          // 活动帧（回溯）
+    // 活动帧（回溯）——thread_local：goroutine 线程各自独立
+    static thread_local std::vector<Frame*> callStack;
+    std::mutex modMutex;                    // 模块加载锁（goroutine 安全）
+    bool inGoroutine = false;               // goroutine 内禁用 JIT
+    // 概念注册表（名 → 逗号分隔方法名）——ConceptDef 编译期注册
+    std::unordered_map<std::string, std::string> conceptMethods;
     std::unordered_map<std::string, Value> builtins;
     std::unordered_map<std::string, Value> builtinModules;   // 已创建的内置模块
     std::vector<Value> loadedModules;                  // 文件模块缓存（按 IR idx，Value 持有引用）

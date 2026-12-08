@@ -106,6 +106,24 @@ private:
     ast::AST* parseFString(const Token& tok);
     ast::AST* parseSubexpr(const std::string& src, int line, int col);
 
+    // ---- 新特性语句 ----
+    ast::AST* parseGo();
+    ast::AST* parseDefer();
+    ast::AST* parseSelect();
+    ast::AST* parseSwitch();
+    ast::AST* parseTypeAlias();
+    ast::AST* parseConceptDef();
+    ast::AST* parseConstexprDecl();
+    std::vector<ast::AST*> parseComprehensions();
+
+    // ---- 类型表达式 ----
+    ast::AST* parseType();
+    ast::AST* parseTypeConditional();
+    ast::AST* parseTypeUnion();
+    ast::AST* parseTypeIntersect();
+    ast::AST* parseTypePostfix();
+    ast::AST* parseTypePrimary();
+
     // ---- match 模式 ----
     ast::AST* parsePattern();
     ast::AST* parseOrPattern();

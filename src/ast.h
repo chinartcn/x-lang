@@ -56,7 +56,14 @@ public:
     X(BoolOp) X(Compare) X(Call) X(Attribute) X(Subscript) X(Slice) X(Lambda) \
     X(List) X(Tuple) X(Set) X(Dict) X(ObjectLit) X(Yield) X(arguments) X(arg) \
     X(Alias) X(MatchValue) X(MatchSingleton) X(MatchSequence) X(MatchMapping) \
-    X(MatchAs) X(MatchOr)
+    X(MatchAs) X(MatchOr) \
+    X(TypeAlias) X(TypeAssert) X(TypeNonNull) X(TypeQuery) X(Await) X(Go) \
+    X(Defer) X(Select) X(SelectCase) X(ChanType) X(Switch) X(SwitchCase) \
+    X(Labeled) X(ListComp) X(DictComp) X(SetComp) X(Comprehension) \
+    X(Instanceof) X(ConceptDef) X(ConstexprDecl) \
+    X(TypeName) X(TypeLiteral) X(TypeOptional) X(TypeUnion) X(TypeIntersect) \
+    X(TypeKeyof) X(TypeConditional) X(TypeMapped) X(TypeInfer) X(TypeTemplate) \
+    X(ChanRecv) X(ChanSend)
 
 #define LAX_FWD(T) class T;
 LAX_AST_NODES(LAX_FWD)
@@ -88,6 +95,18 @@ public:
     LAX_VISIT_DEFAULT(Alias) LAX_VISIT_DEFAULT(MatchValue) LAX_VISIT_DEFAULT(MatchSingleton)
     LAX_VISIT_DEFAULT(MatchSequence) LAX_VISIT_DEFAULT(MatchMapping)
     LAX_VISIT_DEFAULT(MatchAs) LAX_VISIT_DEFAULT(MatchOr)
+    LAX_VISIT_DEFAULT(TypeAlias) LAX_VISIT_DEFAULT(TypeAssert) LAX_VISIT_DEFAULT(TypeNonNull)
+    LAX_VISIT_DEFAULT(TypeQuery) LAX_VISIT_DEFAULT(Await) LAX_VISIT_DEFAULT(Go)
+    LAX_VISIT_DEFAULT(Defer) LAX_VISIT_DEFAULT(Select) LAX_VISIT_DEFAULT(SelectCase)
+    LAX_VISIT_DEFAULT(ChanType) LAX_VISIT_DEFAULT(Switch) LAX_VISIT_DEFAULT(SwitchCase)
+    LAX_VISIT_DEFAULT(Labeled) LAX_VISIT_DEFAULT(ListComp) LAX_VISIT_DEFAULT(DictComp)
+    LAX_VISIT_DEFAULT(SetComp) LAX_VISIT_DEFAULT(Comprehension)
+    LAX_VISIT_DEFAULT(Instanceof) LAX_VISIT_DEFAULT(ConceptDef) LAX_VISIT_DEFAULT(ConstexprDecl)
+    LAX_VISIT_DEFAULT(TypeName) LAX_VISIT_DEFAULT(TypeLiteral) LAX_VISIT_DEFAULT(TypeOptional)
+    LAX_VISIT_DEFAULT(TypeUnion) LAX_VISIT_DEFAULT(TypeIntersect)
+    LAX_VISIT_DEFAULT(TypeKeyof) LAX_VISIT_DEFAULT(TypeConditional) LAX_VISIT_DEFAULT(TypeMapped)
+    LAX_VISIT_DEFAULT(TypeInfer) LAX_VISIT_DEFAULT(TypeTemplate)
+    LAX_VISIT_DEFAULT(ChanRecv) LAX_VISIT_DEFAULT(ChanSend)
 #undef LAX_VISIT_DEFAULT
 };
 
@@ -242,6 +261,7 @@ public:
     std::string name;
     AST* annotation = nullptr;
     bool vararg = false;   // *args
+    std::string visibility;   // 参数属性：private/public/readonly
     const char* clsName() const override { return "arg"; }
     LAX_ACCEPT(arg)
     std::vector<std::string> fields() const override { return {"name", "annotation", "is_vararg"}; }
@@ -261,13 +281,14 @@ public:
     std::vector<AST*> body;              // stmt*
     std::vector<AST*> decorator_list;    // expr*
     std::vector<std::string> type_params; // 泛型参数 <T, U>
+    bool isAsync = false;                  // async def
     const char* clsName() const override { return "FunctionDef"; }
     LAX_ACCEPT(FunctionDef)
     std::vector<std::string> fields() const override {
-        return {"name", "args", "returns", "body", "decorator_list", "type_params"};
+        return {"name", "args", "returns", "body", "decorator_list", "type_params", "is_async"};
     }
     std::vector<std::string> fieldTypes() const override {
-        return {"identifier", "arguments", "expr?", "stmt*", "expr*", "identifier*"};
+        return {"identifier", "arguments", "expr?", "stmt*", "expr*", "identifier*", "bool"};
     }
     std::vector<AST*> children() const override {
         std::vector<AST*> c;
@@ -280,11 +301,11 @@ public:
     LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD("args", args)
     LAX_GETFIELD("returns", returns) LAX_GETFIELD("body", body)
     LAX_GETFIELD("decorator_list", decorator_list) LAX_GETFIELD("type_params", type_params)
-    LAX_GETFIELD_END
+    LAX_GETFIELD("is_async", isAsync) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD("args", args)
     LAX_SETFIELD("returns", returns) LAX_SETFIELD("body", body)
     LAX_SETFIELD("decorator_list", decorator_list) LAX_SETFIELD("type_params", type_params)
-    LAX_SETFIELD_END
+    LAX_SETFIELD("is_async", isAsync) LAX_SETFIELD_END
 };
 
 class ClassDef : public AST {
@@ -294,13 +315,14 @@ public:
     std::vector<AST*> body;              // stmt*
     std::vector<AST*> decorator_list;    // expr*
     std::vector<std::string> type_params;
+    std::vector<std::string> implements;   // implements I1, I2
     const char* clsName() const override { return "ClassDef"; }
     LAX_ACCEPT(ClassDef)
     std::vector<std::string> fields() const override {
-        return {"name", "bases", "body", "decorator_list", "type_params"};
+        return {"name", "bases", "body", "decorator_list", "type_params", "implements"};
     }
     std::vector<std::string> fieldTypes() const override {
-        return {"identifier", "expr*", "stmt*", "expr*", "identifier*"};
+        return {"identifier", "expr*", "stmt*", "expr*", "identifier*", "identifier*"};
     }
     std::vector<AST*> children() const override {
         std::vector<AST*> c = bases;
@@ -310,10 +332,10 @@ public:
     }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD("bases", bases)
     LAX_GETFIELD("body", body) LAX_GETFIELD("decorator_list", decorator_list)
-    LAX_GETFIELD("type_params", type_params) LAX_GETFIELD_END
+    LAX_GETFIELD("type_params", type_params) LAX_GETFIELD("implements", implements) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD("bases", bases)
     LAX_SETFIELD("body", body) LAX_SETFIELD("decorator_list", decorator_list)
-    LAX_SETFIELD("type_params", type_params) LAX_SETFIELD_END
+    LAX_SETFIELD("type_params", type_params) LAX_SETFIELD("implements", implements) LAX_SETFIELD_END
 };
 
 class InterfaceDef : public AST {
@@ -540,9 +562,32 @@ public:
         LAX_SETFIELD_BEGIN LAX_SETFIELD_END                          \
     };
 LAX_SIMPLE_STMT(Pass)
-LAX_SIMPLE_STMT(Break)
-LAX_SIMPLE_STMT(Continue)
 #undef LAX_SIMPLE_STMT
+
+// Break/Continue 支持标签（break outer）
+class Break : public AST {
+public:
+    std::string label;
+    const char* clsName() const override { return "Break"; }
+    LAX_ACCEPT(Break)
+    std::vector<std::string> fields() const override { return {"label"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier?"}; }
+    std::vector<AST*> children() const override { return {}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("label", label) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("label", label) LAX_SETFIELD_END
+};
+
+class Continue : public AST {
+public:
+    std::string label;
+    const char* clsName() const override { return "Continue"; }
+    LAX_ACCEPT(Continue)
+    std::vector<std::string> fields() const override { return {"label"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier?"}; }
+    std::vector<AST*> children() const override { return {}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("label", label) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("label", label) LAX_SETFIELD_END
+};
 
 // ---- 表达式 ----
 class Constant : public AST {
@@ -856,6 +901,513 @@ public:
     LAX_SETFIELD_BEGIN LAX_SETFIELD("patterns", patterns) LAX_SETFIELD_END
 };
 
+// ==================== 新特性节点 ====================
+// 类型别名：type Name = <type>
+class TypeAlias : public AST {
+public:
+    std::string name;
+    AST* type = nullptr;
+    const char* clsName() const override { return "TypeAlias"; }
+    LAX_ACCEPT(TypeAlias)
+    std::vector<std::string> fields() const override { return {"name", "type_ref"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier", "type"}; }
+    std::vector<AST*> children() const override { return type ? std::vector<AST*>{type} : std::vector<AST*>{}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD("type_ref", type) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD("type_ref", type) LAX_SETFIELD_END
+};
+
+// 类型断言：expr as T / expr satisfies T
+class TypeAssert : public AST {
+public:
+    AST* value = nullptr;
+    AST* type = nullptr;
+    bool satisfies = false;
+    const char* clsName() const override { return "TypeAssert"; }
+    LAX_ACCEPT(TypeAssert)
+    std::vector<std::string> fields() const override { return {"value", "type", "satisfies"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "type", "bool"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{value};
+        if (type) c.push_back(type);
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("value", value) LAX_GETFIELD("type_ref", type)
+    LAX_GETFIELD("satisfies", satisfies) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("value", value) LAX_SETFIELD("type_ref", type)
+    LAX_SETFIELD("satisfies", satisfies) LAX_SETFIELD_END
+};
+
+// 非空断言：expr!
+class TypeNonNull : public AST {
+public:
+    AST* value = nullptr;
+    const char* clsName() const override { return "TypeNonNull"; }
+    LAX_ACCEPT(TypeNonNull)
+    std::vector<std::string> fields() const override { return {"value"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr"}; }
+    std::vector<AST*> children() const override { return {value}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("value", value) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("value", value) LAX_SETFIELD_END
+};
+
+// typeof 类型查询
+class TypeQuery : public AST {
+public:
+    AST* expr = nullptr;
+    const char* clsName() const override { return "TypeQuery"; }
+    LAX_ACCEPT(TypeQuery)
+    std::vector<std::string> fields() const override { return {"expr"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr"}; }
+    std::vector<AST*> children() const override { return {expr}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("expr", expr) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("expr", expr) LAX_SETFIELD_END
+};
+
+// await expr
+class Await : public AST {
+public:
+    AST* value = nullptr;
+    const char* clsName() const override { return "Await"; }
+    LAX_ACCEPT(Await)
+    std::vector<std::string> fields() const override { return {"value"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr"}; }
+    std::vector<AST*> children() const override { return {value}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("value", value) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("value", value) LAX_SETFIELD_END
+};
+
+// go f(args)
+class Go : public AST {
+public:
+    AST* call = nullptr;
+    const char* clsName() const override { return "Go"; }
+    LAX_ACCEPT(Go)
+    std::vector<std::string> fields() const override { return {"call"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr"}; }
+    std::vector<AST*> children() const override { return {call}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("call", call) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("call", call) LAX_SETFIELD_END
+};
+
+// defer expr
+class Defer : public AST {
+public:
+    AST* value = nullptr;
+    const char* clsName() const override { return "Defer"; }
+    LAX_ACCEPT(Defer)
+    std::vector<std::string> fields() const override { return {"value"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr"}; }
+    std::vector<AST*> children() const override { return {value}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("value", value) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("value", value) LAX_SETFIELD_END
+};
+
+// select 语句子句
+class SelectCase : public AST {
+public:
+    AST* chan = nullptr;
+    AST* target = nullptr;
+    AST* value = nullptr;
+    bool isRecv = true;
+    bool isDefault = false;
+    std::vector<AST*> body;
+    const char* clsName() const override { return "SelectCase"; }
+    LAX_ACCEPT(SelectCase)
+    std::vector<std::string> fields() const override {
+        return {"chan", "target", "value", "is_recv", "is_default", "body"};
+    }
+    std::vector<std::string> fieldTypes() const override {
+        return {"expr?", "expr?", "expr?", "bool", "bool", "stmt*"};
+    }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        if (chan) c.push_back(chan);
+        if (target) c.push_back(target);
+        if (value) c.push_back(value);
+        c.insert(c.end(), body.begin(), body.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("chan", chan) LAX_GETFIELD("target", target)
+    LAX_GETFIELD("value", value) LAX_GETFIELD("is_recv", isRecv)
+    LAX_GETFIELD("is_default", isDefault) LAX_GETFIELD("body", body) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("chan", chan) LAX_SETFIELD("target", target)
+    LAX_SETFIELD("value", value) LAX_SETFIELD("is_recv", isRecv)
+    LAX_SETFIELD("is_default", isDefault) LAX_SETFIELD("body", body) LAX_SETFIELD_END
+};
+
+class Select : public AST {
+public:
+    std::vector<AST*> cases;
+    const char* clsName() const override { return "Select"; }
+    LAX_ACCEPT(Select)
+    std::vector<std::string> fields() const override { return {"cases"}; }
+    std::vector<std::string> fieldTypes() const override { return {"select_case*"}; }
+    std::vector<AST*> children() const override { return cases; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("cases", cases) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("cases", cases) LAX_SETFIELD_END
+};
+
+// chan T
+class ChanType : public AST {
+public:
+    AST* elem = nullptr;
+    const char* clsName() const override { return "ChanType"; }
+    LAX_ACCEPT(ChanType)
+    std::vector<std::string> fields() const override { return {"elem"}; }
+    std::vector<std::string> fieldTypes() const override { return {"type"}; }
+    std::vector<AST*> children() const override { return elem ? std::vector<AST*>{elem} : std::vector<AST*>{}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("elem", elem) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("elem", elem) LAX_SETFIELD_END
+};
+
+// switch
+class SwitchCase : public AST {
+public:
+    std::vector<AST*> tests;
+    bool isDefault = false;
+    std::vector<AST*> body;
+    const char* clsName() const override { return "SwitchCase"; }
+    LAX_ACCEPT(SwitchCase)
+    std::vector<std::string> fields() const override { return {"tests", "is_default", "body"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr*", "bool", "stmt*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c = tests;
+        c.insert(c.end(), body.begin(), body.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("tests", tests) LAX_GETFIELD("is_default", isDefault)
+    LAX_GETFIELD("body", body) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("tests", tests) LAX_SETFIELD("is_default", isDefault)
+    LAX_SETFIELD("body", body) LAX_SETFIELD_END
+};
+
+class Switch : public AST {
+public:
+    AST* subject = nullptr;
+    std::vector<AST*> cases;
+    const char* clsName() const override { return "Switch"; }
+    LAX_ACCEPT(Switch)
+    std::vector<std::string> fields() const override { return {"subject", "cases"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "switch_case*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{subject};
+        c.insert(c.end(), cases.begin(), cases.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("subject", subject) LAX_GETFIELD("cases", cases) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("subject", subject) LAX_SETFIELD("cases", cases) LAX_SETFIELD_END
+};
+
+// label: stmt
+class Labeled : public AST {
+public:
+    std::string label;
+    AST* body = nullptr;
+    const char* clsName() const override { return "Labeled"; }
+    LAX_ACCEPT(Labeled)
+    std::vector<std::string> fields() const override { return {"label", "body"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier", "stmt"}; }
+    std::vector<AST*> children() const override { return body ? std::vector<AST*>{body} : std::vector<AST*>{}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("label", label) LAX_GETFIELD("body", body) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("label", label) LAX_SETFIELD("body", body) LAX_SETFIELD_END
+};
+
+// 推导式子句
+class Comprehension : public AST {
+public:
+    AST* target = nullptr;
+    AST* iter = nullptr;
+    std::vector<AST*> ifs;
+    const char* clsName() const override { return "Comprehension"; }
+    LAX_ACCEPT(Comprehension)
+    std::vector<std::string> fields() const override { return {"target", "iter", "ifs"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "expr", "expr*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{target, iter};
+        c.insert(c.end(), ifs.begin(), ifs.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("target", target) LAX_GETFIELD("iter", iter)
+    LAX_GETFIELD("ifs", ifs) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("target", target) LAX_SETFIELD("iter", iter)
+    LAX_SETFIELD("ifs", ifs) LAX_SETFIELD_END
+};
+
+class ListComp : public AST {
+public:
+    AST* elt = nullptr;
+    std::vector<AST*> generators;
+    const char* clsName() const override { return "ListComp"; }
+    LAX_ACCEPT(ListComp)
+    std::vector<std::string> fields() const override { return {"elt", "generators"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "comprehension*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{elt};
+        c.insert(c.end(), generators.begin(), generators.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("elt", elt) LAX_GETFIELD("generators", generators) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("elt", elt) LAX_SETFIELD("generators", generators) LAX_SETFIELD_END
+};
+
+class SetComp : public AST {
+public:
+    AST* elt = nullptr;
+    std::vector<AST*> generators;
+    const char* clsName() const override { return "SetComp"; }
+    LAX_ACCEPT(SetComp)
+    std::vector<std::string> fields() const override { return {"elt", "generators"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "comprehension*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{elt};
+        c.insert(c.end(), generators.begin(), generators.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("elt", elt) LAX_GETFIELD("generators", generators) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("elt", elt) LAX_SETFIELD("generators", generators) LAX_SETFIELD_END
+};
+
+class DictComp : public AST {
+public:
+    AST* key = nullptr;
+    AST* value = nullptr;
+    std::vector<AST*> generators;
+    const char* clsName() const override { return "DictComp"; }
+    LAX_ACCEPT(DictComp)
+    std::vector<std::string> fields() const override { return {"key", "value", "generators"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "expr", "comprehension*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{key, value};
+        c.insert(c.end(), generators.begin(), generators.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("key", key) LAX_GETFIELD("value", value)
+    LAX_GETFIELD("generators", generators) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("key", key) LAX_SETFIELD("value", value)
+    LAX_SETFIELD("generators", generators) LAX_SETFIELD_END
+};
+
+// expr instanceof T
+class Instanceof : public AST {
+public:
+    AST* value = nullptr;
+    AST* type = nullptr;
+    const char* clsName() const override { return "Instanceof"; }
+    LAX_ACCEPT(Instanceof)
+    std::vector<std::string> fields() const override { return {"value", "type_ref"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "type"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{value};
+        if (type) c.push_back(type);
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("value", value) LAX_GETFIELD("type_ref", type) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("value", value) LAX_SETFIELD("type_ref", type) LAX_SETFIELD_END
+};
+
+// concept 定义
+class ConceptDef : public AST {
+public:
+    std::string name;
+    std::vector<AST*> body;
+    const char* clsName() const override { return "ConceptDef"; }
+    LAX_ACCEPT(ConceptDef)
+    std::vector<std::string> fields() const override { return {"name", "body"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier", "stmt*"}; }
+    std::vector<AST*> children() const override { return body; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD("body", body) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD("body", body) LAX_SETFIELD_END
+};
+
+// constexpr 声明
+class ConstexprDecl : public AST {
+public:
+    std::string name;
+    AST* value = nullptr;
+    bool isFunction = false;
+    const char* clsName() const override { return "ConstexprDecl"; }
+    LAX_ACCEPT(ConstexprDecl)
+    std::vector<std::string> fields() const override { return {"name", "value", "is_function"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier", "expr", "bool"}; }
+    std::vector<AST*> children() const override { return value ? std::vector<AST*>{value} : std::vector<AST*>{}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD("value", value)
+    LAX_GETFIELD("is_function", isFunction) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD("value", value)
+    LAX_SETFIELD("is_function", isFunction) LAX_SETFIELD_END
+};
+
+// ==================== 类型表达式节点 ====================
+class TypeName : public AST {
+public:
+    std::string name;
+    std::vector<AST*> typeArgs;
+    const char* clsName() const override { return "TypeName"; }
+    LAX_ACCEPT(TypeName)
+    std::vector<std::string> fields() const override { return {"name", "type_args"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier", "type*"}; }
+    std::vector<AST*> children() const override { return typeArgs; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD("type_args", typeArgs) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD("type_args", typeArgs) LAX_SETFIELD_END
+};
+
+class TypeLiteral : public AST {
+public:
+    FieldValue value;
+    const char* clsName() const override { return "TypeLiteral"; }
+    LAX_ACCEPT(TypeLiteral)
+    std::vector<std::string> fields() const override { return {"value"}; }
+    std::vector<std::string> fieldTypes() const override { return {"constant"}; }
+    std::vector<AST*> children() const override { return {}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("value", value) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("value", value) LAX_SETFIELD_END
+};
+
+class TypeOptional : public AST {
+public:
+    AST* inner = nullptr;
+    const char* clsName() const override { return "TypeOptional"; }
+    LAX_ACCEPT(TypeOptional)
+    std::vector<std::string> fields() const override { return {"inner"}; }
+    std::vector<std::string> fieldTypes() const override { return {"type"}; }
+    std::vector<AST*> children() const override { return inner ? std::vector<AST*>{inner} : std::vector<AST*>{}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("inner", inner) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("inner", inner) LAX_SETFIELD_END
+};
+
+class TypeUnion : public AST {
+public:
+    std::vector<AST*> types;
+    const char* clsName() const override { return "TypeUnion"; }
+    LAX_ACCEPT(TypeUnion)
+    std::vector<std::string> fields() const override { return {"types"}; }
+    std::vector<std::string> fieldTypes() const override { return {"type*"}; }
+    std::vector<AST*> children() const override { return types; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("types", types) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("types", types) LAX_SETFIELD_END
+};
+
+class TypeIntersect : public AST {
+public:
+    std::vector<AST*> types;
+    const char* clsName() const override { return "TypeIntersect"; }
+    LAX_ACCEPT(TypeIntersect)
+    std::vector<std::string> fields() const override { return {"types"}; }
+    std::vector<std::string> fieldTypes() const override { return {"type*"}; }
+    std::vector<AST*> children() const override { return types; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("types", types) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("types", types) LAX_SETFIELD_END
+};
+
+class TypeKeyof : public AST {
+public:
+    AST* inner = nullptr;
+    const char* clsName() const override { return "TypeKeyof"; }
+    LAX_ACCEPT(TypeKeyof)
+    std::vector<std::string> fields() const override { return {"inner"}; }
+    std::vector<std::string> fieldTypes() const override { return {"type"}; }
+    std::vector<AST*> children() const override { return inner ? std::vector<AST*>{inner} : std::vector<AST*>{}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("inner", inner) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("inner", inner) LAX_SETFIELD_END
+};
+
+class TypeConditional : public AST {
+public:
+    AST* checkType = nullptr;
+    AST* extendsType = nullptr;
+    AST* thenType = nullptr;
+    AST* elseType = nullptr;
+    const char* clsName() const override { return "TypeConditional"; }
+    LAX_ACCEPT(TypeConditional)
+    std::vector<std::string> fields() const override { return {"check", "extends", "then", "else"}; }
+    std::vector<std::string> fieldTypes() const override { return {"type", "type", "type", "type"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        if (checkType) c.push_back(checkType);
+        if (extendsType) c.push_back(extendsType);
+        if (thenType) c.push_back(thenType);
+        if (elseType) c.push_back(elseType);
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("check", checkType) LAX_GETFIELD("extends", extendsType)
+    LAX_GETFIELD("then", thenType) LAX_GETFIELD("else", elseType) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("check", checkType) LAX_SETFIELD("extends", extendsType)
+    LAX_SETFIELD("then", thenType) LAX_SETFIELD("else", elseType) LAX_SETFIELD_END
+};
+
+class TypeMapped : public AST {
+public:
+    std::string keyVar;
+    AST* sourceType = nullptr;
+    AST* valueType = nullptr;
+    const char* clsName() const override { return "TypeMapped"; }
+    LAX_ACCEPT(TypeMapped)
+    std::vector<std::string> fields() const override { return {"key_var", "source", "value"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier", "type", "type"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        if (sourceType) c.push_back(sourceType);
+        if (valueType) c.push_back(valueType);
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("key_var", keyVar) LAX_GETFIELD("source", sourceType)
+    LAX_GETFIELD("value", valueType) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("key_var", keyVar) LAX_SETFIELD("source", sourceType)
+    LAX_SETFIELD("value", valueType) LAX_SETFIELD_END
+};
+
+class TypeInfer : public AST {
+public:
+    std::string name;
+    const char* clsName() const override { return "TypeInfer"; }
+    LAX_ACCEPT(TypeInfer)
+    std::vector<std::string> fields() const override { return {"name"}; }
+    std::vector<std::string> fieldTypes() const override { return {"identifier"}; }
+    std::vector<AST*> children() const override { return {}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("name", name) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("name", name) LAX_SETFIELD_END
+};
+
+class TypeTemplate : public AST {
+public:
+    std::vector<std::string> literals;
+    std::vector<AST*> types;
+    const char* clsName() const override { return "TypeTemplate"; }
+    LAX_ACCEPT(TypeTemplate)
+    std::vector<std::string> fields() const override { return {"literals", "types"}; }
+    std::vector<std::string> fieldTypes() const override { return {"string*", "type*"}; }
+    std::vector<AST*> children() const override { return types; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("literals", literals) LAX_GETFIELD("types", types) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("literals", literals) LAX_SETFIELD("types", types) LAX_SETFIELD_END
+};
+
+// <-ch（接收表达式）
+class ChanRecv : public AST {
+public:
+    AST* chan = nullptr;
+    const char* clsName() const override { return "ChanRecv"; }
+    LAX_ACCEPT(ChanRecv)
+    std::vector<std::string> fields() const override { return {"chan"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr"}; }
+    std::vector<AST*> children() const override { return {chan}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("chan", chan) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("chan", chan) LAX_SETFIELD_END
+};
+
+// ch <- v（发送语句）
+class ChanSend : public AST {
+public:
+    AST* chan = nullptr;
+    AST* value = nullptr;
+    const char* clsName() const override { return "ChanSend"; }
+    LAX_ACCEPT(ChanSend)
+    std::vector<std::string> fields() const override { return {"chan", "value"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "expr"}; }
+    std::vector<AST*> children() const override { return {chan, value}; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("chan", chan) LAX_GETFIELD("value", value) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("chan", chan) LAX_SETFIELD("value", value) LAX_SETFIELD_END
+};
+
+
 // Visitor 默认实现（需要完整节点类型）
 #define LAX_VISIT_IMPL(T) inline void Visitor::visit##T(T& n) { visit(n.children()); }
 LAX_VISIT_IMPL(Module) LAX_VISIT_IMPL(ExprStmt) LAX_VISIT_IMPL(Assign)
@@ -875,6 +1427,18 @@ LAX_VISIT_IMPL(Yield) LAX_VISIT_IMPL(arguments) LAX_VISIT_IMPL(arg)
 LAX_VISIT_IMPL(Alias) LAX_VISIT_IMPL(MatchValue) LAX_VISIT_IMPL(MatchSingleton)
 LAX_VISIT_IMPL(MatchSequence) LAX_VISIT_IMPL(MatchMapping)
 LAX_VISIT_IMPL(MatchAs) LAX_VISIT_IMPL(MatchOr)
+LAX_VISIT_IMPL(TypeAlias) LAX_VISIT_IMPL(TypeAssert) LAX_VISIT_IMPL(TypeNonNull)
+LAX_VISIT_IMPL(TypeQuery) LAX_VISIT_IMPL(Await) LAX_VISIT_IMPL(Go)
+LAX_VISIT_IMPL(Defer) LAX_VISIT_IMPL(Select) LAX_VISIT_IMPL(SelectCase)
+LAX_VISIT_IMPL(ChanType) LAX_VISIT_IMPL(Switch) LAX_VISIT_IMPL(SwitchCase)
+LAX_VISIT_IMPL(Labeled) LAX_VISIT_IMPL(ListComp) LAX_VISIT_IMPL(DictComp)
+LAX_VISIT_IMPL(SetComp) LAX_VISIT_IMPL(Comprehension)
+LAX_VISIT_IMPL(Instanceof) LAX_VISIT_IMPL(ConceptDef) LAX_VISIT_IMPL(ConstexprDecl)
+LAX_VISIT_IMPL(TypeName) LAX_VISIT_IMPL(TypeLiteral) LAX_VISIT_IMPL(TypeOptional)
+LAX_VISIT_IMPL(TypeUnion) LAX_VISIT_IMPL(TypeIntersect)
+LAX_VISIT_IMPL(TypeKeyof) LAX_VISIT_IMPL(TypeConditional) LAX_VISIT_IMPL(TypeMapped)
+LAX_VISIT_IMPL(TypeInfer) LAX_VISIT_IMPL(TypeTemplate)
+LAX_VISIT_IMPL(ChanRecv) LAX_VISIT_IMPL(ChanSend)
 #undef LAX_VISIT_IMPL
 
 // 所有节点类型名列表（反射用）

@@ -73,6 +73,7 @@ private:
         std::vector<size_t> breakJumps;
         std::vector<size_t> continueJumps;
         size_t continueTarget = 0;
+        std::string label;    // 标签（break label 用）
     };
 
     struct Gen {
@@ -84,6 +85,8 @@ private:
         int nTemps = 0;                       // 隐藏临时 slot 计数
         int lastLine = 0;                     // 行号表记录
         std::vector<std::pair<uint32_t, uint32_t>> lineTable;
+        int compContainerSlot = -1;            // 推导式容器 slot
+        std::string pendingLabel;              // 待附加到下一循环的标签
     };
 
     // ---------- 成员 ----------
@@ -104,6 +107,12 @@ private:
     void genStmt(ast::AST* node, Gen& g);
     void genExpr(ast::AST* node, Gen& g, bool needValue);
     void genIndexValue(ast::AST* index, Gen& g);   // 下标/切片值（Slice → BUILD_SLICE）
+    void genListComp(ast::AST* node, Gen& g, bool needValue);
+    void genSetComp(ast::AST* node, Gen& g, bool needValue);
+    void genDictComp(ast::AST* node, Gen& g, bool needValue);
+    void genCompLevel(Gen& g, const std::vector<ast::AST*>& gens, size_t level,
+                      ast::AST* elt, uint8_t buildOp, const char* methodName,
+                      const std::vector<ast::AST*>& extraKeys);
     // 模式匹配：subject 通过 loader 压栈；fails 收集失败跳转的操作数位置
     using SubjectLoader = std::function<void(Gen&)>;
     void genPatternTest(ast::AST* pattern, Gen& g, std::vector<size_t>& fails, const SubjectLoader& load);
@@ -131,6 +140,13 @@ private:
     uint32_t compileModuleSource(const std::string& src, const std::string& name);
     void optimize();
     IRFunc& funcAt(uint32_t idx) { return prog.funcs[idx]; }
+    // 类型别名 / 概念 / constexpr 函数（编译期注册）
+    std::unordered_map<std::string, ast::AST*> typeAliases;
+    std::unordered_map<std::string, std::string> conceptRegistry;
+    std::unordered_map<std::string, ast::FunctionDef*> constexprFuncs;
+    std::unordered_map<std::string, std::vector<std::string>> interfaceMethods;  // 接口 → 方法名
+    bool constFoldExprWithArgs(ast::AST* node, const std::vector<ast::FieldValue>& args,
+                               ast::FunctionDef* fn, ast::FieldValue& out);
     // import 预处理结果（AST 节点 → 模块表索引），代码生成期间使用
     std::unordered_map<ast::AST*, uint32_t> importMapStorage;
     std::unordered_map<ast::AST*, uint32_t>* pendingImportMap = nullptr;

@@ -9,6 +9,9 @@ static const std::vector<std::string> KEYWORDS = {
     "and", "or", "pass", "break", "continue", "return", "yield",
     "lambda", "match", "case", "global", "nonlocal", "assert",
     "True", "False", "None", "Object", "as",
+    // 新特性关键字
+    "async", "await", "go", "defer", "select", "chan", "implements",
+    "satisfies", "instanceof", "switch", "concept", "constexpr",
 };
 
 bool isKeyword(const std::string& s) {
@@ -244,7 +247,9 @@ Token Lexer::readOperator() {
         text += s;
     };
 
-    if (startsWith("//=")) take("//=");
+    if (startsWith("<-")) take("<-");
+    else if (startsWith(":=")) take(":=");
+    else if (startsWith("//=")) take("//=");
     else if (startsWith("**=")) take("**=");
     else if (startsWith("<<=")) take("<<=");
     else if (startsWith(">>=")) take(">>=");
@@ -349,6 +354,37 @@ std::vector<Token> Lexer::tokenize() {
             continue;
         }
 
+        // ---- 反引号模板字符串（单行，模板字面量类型/字符串）----
+        if (c == '`') {
+            Token t;
+            t.type = TokType::STRING;
+            t.line = line; t.col = col;
+            advance();
+            std::string content;
+            while (true) {
+                if (atEof() || cur() == '\n') err("未闭合的反引号字符串");
+                if (cur() == '\\') {
+                    advance();
+                    if (atEof()) err("转义不完整");
+                    char e = cur();
+                    if (e == 'n') content += '\n';
+                    else if (e == 't') content += '\t';
+                    else if (e == '`') content += '`';
+                    else if (e == '\\') content += '\\';
+                    else content += e;
+                    advance();
+                    continue;
+                }
+                if (cur() == '`') { advance(); break; }
+                content += cur();
+                advance();
+            }
+            t.strVal = content;
+            t.text = content;
+            out.push_back(t);
+            lastWasNewline = false;
+            continue;
+        }
         // ---- 字符串（含 r / f / rf 前缀）----
         if (c == '"' || c == '\'') {
             out.push_back(readString('\0'));
