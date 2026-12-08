@@ -1,0 +1,441 @@
+// lexer.cpp - x-lang 分词器实现
+#include "lexer.h"
+
+namespace lax {
+
+static const std::vector<std::string> KEYWORDS = {
+    "import", "from", "def", "class", "interface", "enum",
+    "if", "elif", "else", "for", "while", "in", "is", "not",
+    "and", "or", "pass", "break", "continue", "return", "yield",
+    "lambda", "match", "case", "global", "nonlocal", "assert",
+    "True", "False", "None", "Object", "as",
+};
+
+bool isKeyword(const std::string& s) {
+    for (auto& k : KEYWORDS) if (k == s) return true;
+    return false;
+}
+
+Lexer::Lexer(const std::string& src, const std::string& filename)
+    : src(src), filename(filename) {}
+
+void Lexer::skipSpacesAndComments() {
+    while (!atEof()) {
+        char c = cur();
+        if (c == ' ' || c == '\t' || c == '\r') { advance(); continue; }
+        if (c == '#') { while (!atEof() && cur() != '\n') advance(); continue; }
+        break;
+    }
+}
+
+// 解析数字：123, 1.5, .5, 1e10, 0xFF, 0o17, 0b1010, 1_000
+Token Lexer::readNumber() {
+    int startLine = line, startCol = col;
+    std::string text;
+    bool isFloat = false;
+    int64_t intVal = 0;
+    double floatVal = 0;
+
+    auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+    auto isHex = [&](char c) {
+        return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    };
+
+    if (cur() == '0' && (peek() == 'x' || peek() == 'X')) {
+        text += "0x"; advance(); advance();
+        std::string digits;
+        while (!atEof() && (isHex(cur()) || cur() == '_')) {
+            if (cur() != '_') digits += cur();
+            advance();
+        }
+        if (digits.empty()) err("无效的十六进制数字");
+        intVal = (int64_t)strtoull(digits.c_str(), nullptr, 16);
+    } else if (cur() == '0' && (peek() == 'o' || peek() == 'O')) {
+        text += "0o"; advance(); advance();
+        std::string digits;
+        while (!atEof() && ((cur() >= '0' && cur() <= '7') || cur() == '_')) {
+            if (cur() != '_') digits += cur();
+            advance();
+        }
+        if (digits.empty()) err("无效的八进制数字");
+        intVal = (int64_t)strtoull(digits.c_str(), nullptr, 8);
+    } else if (cur() == '0' && (peek() == 'b' || peek() == 'B')) {
+        text += "0b"; advance(); advance();
+        std::string digits;
+        while (!atEof() && (cur() == '0' || cur() == '1' || cur() == '_')) {
+            if (cur() != '_') digits += cur();
+            advance();
+        }
+        if (digits.empty()) err("无效的二进制数字");
+        intVal = (int64_t)strtoull(digits.c_str(), nullptr, 2);
+    } else {
+        std::string num;
+        while (!atEof() && (isDigit(cur()) || cur() == '_')) {
+            if (cur() != '_') num += cur();
+            advance();
+        }
+        if (cur() == '.' && isDigit(peek())) {
+            isFloat = true;
+            num += '.';
+            advance();
+            while (!atEof() && (isDigit(cur()) || cur() == '_')) {
+                if (cur() != '_') num += cur();
+                advance();
+            }
+        } else if (cur() == '.' && !isalpha((unsigned char)peek()) && peek() != '_' && !isdigit((unsigned char)peek())) {
+            // "1." 形式（其后不是标识符）
+            isFloat = true;
+            num += '.';
+            advance();
+        }
+        if (cur() == 'e' || cur() == 'E') {
+            size_t savePos = pos; int saveLine = line, saveCol = col;
+            std::string exp;
+            exp += cur(); advance();
+            if (cur() == '+' || cur() == '-') { exp += cur(); advance(); }
+            if (isDigit(cur())) {
+                isFloat = true;
+                while (!atEof() && (isDigit(cur()) || cur() == '_')) {
+                    if (cur() != '_') exp += cur();
+                    advance();
+                }
+                num += exp;
+            } else {
+                pos = savePos; line = saveLine; col = saveCol;   // 回退：e 属于后续标识符
+            }
+        }
+        if (num.empty()) err("无效的数字");
+        if (isFloat) floatVal = strtod(num.c_str(), nullptr);
+        else intVal = (int64_t)strtoull(num.c_str(), nullptr, 10);
+        text = num;
+    }
+
+    Token t;
+    t.type = TokType::NUMBER; t.text = text;
+    t.line = startLine; t.col = startCol;
+    t.isFloat = isFloat; t.intVal = intVal; t.floatVal = floatVal;
+    return t;
+}
+
+// 解析字符串字面量（从引号开始）；raw 时保留转义
+Token Lexer::readString(char /*prefix*/) {
+    int startLine = line, startCol = col;
+    // raw 状态由调用方写入返回值后回填——这里先按处理转义解析，
+    // raw 模式下调用方会用原始文本覆盖 strVal（见 tokenize）
+    bool raw = false;
+
+    char quote = cur();
+    bool triple = (peek() == quote && peek(2) == quote);
+    std::string content;
+    std::string rawText;   // 原始文本（raw 字符串用，不含引号）
+
+    auto decodeEscape = [&](char e) -> std::string {
+        switch (e) {
+            case 'n': return "\n";
+            case 't': return "\t";
+            case 'r': return "\r";
+            case '0': return "\0";
+            case '\\': return "\\";
+            case '\'': return "'";
+            case '"': return "\"";
+            default: return std::string("\\") + e;
+        }
+    };
+
+    if (triple) {
+        advance(); advance(); advance();
+        if (cur() == '\n') advance();   // 三引号后紧跟的换行丢弃
+        while (true) {
+            if (atEof()) err("未闭合的三引号字符串");
+            if (cur() == '\\') {
+                if (pos + 1 >= src.size()) err("字符串转义不完整");
+                if (raw) { rawText += cur(); advance(); rawText += cur(); advance(); continue; }
+                advance();
+                char e = cur();
+                if (e == 'x') {
+                    advance();
+                    if (!isxdigit((unsigned char)cur()) || !isxdigit((unsigned char)peek()))
+                        err("\\x 后需要两位十六进制数");
+                    std::string hex; hex += cur(); hex += peek();
+                    content += (char)strtol(hex.c_str(), nullptr, 16);
+                    rawText += "\\x"; rawText += hex;
+                    advance(); advance();
+                    continue;
+                }
+                content += decodeEscape(e);
+                rawText += '\\';
+                rawText += e;
+                advance();
+                continue;
+            }
+            if (cur() == quote && peek() == quote && peek(2) == quote) {
+                advance(); advance(); advance();
+                break;
+            }
+            content += cur();
+            rawText += cur();
+            advance();
+        }
+    } else {
+        advance();
+        while (true) {
+            if (atEof() || cur() == '\n') err("未闭合的字符串");
+            if (cur() == '\\') {
+                if (pos + 1 >= src.size()) err("字符串转义不完整");
+                if (raw) { rawText += cur(); advance(); rawText += cur(); advance(); continue; }
+                advance();
+                char e = cur();
+                if (e == 'x') {
+                    advance();
+                    if (!isxdigit((unsigned char)cur()) || !isxdigit((unsigned char)peek()))
+                        err("\\x 后需要两位十六进制数");
+                    std::string hex; hex += cur(); hex += peek();
+                    content += (char)strtol(hex.c_str(), nullptr, 16);
+                    rawText += "\\x"; rawText += hex;
+                    advance(); advance();
+                    continue;
+                }
+                content += decodeEscape(e);
+                rawText += '\\';
+                rawText += e;
+                advance();
+                continue;
+            }
+            if (cur() == quote) { advance(); break; }
+            content += cur();
+            rawText += cur();
+            advance();
+        }
+    }
+
+    Token t;
+    t.type = TokType::STRING;
+    t.line = startLine; t.col = startCol;
+    t.strVal = content;
+    t.text = rawText;   // raw 模式下 tokenize 会用 rawText 覆盖 strVal
+    t.raw = raw;
+    (void)raw;
+    return t;
+}
+
+Token Lexer::readName() {
+    int startLine = line, startCol = col;
+    std::string text;
+    while (!atEof() && (isalnum((unsigned char)cur()) || cur() == '_')) {
+        text += cur(); advance();
+    }
+    Token t; t.type = TokType::NAME; t.text = text;
+    t.line = startLine; t.col = startCol;
+    return t;
+}
+
+Token Lexer::readOperator() {
+    int startLine = line, startCol = col;
+    std::string text;
+    char c = cur();
+
+    auto startsWith = [&](const char* s) {
+        size_t n = strlen(s);
+        if (pos + n > src.size()) return false;
+        return src.compare(pos, n, s) == 0;
+    };
+    auto take = [&](const char* s) {
+        for (const char* p = s; *p; p++) advance();
+        text += s;
+    };
+
+    if (startsWith("//=")) take("//=");
+    else if (startsWith("**=")) take("**=");
+    else if (startsWith("<<=")) take("<<=");
+    else if (startsWith(">>=")) take(">>=");
+    else if (startsWith("==")) take("==");
+    else if (startsWith("!=")) take("!=");
+    else if (startsWith("<=")) take("<=");
+    else if (startsWith(">=")) take(">=");
+    else if (startsWith("+=")) take("+=");
+    else if (startsWith("-=")) take("-=");
+    else if (startsWith("*=")) take("*=");
+    else if (startsWith("/=")) take("/=");
+    else if (startsWith("%=")) take("%=");
+    else if (startsWith("&=")) take("&=");
+    else if (startsWith("|=")) take("|=");
+    else if (startsWith("^=")) take("^=");
+    else if (startsWith("->")) take("->");
+    else if (startsWith("**")) take("**");
+    else if (startsWith("//")) take("//");
+    else if (startsWith("<<")) take("<<");
+    else if (startsWith(">>")) take(">>");
+    else { text += c; advance(); }
+
+    Token t; t.type = TokType::OP; t.text = text;
+    t.line = startLine; t.col = startCol;
+    return t;
+}
+
+void Lexer::handleNewline(std::vector<Token>&) {}
+
+std::vector<Token> Lexer::tokenize() {
+    std::vector<Token> out;
+    auto emitNewline = [&](int lineNo) {
+        Token t; t.type = TokType::NEWLINE; t.text = "";
+        t.line = lineNo; t.col = 1;
+        out.push_back(t);
+    };
+    auto emitDedent = [&](int lineNo, int target) {
+        while (indentStack.size() > 1 && indentStack.back() > target) {
+            Token t; t.type = TokType::DEDENT; t.text = "";
+            t.line = lineNo; t.col = 1;
+            out.push_back(t);
+            indentStack.pop_back();
+        }
+    };
+
+    lastWasNewline = true;   // 文件开头视为行首
+
+    while (true) {
+        // ---- 行首处理：缩进 / 空行 / 注释行 ----
+        if (parenDepth == 0 && lastWasNewline) {
+            int indent = 0;
+            while (!atEof() && (cur() == ' ' || cur() == '\t')) {
+                if (cur() == '\t') err("不支持制表符缩进，请使用空格");
+                indent++;
+                advance();
+            }
+            if (atEof()) break;
+            if (cur() == '\r') { advance(); continue; }
+            if (cur() == '\n') { advance(); continue; }        // 空行：保持行首状态
+            if (cur() == '#') {                                 // 注释行：整行跳过
+                while (!atEof() && cur() != '\n') advance();
+                continue;
+            }
+            // 有效行：产出 INDENT / DEDENT
+            if (indent > indentStack.back()) {
+                Token t; t.type = TokType::INDENT; t.text = "";
+                t.line = line; t.col = 1;
+                out.push_back(t);
+                indentStack.push_back(indent);
+            } else if (indent < indentStack.back()) {
+                emitDedent(line, indent);
+                if (indentStack.back() != indent)
+                    err(strfmt("缩进不匹配：期望 ", indentStack.back(), " 空格，得到 ", indent, " 空格"));
+            }
+            lastWasNewline = false;
+            continue;
+        }
+
+        skipSpacesAndComments();
+        if (atEof()) break;
+
+        char c = cur();
+
+        // ---- 换行 ----
+        if (c == '\n') {
+            if (parenDepth == 0) {
+                emitNewline(line);
+                lastWasNewline = true;
+            }
+            advance();
+            continue;
+        }
+        if (c == '\r') { advance(); continue; }
+
+        // ---- 显式行连接 ----
+        if (c == '\\' && peek() == '\n') { advance(); advance(); continue; }
+
+        // ---- 数字 ----
+        if (isdigit((unsigned char)c) || (c == '.' && isdigit((unsigned char)peek()))) {
+            out.push_back(readNumber());
+            lastWasNewline = false;
+            continue;
+        }
+
+        // ---- 字符串（含 r / f / rf 前缀）----
+        if (c == '"' || c == '\'') {
+            out.push_back(readString('\0'));
+            lastWasNewline = false;
+            continue;
+        }
+        if ((c == 'r' || c == 'f' || c == 'R' || c == 'F') &&
+            (peek() == '"' || peek() == '\'')) {
+            bool raw = (c == 'r' || c == 'R');
+            bool fstr = (c == 'f' || c == 'F');
+            char p2 = peek(), p3 = peek(2);
+            bool doublePrefix = ((p2 == 'r' || p2 == 'R' || p2 == 'f' || p2 == 'F') &&
+                                 (p3 == '"' || p3 == '\''));
+            if (doublePrefix) {
+                if (p2 == 'r' || p2 == 'R') raw = true;
+                if (p2 == 'f' || p2 == 'F') fstr = true;
+                advance(); advance();
+            } else {
+                advance();
+            }
+            Token t = readString('\0');
+            t.raw = raw; t.fstring = fstr;
+            if (raw) t.strVal = t.text;   // raw：保留原始内容
+            if (fstr) {
+                // 解析 f-string 模板为 segments（纯文本 / {表达式}）
+                std::vector<FStrSeg> segs;
+                const std::string& s = t.strVal;
+                std::string buf;
+                int sl = t.line, sc = t.col;
+                for (size_t i = 0; i < s.size(); i++) {
+                    if (s[i] == '{') {
+                        if (i + 1 < s.size() && s[i + 1] == '{') { buf += '{'; i++; continue; }
+                        if (!buf.empty()) { segs.push_back({false, buf, sl, sc}); buf.clear(); }
+                        std::string expr;
+                        int depth = 0;
+                        i++;
+                        for (; i < s.size(); i++) {
+                            if (s[i] == '{') depth++;
+                            else if (s[i] == '}') {
+                                if (depth == 0) break;
+                                depth--;
+                            }
+                            expr += s[i];
+                        }
+                        if (i >= s.size()) err("f-string 表达式未闭合");
+                        segs.push_back({true, expr, sl, sc});
+                        continue;
+                    }
+                    if (s[i] == '}' && i + 1 < s.size() && s[i + 1] == '}') { buf += '}'; i++; continue; }
+                    buf += s[i];
+                }
+                if (!buf.empty()) segs.push_back({false, buf, sl, sc});
+                t.fsegs = std::move(segs);
+            }
+            out.push_back(t);
+            lastWasNewline = false;
+            continue;
+        }
+
+        // ---- 标识符 / 关键字 ----
+        if (isalpha((unsigned char)c) || c == '_') {
+            out.push_back(readName());
+            lastWasNewline = false;
+            continue;
+        }
+
+        // ---- 运算符 ----
+        if (c == '(' || c == '[' || c == '{') parenDepth++;
+        if (c == ')' || c == ']' || c == '}') { if (parenDepth > 0) parenDepth--; }
+        out.push_back(readOperator());
+        lastWasNewline = false;
+    }
+
+    // ---- 收尾：行尾 NEWLINE + 补齐 DEDENT ----
+    if (!out.empty() && out.back().type != TokType::NEWLINE && parenDepth == 0) {
+        emitNewline(line);
+    }
+    while (indentStack.size() > 1) {
+        Token t; t.type = TokType::DEDENT; t.text = "";
+        t.line = line; t.col = 1;
+        out.push_back(t);
+        indentStack.pop_back();
+    }
+    Token eof; eof.type = TokType::EOF_; eof.text = "<EOF>";
+    eof.line = line; eof.col = col;
+    out.push_back(eof);
+    return out;
+}
+
+} // namespace lax

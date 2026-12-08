@@ -1,0 +1,329 @@
+// obj.h - x-lang 运行时对象系统
+#pragma once
+#include "common.h"
+#include "value.h"
+#include "ir.h"
+
+namespace lax {
+
+struct VM;
+struct Frame;
+
+// 调用参数（位置 + 关键字）
+struct CallArgs {
+    std::vector<Value> pos;
+    std::vector<std::pair<std::string, Value>> kw;
+
+    // 按关键字名或位置取参数
+    Value get(const std::string& name, int idx, Value def = Value()) const {
+        for (auto& [k, v] : kw)
+            if (k == name) return v;
+        if (idx >= 0 && idx < (int)pos.size()) return pos[idx];
+        return def;
+    }
+    int argc() const { return (int)(pos.size() + kw.size()); }
+    bool has(const std::string& name) const {
+        for (auto& [k, v] : kw) if (k == name) return true;
+        return false;
+    }
+};
+
+using NativeFunction = std::function<Value(VM&, CallArgs&)>;
+using NativeMethod = std::function<Value(VM&, Value self, CallArgs&)>;
+
+// ---------------------------------------------------------------- 具体对象
+struct StrObj : Obj {
+    static const ObjType TYPE = ObjType::Str;
+    std::string s;
+    explicit StrObj(std::string v) : Obj(ObjType::Str), s(std::move(v)) {}
+};
+
+struct ListObj : Obj {
+    static const ObjType TYPE = ObjType::List;
+    std::vector<Value> items;
+    ListObj() : Obj(ObjType::List) {}
+};
+
+struct TupleObj : Obj {
+    static const ObjType TYPE = ObjType::Tuple;
+    std::vector<Value> items;
+    TupleObj() : Obj(ObjType::Tuple) {}
+};
+
+struct DictObj : Obj {
+    static const ObjType TYPE = ObjType::Dict;
+    std::vector<std::pair<Value, Value>> entries;                       // 保序
+    std::unordered_map<uint64_t, std::vector<size_t>> index;            // hash → 下标
+    DictObj() : Obj(ObjType::Dict) {}
+    void set(const Value& k, const Value& v);
+    bool get(const Value& k, Value& out) const;
+    bool remove(const Value& k);
+    size_t size() const { return entries.size(); }
+};
+
+struct SetObj : Obj {
+    static const ObjType TYPE = ObjType::Set;
+    std::vector<Value> items;
+    std::unordered_map<uint64_t, std::vector<size_t>> index;
+    SetObj() : Obj(ObjType::Set) {}
+    bool add(const Value& v);
+    bool contains(const Value& v) const;
+    bool remove(const Value& v);
+};
+
+struct RangeObj : Obj {
+    static const ObjType TYPE = ObjType::Range;
+    int64_t start = 0, stop = 0, step = 1;
+    RangeObj() : Obj(ObjType::Range) {}
+};
+
+struct SliceObj : Obj {
+    static const ObjType TYPE = ObjType::Slice;
+    Value lower, upper, step;
+    SliceObj() : Obj(ObjType::Slice) {}
+};
+
+struct ModuleObj : Obj {
+    static const ObjType TYPE = ObjType::Module;
+    std::string name;
+    std::unordered_map<std::string, Value> attrs;
+    ModuleObj(std::string n) : Obj(ObjType::Module), name(std::move(n)) {}
+};
+
+struct CellObj : Obj {
+    static const ObjType TYPE = ObjType::Cell;
+    Value v;
+    CellObj() : Obj(ObjType::Cell) {}
+};
+
+struct FuncObj : Obj {
+    static const ObjType TYPE = ObjType::Func;
+    const IRFunc* fn = nullptr;            // 字节码函数（可空）
+    NativeFunction native;                 // 内建/原生函数
+    std::string name;
+    std::vector<Value> defaults;           // 默认值（尾部对齐）
+    std::vector<Value> cells;              // 闭包 cell（Value 包装 CellObj）
+    ModuleObj* module = nullptr;           // 定义所在模块
+    // 反射元数据
+    std::vector<std::string> paramNames;
+    std::vector<std::string> paramAnnos;
+    std::string returnAnno;
+    std::string doc;
+    std::vector<std::string> typeParams;
+    bool isNative() const { return !native; }
+    FuncObj() : Obj(ObjType::Func) {}
+};
+
+struct ClassObj : Obj {
+    static const ObjType TYPE = ObjType::Class;
+    std::string name;
+    std::vector<ClassObj*> bases;
+    std::unordered_map<std::string, Value> methods;   // 方法（函数）
+    std::unordered_map<std::string, Value> attrs;     // 类属性
+    bool isInterface = false;
+    bool isEnum = false;
+    bool isBuiltin = false;       // 内建类型类对象（int/str/...）
+    int builtinType = -1;         // ObjType（isBuiltin 时有效）
+    std::vector<std::string> interfaces;              // 声明实现的接口
+    std::string doc;
+    std::vector<std::string> varAnnotsKeys;           // 类级注解（反射）
+    std::vector<std::string> varAnnotsVals;
+    ClassObj() : Obj(ObjType::Class) {}
+};
+
+struct InstanceObj : Obj {
+    static const ObjType TYPE = ObjType::Instance;
+    ClassObj* cls = nullptr;
+    std::unordered_map<std::string, Value> attrs;
+    InstanceObj() : Obj(ObjType::Instance) {}
+};
+
+struct BoundMethodObj : Obj {
+    static const ObjType TYPE = ObjType::BoundMethod;
+    Value self;
+    Value func;
+    BoundMethodObj() : Obj(ObjType::BoundMethod) {}
+};
+
+struct GeneratorObj : Obj {
+    static const ObjType TYPE = ObjType::Generator;
+    FuncObj* fn = nullptr;
+    bool started = false;
+    bool done = false;
+    // 挂起的帧状态
+    std::vector<Value> locals;
+    std::vector<Value> cells;
+    std::vector<Value> derefs;
+    std::vector<Value> stack;
+    size_t ip = 0;
+    ModuleObj* module = nullptr;
+    GeneratorObj() : Obj(ObjType::Generator) {}
+};
+
+// 迭代器
+struct IteratorObj : Obj {
+    static const ObjType TYPE = ObjType::Iterator;
+    enum Kind { ListIt, StrIt, DictIt, SetIt, RangeIt, GenIt, MapIt, FilterIt,
+                ZipIt, EnumIt, ReversedIt, CustomIt } kind = ListIt;
+    //源数据
+    Value src;                 // list/str/dict/set/range/generator/自定义
+    size_t index = 0;
+    // map/filter
+    Value mapFunc;
+    Value zipOther;
+    int64_t enumStart = 0;
+    IteratorObj(Kind k) : Obj(ObjType::Iterator), kind(k) {}
+    IteratorObj() : Obj(ObjType::Iterator) {}
+};
+
+struct FileObj : Obj {
+    static const ObjType TYPE = ObjType::File;
+    FILE* fp = nullptr;
+    std::string path;
+    std::string mode;
+    bool closed = false;
+    bool owned = true;
+    FileObj() : Obj(ObjType::File) {}
+    ~FileObj() override {
+        if (fp && owned && !closed) fclose(fp);
+    }
+};
+
+struct ExceptionObj : Obj {
+    static const ObjType TYPE = ObjType::ExceptionObj;
+    std::string type;      // 如 "AssertionError" / "TypeError"
+    std::string message;
+    ExceptionObj(std::string t, std::string m)
+        : Obj(ObjType::ExceptionObj), type(std::move(t)), message(std::move(m)) {}
+};
+
+struct TokenObj : Obj {
+    static const ObjType TYPE = ObjType::Token;
+    std::string type;      // "NAME" / "NUMBER" / ...
+    std::string text;      // 原始文本
+    std::string string;    // 解码后的字符串值（STRING）
+    int line = 0, col = 0;
+    bool isFloat = false;
+    double floatVal = 0;
+    int64_t intVal = 0;
+    TokenObj() : Obj(ObjType::Token) {}
+};
+
+// AST 节点对象（ast 模块暴露给 .x）
+struct AstNodeObj : Obj {
+    static const ObjType TYPE = ObjType::AstNode;
+    void* node = nullptr;               // ast::AST*
+    std::shared_ptr<void> arena;        // 保活 arena（Parser 的 arena）
+    std::string typeName;
+    AstNodeObj() : Obj(ObjType::AstNode) {}
+};
+
+// 正则
+struct PatternObj : Obj {
+    static const ObjType TYPE = ObjType::Pattern;
+    void* regex = nullptr;              // std::regex*
+    std::string pattern;
+    PatternObj() : Obj(ObjType::Pattern) {}
+    ~PatternObj() override;
+};
+
+struct RegexMatchObj : Obj {
+    static const ObjType TYPE = ObjType::RegexMatch;
+    void* smatch = nullptr;             // std::smatch*
+    std::string subject;
+    PatternObj* pattern = nullptr;
+    RegexMatchObj() : Obj(ObjType::RegexMatch) {}
+    ~RegexMatchObj() override;
+};
+
+// argparse
+struct ArgSpec {
+    std::string flags;       // "--name" 或 "-n, --name"
+    std::string dest;
+    std::string help;
+    std::string type = "str";
+    Value defaultValue;
+    bool hasDefault = false;
+    bool isPositional = false;
+    bool isFlag = false;     // store_true
+    bool required = false;
+    std::string choices;     // 逗号分隔（可选）
+};
+
+struct ArgParserObj : Obj {
+    static const ObjType TYPE = ObjType::ArgParser;
+    std::string prog;
+    std::string description;
+    std::vector<ArgSpec> specs;
+    ArgParserObj() : Obj(ObjType::ArgParser) {}
+};
+
+struct ArgNamespaceObj : Obj {
+    static const ObjType TYPE = ObjType::ArgNamespace;
+    std::unordered_map<std::string, Value> attrs;
+    ArgNamespaceObj() : Obj(ObjType::ArgNamespace) {}
+};
+
+// compile() 产生的代码对象
+struct CodeObj : Obj {
+    static const ObjType TYPE = ObjType::Code;
+    std::shared_ptr<struct IRProgram> prog;
+    uint32_t funcIdx = 0;
+    std::string filename;
+    std::string mode;      // "exec" / "eval" / "single"
+    CodeObj() : Obj(ObjType::Code) {}
+};
+
+// ---------------------------------------------------------------- 公共辅助
+std::string typeNameOf(const Value& v);              // 类型名（"int"/"str"/"list"...）
+std::string reprValue(const Value& v);               // repr
+std::string strValue(const Value& v);                // str
+bool equalValue(const Value& a, const Value& b);
+uint64_t hashValue(const Value& v);
+bool truthy(const Value& v);
+
+// 对象方法查找（含内建类型方法表、类方法绑定）
+bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out);
+// 属性读取（LOAD_ATTR 共用）
+bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out);
+// 属性写入
+void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v);
+// dir() 支持
+std::vector<std::string> dirOf(const Value& v);
+
+// 内建类型方法表
+const std::unordered_map<std::string, NativeMethod>& strMethods();
+const std::unordered_map<std::string, NativeMethod>& listMethods();
+const std::unordered_map<std::string, NativeMethod>& dictMethods();
+const std::unordered_map<std::string, NativeMethod>& setMethods();
+const std::unordered_map<std::string, NativeMethod>& tupleMethods();
+const std::unordered_map<std::string, NativeMethod>& funcMethods();
+const std::unordered_map<std::string, NativeMethod>& genMethods();
+const std::unordered_map<std::string, NativeMethod>& fileMethods();
+const std::unordered_map<std::string, NativeMethod>& objMethods();     // Object 字面量/通用实例
+const std::unordered_map<std::string, NativeMethod>& moduleMethods();
+const std::unordered_map<std::string, NativeMethod>& intMethods();
+const std::unordered_map<std::string, NativeMethod>& floatMethods();
+
+const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t);
+
+// 创建字符串对象（带驻留不必要）
+StrObj* makeStr(const std::string& s);
+
+// 下标/切片
+bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out);
+void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v);
+// 二元运算 / 比较（op 为指令码 OP_BINARY_* / OP_COMPARE_*）
+bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm);
+bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm);
+// 内建类型类对象（单例）
+class ClassObj;
+Value builtinTypeClass(ObjType t);   // 内建类型类对象（单例，返回持有引用的 Value）
+// 正则匹配创建（subject 存入对象成员，smatch 指向该持久副本）
+// mode: 0=search, 1=match(锚定开头), 2=fullmatch；失败返回 None
+Value makeRegexMatch(PatternObj* p, const std::string& subj, int mode = 0);
+// 迭代
+bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue);
+Value makeIterator(VM& vm, const Value& v);
+
+} // namespace lax

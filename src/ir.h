@@ -1,0 +1,194 @@
+// ir.h - x-lang 字节码 IR：指令集定义、程序结构、二进制序列化
+#pragma once
+#include "common.h"
+
+namespace lax {
+
+// ---------------------------------------------------------------- 指令集
+enum Op : uint8_t {
+    OP_NOP = 0,
+    OP_POP,
+    OP_DUP,
+    OP_DUP2,
+
+    OP_PUSH_CONST,        // u32 const_idx
+
+    OP_LOAD_LOCAL,        // u16 slot
+    OP_STORE_LOCAL,       // u16 slot
+    OP_LOAD_CELL,         // u16 idx   （本函数定义的 cell）
+    OP_STORE_CELL,        // u16 idx
+    OP_LOAD_DEREF,        // u16 idx   （继承的外层 cell）
+    OP_STORE_DEREF,       // u16 idx
+    OP_LOAD_GLOBAL,       // u32 name_idx
+    OP_STORE_GLOBAL,      // u32 name_idx
+
+    OP_LOAD_ATTR,         // u32 name_idx
+    OP_STORE_ATTR,        // u32 name_idx
+    OP_LOAD_METHOD,       // u32 name_idx
+    OP_LOAD_INDEX,
+    OP_STORE_INDEX,
+
+    OP_CALL,              // u16 npos, u16 nkw, nkw*u32 kw_name_idx
+    OP_CALL_METHOD,       // u16 npos, u16 nkw, nkw*u32 kw_name_idx
+    OP_CALL_EXPAND,       // u16 n_fixed, u16 nkw, nkw*u32 kw_name_idx（栈: func, fixed..., iterable, kw...）
+    OP_MAKE_FUNCTION,     // u32 func_idx, u16 n_defaults, u16 n_free, n_free*u32 name_idx
+    OP_MAKE_CLASS,        // u32 class_idx, u16 n_bases, u16 n_free, n_free*u32 name_idx（栈: bases...）
+    OP_MAKE_INTERFACE,    // u32 class_idx, u16 n_free, n_free*u32 name_idx
+
+    OP_BUILD_LIST,        // u16 n
+    OP_BUILD_TUPLE,       // u16 n
+    OP_BUILD_SET,         // u16 n
+    OP_BUILD_DICT,        // u16 n
+    OP_BUILD_OBJECT,      // u16 n, n*u32 name_idx（对象字面量）
+    OP_BUILD_SLICE,       // u8 flags(bit0 lower, bit1 upper, bit2 step)
+    OP_UNPACK_SEQUENCE,   // u16 n
+
+    OP_JUMP,              // i32 rel
+    OP_JUMP_IF_FALSE,     // i32 rel
+    OP_JUMP_IF_TRUE,      // i32 rel
+    OP_JUMP_IF_FALSE_OR_POP,  // i32 rel
+    OP_JUMP_IF_TRUE_OR_POP,   // i32 rel
+
+    OP_BINARY_ADD, OP_BINARY_SUB, OP_BINARY_MUL, OP_BINARY_DIV,
+    OP_BINARY_MOD, OP_BINARY_POW, OP_BINARY_FLOORDIV,
+    OP_BINARY_LSHIFT, OP_BINARY_RSHIFT,
+    OP_BINARY_BAND, OP_BINARY_BOR, OP_BINARY_BXOR,
+    OP_UNARY_NEG, OP_UNARY_POS, OP_UNARY_NOT, OP_UNARY_INVERT,
+
+    OP_COMPARE_EQ, OP_COMPARE_NE, OP_COMPARE_LT, OP_COMPARE_LE,
+    OP_COMPARE_GT, OP_COMPARE_GE, OP_COMPARE_IS, OP_COMPARE_IS_NOT,
+    OP_COMPARE_IN, OP_COMPARE_NOT_IN,
+
+    OP_GET_ITER,
+    OP_FOR_ITER,          // i32 rel（耗尽时跳转）
+    OP_RETURN,
+    OP_YIELD,
+    OP_ASSERT,            // u8 has_msg
+    OP_IMPORT_MODULE,     // u32 module_idx（push 模块对象）
+    OP_IMPORT_ATTR,       // u32 name_idx（栈顶模块 → push 属性）
+    OP_LOAD_LOCALS,       // 当前帧 locals → dict（反射）
+    OP_HALT,              // 主程序结束
+    OP__COUNT
+};
+
+// 指令格式描述（反汇编 / JIT 用）
+struct OpInfo {
+    const char* name;
+    const char* fmt;   // 操作数格式串："none" "u16" "u32" "i32" "u32,u16,u16,var-u32" 等
+};
+const OpInfo& opInfo(uint8_t op);
+
+// 解码结果
+struct DecodedInsn {
+    uint8_t op;
+    size_t length;         // 指令总字节数（含操作数）
+    // 常用操作数
+    uint32_t u32a = 0, u32b = 0;
+    uint16_t u16a = 0, u16b = 0;
+    int32_t i32a = 0;
+    uint8_t u8a = 0;
+    std::vector<uint32_t> varU32;   // 变长 u32 操作数
+};
+
+// 解码一条指令（code 为字节流，ip 为偏移）
+DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip);
+
+// ---------------------------------------------------------------- IR 数据结构
+enum IRConstType : uint8_t { KC_NONE = 0, KC_BOOL, KC_INT, KC_FLOAT, KC_STR };
+
+struct IRConst {
+    uint8_t type = KC_NONE;
+    union { bool b; int64_t i; double d; };
+    std::string s;
+    IRConst() : b(false) {}
+};
+
+// 函数标志
+enum FuncFlags : uint8_t {
+    FF_GENERATOR = 1 << 0,
+    FF_METHOD = 1 << 1,       // 类方法（第一个参数为 self）
+    FF_LAMBDA = 1 << 2,
+    FF_MODULE = 1 << 3,       // 模块入口（顶层代码）
+    FF_CLASSBODY = 1 << 4,    // 类体执行函数
+    FF_VARARG = 1 << 5,       // 最后一个参数是 *args
+};
+
+struct IRFunc {
+    std::string name;
+    uint32_t name_idx = UINT32_MAX;
+    uint8_t flags = 0;
+    uint16_t n_params = 0;
+    uint16_t n_locals = 0;      // 帧大小（含参数）
+    uint16_t n_cells = 0;       // 本函数定义的 cell 数
+    uint16_t n_free = 0;        // 继承的自由变量数
+    std::vector<uint32_t> free_names;  // 自由变量名索引（n_free 项）
+    std::vector<uint32_t> cell_names;  // 本函数 cell 变量名索引（n_cells 项）
+    std::vector<uint32_t> local_names; // 每个 slot 的名字索引（n_locals 项，UINT32_MAX=隐藏临时）
+    std::vector<uint8_t> code;
+    // 反射元数据
+    std::vector<uint32_t> param_anno_idx;   // 参数注解（字符串常量索引，UINT32_MAX 无）
+    uint32_t return_anno_idx = UINT32_MAX;
+    uint32_t doc_idx = UINT32_MAX;          // 文档字符串（常量索引）
+    std::vector<std::string> type_params;   // 泛型参数名
+    std::vector<uint32_t> default_idx;      // 默认值相关（预留）
+    int line = 0;
+    // 行号表：(code_offset, line)，只在变化时记录
+    std::vector<std::pair<uint32_t, uint32_t>> lineTable;
+};
+
+// 类标志
+enum ClassFlags : uint8_t {
+    CF_INTERFACE = 1 << 0,
+    CF_ENUM = 1 << 1,
+};
+
+struct IRClass {
+    std::string name;
+    uint32_t name_idx = UINT32_MAX;
+    uint32_t body_func = 0;      // 类体函数索引
+    uint8_t flags = 0;
+    std::vector<uint32_t> base_expr_hints;   // 预留
+    std::vector<std::string> interfaces;     // 实现的接口名（反射）
+    std::vector<std::pair<uint32_t, uint32_t>> varAnnots;  // 类级变量注解 (name_idx -> const_idx)
+    uint32_t doc_idx = UINT32_MAX;           // 文档字符串
+    int line = 0;
+};
+
+// 模块表项（import 处理结果）
+enum IRModuleKind : uint8_t { IRMOD_BUILTIN = 0, IRMOD_FILE = 1 };
+struct IRModuleEntry {
+    std::string name;        // 模块名（如 "os" / "a.b"）
+    uint8_t kind = IRMOD_BUILTIN;
+    uint32_t func_idx = 0;   // file 模块入口函数
+};
+
+// 完整程序
+struct IRProgram {
+    std::vector<IRConst> consts;
+    std::vector<std::string> names;      // 名字池
+    std::vector<IRFunc> funcs;
+    std::vector<IRClass> classes;
+    std::vector<IRModuleEntry> modules;
+    uint32_t main_func = 0;
+    std::string source_name;             // 主文件名
+    uint32_t flags = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> moduleVarAnnots;  // 模块级变量注解
+    // 内嵌扩展（name + .so 字节）——build --ext 时填充
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> extensions;
+
+    // 查找/创建
+    uint32_t addConst(const IRConst& c);     // 去重
+    uint32_t addName(const std::string& n);
+    uint32_t addFunc(IRFunc f);
+};
+
+// ---------------------------------------------------------------- 序列化
+// 格式: magic(6) "LAXIR\0" | u16 version | sections...
+// 每个 section: u8 tag | u32 size | payload
+std::vector<uint8_t> serializeIR(const IRProgram& p);
+IRProgram deserializeIR(const std::vector<uint8_t>& bytes);
+
+// 反汇编（lax ast --disasm / 调试）
+std::string disassemble(const IRProgram& p);
+
+} // namespace lax

@@ -1,0 +1,2949 @@
+// obj.cpp - 运行时对象系统：表示辅助、方法表、属性、迭代
+#include "obj.h"
+#include "vm.h"
+#include "ast.h"
+#include <cmath>
+#include <regex>
+#include <algorithm>
+
+namespace lax {
+
+// ---------------------------------------------------------------- 基础辅助
+std::string typeNameOf(const Value& v) {
+    switch (v.tag) {
+        case TAG_NONE: return "NoneType";
+        case TAG_BOOL: return "bool";
+        case TAG_INT: return "int";
+        case TAG_FLOAT: return "float";
+        case TAG_OBJ: {
+            switch (v.u.obj->type) {
+                case ObjType::Str: return "str";
+                case ObjType::List: return "list";
+                case ObjType::Tuple: return "tuple";
+                case ObjType::Dict: return "dict";
+                case ObjType::Set: return "set";
+                case ObjType::Range: return "range";
+                case ObjType::Func: return "function";
+                case ObjType::Class: return "type";
+                case ObjType::Instance: return v.as<InstanceObj>()->cls
+                                          ? v.as<InstanceObj>()->cls->name : "object";
+                case ObjType::BoundMethod: return "method";
+                case ObjType::Generator: return "generator";
+                case ObjType::Iterator: return "iterator";
+                case ObjType::File: return "file";
+                case ObjType::Module: return "module";
+                case ObjType::Code: return "code";
+                case ObjType::Slice: return "slice";
+                case ObjType::Cell: return "cell";
+                case ObjType::Pattern: return "pattern";
+                case ObjType::RegexMatch: return "match";
+                case ObjType::ExceptionObj: return v.as<ExceptionObj>()->type;
+                case ObjType::Token: return "token";
+                case ObjType::AstNode: return "ast." + v.as<AstNodeObj>()->typeName;
+                case ObjType::ArgParser: return "ArgumentParser";
+                case ObjType::ArgNamespace: return "Namespace";
+                case ObjType::BoundProperty: return "property";
+                case ObjType::EnumItem: return "enumitem";
+            }
+            return "object";
+        }
+    }
+    return "object";
+}
+
+bool truthy(const Value& v) { return v.isTrue(); }
+
+bool Value::isTrue() const {
+    switch (tag) {
+        case TAG_NONE: return false;
+        case TAG_BOOL: return u.b;
+        case TAG_INT: return u.i != 0;
+        case TAG_FLOAT: return u.d != 0.0 && u.d == u.d;
+        case TAG_OBJ: {
+            switch (u.obj->type) {
+                case ObjType::Str: return static_cast<StrObj*>(u.obj)->s.size() > 0;
+                case ObjType::List: return static_cast<ListObj*>(u.obj)->items.size() > 0;
+                case ObjType::Tuple: return static_cast<TupleObj*>(u.obj)->items.size() > 0;
+                case ObjType::Dict: return static_cast<DictObj*>(u.obj)->entries.size() > 0;
+                case ObjType::Set: return static_cast<SetObj*>(u.obj)->items.size() > 0;
+                default: return true;
+            }
+        }
+        default: return true;
+    }
+}
+
+bool equalValue(const Value& a, const Value& b) {
+    if (a.tag == b.tag) {
+        switch (a.tag) {
+            case TAG_NONE: return true;
+            case TAG_BOOL: return a.u.b == b.u.b;
+            case TAG_INT: return a.u.i == b.u.i;
+            case TAG_FLOAT: return a.u.d == b.u.d;
+            case TAG_OBJ: {
+                Obj* x = a.u.obj;
+                Obj* y = b.u.obj;
+                if (x == y) return true;
+                if (x->type != y->type) {
+                    // 容器与非容器不等
+                    return false;
+                }
+                switch (x->type) {
+                    case ObjType::Str: return a.as<StrObj>()->s == b.as<StrObj>()->s;
+                    case ObjType::List: {
+                        auto& xi = a.as<ListObj>()->items;
+                        auto& yi = b.as<ListObj>()->items;
+                        if (xi.size() != yi.size()) return false;
+                        for (size_t i = 0; i < xi.size(); i++)
+                            if (!equalValue(xi[i], yi[i])) return false;
+                        return true;
+                    }
+                    case ObjType::Tuple: {
+                        auto& xi = a.as<TupleObj>()->items;
+                        auto& yi = b.as<TupleObj>()->items;
+                        if (xi.size() != yi.size()) return false;
+                        for (size_t i = 0; i < xi.size(); i++)
+                            if (!equalValue(xi[i], yi[i])) return false;
+                        return true;
+                    }
+                    case ObjType::Set: {
+                        auto& xi = a.as<SetObj>()->items;
+                        auto& yi = b.as<SetObj>()->items;
+                        if (xi.size() != yi.size()) return false;
+                        for (auto& v : xi)
+                            if (!b.as<SetObj>()->contains(v)) return false;
+                        (void)yi;
+                        return true;
+                    }
+                    case ObjType::Dict: {
+                        auto* xd = a.as<DictObj>();
+                        auto* yd = b.as<DictObj>();
+                        if (xd->entries.size() != yd->entries.size()) return false;
+                        for (auto& e : xd->entries) {
+                            Value out;
+                            if (!yd->get(e.first, out)) return false;
+                            if (!equalValue(e.second, out)) return false;
+                        }
+                        return true;
+                    }
+                    default: return false;
+                }
+            }
+        }
+        return false;
+    }
+    // 跨类型：int/float 数值比较
+    if (a.isNum() && b.isNum()) {
+        double x = a.isInt() ? (double)a.u.i : a.u.d;
+        double y = b.isInt() ? (double)b.u.i : b.u.d;
+        return x == y;
+    }
+    return false;
+}
+
+uint64_t hashValue(const Value& v) {
+    switch (v.tag) {
+        case TAG_NONE: return 0x9e3779b97f4a7c15ULL;
+        case TAG_BOOL: return v.u.b ? 1231 : 1237;
+        case TAG_INT: {
+            uint64_t u = (uint64_t)v.u.i;
+            // 与 float 统一：小整数按 double 语义（1 == 1.0 同 hash）
+            double d = (double)v.u.i;
+            if ((int64_t)d == v.u.i && fabs(d) < (double)(1LL << 53)) {
+                uint64_t fu;
+                memcpy(&fu, &d, 8);
+                return fu * 0x9e3779b97f4a7c15ULL;
+            }
+            u ^= u >> 33; u *= 0xff51afd7ed558ccdULL;
+            u ^= u >> 33; u *= 0xc4ceb9fe1a85ec53ULL;
+            u ^= u >> 33;
+            return u;
+        }
+        case TAG_FLOAT: {
+            double d = v.u.d;
+            if (d == 0) d = 0;   // -0.0 == 0.0
+            uint64_t fu;
+            memcpy(&fu, &d, 8);
+            return fu * 0x9e3779b97f4a7c15ULL;
+        }
+        case TAG_OBJ: {
+            Obj* o = v.u.obj;
+            uint64_t h = 14695981039346656037ULL;
+            auto mix = [&](const void* data, size_t n) {
+                const uint8_t* p = (const uint8_t*)data;
+                for (size_t i = 0; i < n; i++) {
+                    h ^= p[i];
+                    h *= 1099511628211ULL;
+                }
+            };
+            switch (o->type) {
+                case ObjType::Str: {
+                    auto& s = v.as<StrObj>()->s;
+                    mix(s.data(), s.size());
+                    return h;
+                }
+                case ObjType::Tuple: {
+                    for (auto& x : v.as<TupleObj>()->items) {
+                        uint64_t hx = hashValue(x);
+                        mix(&hx, 8);
+                    }
+                    return h;
+                }
+                default: {
+                    uint64_t u = (uint64_t)(uintptr_t)o;
+                    return u * 0x9e3779b97f4a7c15ULL;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- repr / str
+static void reprInto(const Value& v, std::string& out, int depth);
+
+static void reprString(const std::string& s, std::string& out) {
+    bool useSingle = s.find('\'') != std::string::npos && s.find('"') == std::string::npos;
+    out += useSingle ? "'" : "\"";
+    for (char c : s) {
+        switch (c) {
+            case '\n': out += "\\n"; break;
+            case '\t': out += "\\t"; break;
+            case '\r': out += "\\r"; break;
+            case '\\': out += "\\\\"; break;
+            default:
+                if (useSingle && c == '\'') out += "\\'";
+                else if (!useSingle && c == '"') out += "\\\"";
+                else if ((unsigned char)c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof buf, "\\x%02x", (unsigned char)c);
+                    out += buf;
+                } else out += c;
+        }
+    }
+    out += useSingle ? "'" : "\"";
+}
+
+static void reprInto(const Value& v, std::string& out, int depth) {
+    if (depth > 32) { out += "..."; return; }
+    switch (v.tag) {
+        case TAG_NONE: out += "None"; return;
+        case TAG_BOOL: out += v.u.b ? "True" : "False"; return;
+        case TAG_INT: out += std::to_string(v.u.i); return;
+        case TAG_FLOAT: {
+            double d = v.u.d;
+            if (d != d) { out += "nan"; return; }
+            if (d == INFINITY) { out += "inf"; return; }
+            if (d == -INFINITY) { out += "-inf"; return; }
+            char buf[64];
+            if (d == (double)(int64_t)d && fabs(d) < 1e16) {
+                snprintf(buf, sizeof buf, "%.1f", d);
+                out += buf;
+            } else {
+                snprintf(buf, sizeof buf, "%.17g", d);
+                // 精简尾零
+                std::string s(buf);
+                if (s.find('.') != std::string::npos && s.find('e') == std::string::npos) {
+                    while (!s.empty() && s.back() == '0') s.pop_back();
+                    if (!s.empty() && s.back() == '.') s.pop_back();
+                    if (s.empty()) s = "0";
+                }
+                out += s;
+            }
+            return;
+        }
+        case TAG_OBJ: {
+            Obj* o = v.u.obj;
+            switch (o->type) {
+                case ObjType::Str: reprString(v.as<StrObj>()->s, out); return;
+                case ObjType::List: {
+                    auto& items = v.as<ListObj>()->items;
+                    out += "[";
+                    for (size_t i = 0; i < items.size(); i++) {
+                        if (i) out += ", ";
+                        reprInto(items[i], out, depth + 1);
+                    }
+                    out += "]";
+                    return;
+                }
+                case ObjType::Tuple: {
+                    auto& items = v.as<TupleObj>()->items;
+                    out += "(";
+                    for (size_t i = 0; i < items.size(); i++) {
+                        if (i) out += ", ";
+                        reprInto(items[i], out, depth + 1);
+                    }
+                    if (items.size() == 1) out += ",";
+                    out += ")";
+                    return;
+                }
+                case ObjType::Set: {
+                    auto& items = v.as<SetObj>()->items;
+                    if (items.empty()) { out += "set()"; return; }
+                    out += "{";
+                    for (size_t i = 0; i < items.size(); i++) {
+                        if (i) out += ", ";
+                        reprInto(items[i], out, depth + 1);
+                    }
+                    out += "}";
+                    return;
+                }
+                case ObjType::Dict: {
+                    auto& es = v.as<DictObj>()->entries;
+                    out += "{";
+                    for (size_t i = 0; i < es.size(); i++) {
+                        if (i) out += ", ";
+                        reprInto(es[i].first, out, depth + 1);
+                        out += ": ";
+                        reprInto(es[i].second, out, depth + 1);
+                    }
+                    out += "}";
+                    return;
+                }
+                case ObjType::Range: {
+                    auto* r = v.as<RangeObj>();
+                    out += "range(" + std::to_string(r->start) + ", " +
+                           std::to_string(r->stop) + ", " + std::to_string(r->step) + ")";
+                    return;
+                }
+                case ObjType::Func: {
+                    auto* f = v.as<FuncObj>();
+                    out += "<function " + (f->name.empty() ? std::string("<lambda>") : f->name) + ">";
+                    return;
+                }
+                case ObjType::Class: {
+                    out += "<class '" + v.as<ClassObj>()->name + "'>";
+                    return;
+                }
+                case ObjType::Instance: {
+                    auto* inst = v.as<InstanceObj>();
+                    // __repr__ 方法？
+                    out += "<" + (inst->cls ? inst->cls->name : std::string("object")) + " object>";
+                    return;
+                }
+                case ObjType::BoundMethod: {
+                    auto* bm = v.as<BoundMethodObj>();
+                    std::string fnName = "unknown";
+                    if (bm->func.tag == TAG_OBJ && bm->func.u.obj->type == ObjType::Func)
+                        fnName = bm->func.as<FuncObj>()->name;
+                    out += "<bound method " + fnName + ">";
+                    return;
+                }
+                case ObjType::Module:
+                    out += "<module '" + v.as<ModuleObj>()->name + "'>";
+                    return;
+                case ObjType::Generator: out += "<generator>"; return;
+                case ObjType::Iterator: out += "<iterator>"; return;
+                case ObjType::File: {
+                    auto* f = v.as<FileObj>();
+                    out += "<file '" + f->path + "' (" + f->mode + ")>";
+                    return;
+                }
+                case ObjType::Code: out += "<code object>"; return;
+                case ObjType::Slice: {
+                    auto* s = v.as<SliceObj>();
+                    out += "slice(";
+                    if (s->lower.tag == TAG_NONE) out += "None"; else reprInto(s->lower, out, depth + 1);
+                    out += ", ";
+                    if (s->upper.tag == TAG_NONE) out += "None"; else reprInto(s->upper, out, depth + 1);
+                    out += ")";
+                    return;
+                }
+                case ObjType::ExceptionObj: {
+                    auto* e = v.as<ExceptionObj>();
+                    out += e->type + "(" + e->message + ")";
+                    return;
+                }
+                case ObjType::AstNode: {
+                    auto* n = v.as<AstNodeObj>();
+                    out += "<ast." + n->typeName + ">";
+                    return;
+                }
+                case ObjType::Token: {
+                    auto* t = v.as<TokenObj>();
+                    out += "<token " + t->type + " '" + t->text + "'>";
+                    return;
+                }
+                case ObjType::Pattern: {
+                    out += "re.compile('" + v.as<PatternObj>()->pattern + "')";
+                    return;
+                }
+                case ObjType::RegexMatch: out += "<match>"; return;
+                case ObjType::Cell: {
+                    out += "<cell ";
+                    reprInto(v.as<CellObj>()->v, out, depth + 1);
+                    out += ">";
+                    return;
+                }
+                case ObjType::ArgParser: out += "<ArgumentParser>"; return;
+                case ObjType::ArgNamespace: out += "<Namespace>"; return;
+                case ObjType::BoundProperty: out += "<property>"; return;
+                case ObjType::EnumItem: out += "<enumitem>"; return;
+            }
+            out += "<object>";
+            return;
+        }
+    }
+}
+
+std::string reprValue(const Value& v) {
+    std::string out;
+    reprInto(v, out, 0);
+    return out;
+}
+
+std::string strValue(const Value& v) {
+    switch (v.tag) {
+        case TAG_NONE: return "None";
+        case TAG_BOOL: return v.u.b ? "True" : "False";
+        case TAG_INT: return std::to_string(v.u.i);
+        case TAG_FLOAT: {
+            double d = v.u.d;
+            if (d != d) return "nan";
+            if (d == INFINITY) return "inf";
+            if (d == -INFINITY) return "-inf";
+            char buf[64];
+            if (d == (double)(int64_t)d && fabs(d) < 1e16) {
+                snprintf(buf, sizeof buf, "%.1f", d);
+                return buf;
+            }
+            snprintf(buf, sizeof buf, "%.17g", d);
+            std::string s(buf);
+            if (s.find('.') != std::string::npos && s.find('e') == std::string::npos) {
+                while (!s.empty() && s.back() == '0') s.pop_back();
+                if (!s.empty() && s.back() == '.') s.pop_back();
+                if (s.empty()) s = "0";
+            }
+            return s;
+        }
+        case TAG_OBJ: {
+            // 实例的 __str__ 方法？
+            Obj* o = v.u.obj;
+            if (o->type == ObjType::Str) return v.as<StrObj>()->s;
+            if (o->type == ObjType::Instance) {
+                auto* inst = v.as<InstanceObj>();
+                if (inst->cls) {
+                    auto it = inst->cls->methods.find("__str__");
+                    if (it != inst->cls->methods.end()) {
+                        // 需要 VM 调用——通过全局回退：简单实现 __str__ 不回调（避免依赖）
+                    }
+                }
+            }
+            std::string out;
+            reprInto(v, out, 0);
+            return out;
+        }
+    }
+    return "";
+}
+
+StrObj* makeStr(const std::string& s) { return new StrObj(s); }
+
+// ---------------------------------------------------------------- Dict
+void DictObj::set(const Value& k, const Value& v) {
+    uint64_t h = hashValue(k);
+    auto it = index.find(h);
+    if (it != index.end()) {
+        for (size_t idx : it->second) {
+            if (equalValue(entries[idx].first, k)) {
+                entries[idx].second = v;
+                return;
+            }
+        }
+    }
+    entries.push_back({k, v});
+    index[h].push_back(entries.size() - 1);
+}
+bool DictObj::get(const Value& k, Value& out) const {
+    uint64_t h = hashValue(k);
+    auto it = index.find(h);
+    if (it == index.end()) return false;
+    for (size_t idx : it->second) {
+        if (equalValue(entries[idx].first, k)) {
+            out = entries[idx].second;
+            return true;
+        }
+    }
+    return false;
+}
+bool DictObj::remove(const Value& k) {
+    uint64_t h = hashValue(k);
+    auto it = index.find(h);
+    if (it == index.end()) return false;
+    for (size_t j = 0; j < it->second.size(); j++) {
+        size_t idx = it->second[j];
+        if (equalValue(entries[idx].first, k)) {
+            // 删除：swap-pop 破坏保序——改为标记删除并重建索引（简单：线性移除）
+            entries.erase(entries.begin() + idx);
+            index.clear();
+            for (size_t i = 0; i < entries.size(); i++)
+                index[hashValue(entries[i].first)].push_back(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- Set
+bool SetObj::add(const Value& v) {
+    uint64_t h = hashValue(v);
+    auto it = index.find(h);
+    if (it != index.end())
+        for (size_t idx : it->second)
+            if (equalValue(items[idx], v)) return false;
+    items.push_back(v);
+    index[h].push_back(items.size() - 1);
+    return true;
+}
+bool SetObj::contains(const Value& v) const {
+    uint64_t h = hashValue(v);
+    auto it = index.find(h);
+    if (it == index.end()) return false;
+    for (size_t idx : it->second)
+        if (equalValue(items[idx], v)) return true;
+    return false;
+}
+bool SetObj::remove(const Value& v) {
+    uint64_t h = hashValue(v);
+    auto it = index.find(h);
+    if (it == index.end()) return false;
+    for (size_t j = 0; j < it->second.size(); j++) {
+        size_t idx = it->second[j];
+        if (equalValue(items[idx], v)) {
+            items.erase(items.begin() + idx);
+            index.clear();
+            for (size_t i = 0; i < items.size(); i++)
+                index[hashValue(items[i])].push_back(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+PatternObj::~PatternObj() { if (regex) delete (std::regex*)regex; }
+RegexMatchObj::~RegexMatchObj() { if (smatch) delete (std::smatch*)smatch; }
+
+Value makeRegexMatch(PatternObj* p, const std::string& subj, int mode) {
+    auto* m = new RegexMatchObj();
+    m->subject = subj;   // 持久副本（smatch 将指向它）
+    m->pattern = p;
+    p->incref();
+    auto* sm = new std::smatch();
+    auto* re = static_cast<std::regex*>(p->regex);
+    bool ok = false;
+    try {
+        if (mode == 1)
+            ok = std::regex_search(m->subject, *sm, *re, std::regex_constants::match_continuous);
+        else if (mode == 2)
+            ok = std::regex_match(m->subject, *sm, *re);
+        else
+            ok = std::regex_search(m->subject, *sm, *re);
+    } catch (std::regex_error& e) {
+        delete sm;
+        m->decref();
+        throw RuntimeError(strfmt("re.error: ", e.what()));
+    }
+    if (!ok) {
+        delete sm;
+        m->decref();
+        return Value();
+    }
+    m->smatch = sm;
+    return Value(m);
+}
+
+// ---------------------------------------------------------------- 比较（排序用）
+static int compareValues(const Value& a, const Value& b) {
+    if (a.isNum() && b.isNum()) {
+        double x = a.isInt() ? (double)a.u.i : a.u.d;
+        double y = b.isInt() ? (double)b.u.i : b.u.d;
+        return x < y ? -1 : (x > y ? 1 : 0);
+    }
+    if (a.tag == TAG_OBJ && b.tag == TAG_OBJ && a.u.obj->type == ObjType::Str &&
+        b.u.obj->type == ObjType::Str) {
+        int c = a.as<StrObj>()->s.compare(b.as<StrObj>()->s);
+        return c < 0 ? -1 : (c > 0 ? 1 : 0);
+    }
+    if (a.tag == TAG_BOOL && b.tag == TAG_BOOL)
+        return a.u.b == b.u.b ? 0 : (a.u.b ? 1 : -1);
+    // fallback：按类型名+repr 排序
+    std::string sa = reprValue(a), sb = reprValue(b);
+    return sa < sb ? -1 : (sa > sb ? 1 : 0);
+}
+
+// ---------------------------------------------------------------- 下标
+static bool normalizeIndex(int64_t i, size_t len, size_t& out) {
+    if (i < 0) i += (int64_t)len;
+    if (i < 0 || i >= (int64_t)len) return false;
+    out = (size_t)i;
+    return true;
+}
+
+bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
+    (void)vm;
+    if (container.isObj() && container.u.obj->type == ObjType::Str) {
+        auto& s = container.as<StrObj>()->s;
+        if (idx.isInt()) {
+            size_t i;
+            if (!normalizeIndex(idx.u.i, s.size(), i)) {
+                vm.runtimeError(strfmt("字符串下标越界: ", idx.u.i));
+            }
+            out = Value(makeStr(std::string(1, s[i])));
+            return true;
+        }
+        if (idx.isObj() && idx.u.obj->type == ObjType::Slice) {
+            auto* sl = idx.as<SliceObj>();
+            int64_t len = (int64_t)s.size();
+            int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
+            if (step == 0) vm.runtimeError("切片步长不能为 0");
+            int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i
+                          : (sl->lower.tag == TAG_NONE ? (step > 0 ? 0 : len - 1) : -1);
+            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i
+                         : (sl->upper.tag == TAG_NONE ? (step > 0 ? len : -len - 1) : -1);
+            auto fix = [&](int64_t x) {
+                if (x < 0) x += len;
+                if (x < 0) x = step > 0 ? 0 : -1;
+                if (x > len) x = step > 0 ? len : len - 1;
+                return x;
+            };
+            start = fix(start);
+            stop = fix(stop);
+            std::string r;
+            if (step > 0)
+                for (int64_t i = start; i < stop; i += step) r += s[i];
+            else
+                for (int64_t i = start; i > stop; i += step) r += s[i];
+            out = Value(makeStr(r));
+            return true;
+        }
+        vm.runtimeError("字符串下标必须是整数或切片");
+    }
+    if (container.isObj() && container.u.obj->type == ObjType::List) {
+        auto& items = container.as<ListObj>()->items;
+        if (idx.isInt()) {
+            size_t i;
+            if (!normalizeIndex(idx.u.i, items.size(), i))
+                vm.runtimeError(strfmt("列表下标越界: ", idx.u.i));
+            out = items[i];
+            return true;
+        }
+        if (idx.isObj() && idx.u.obj->type == ObjType::Slice) {
+            auto* sl = idx.as<SliceObj>();
+            int64_t len = (int64_t)items.size();
+            int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
+            if (step == 0) vm.runtimeError("切片步长不能为 0");
+            int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i
+                          : (sl->lower.tag == TAG_NONE ? (step > 0 ? 0 : len - 1) : -1);
+            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i
+                         : (sl->upper.tag == TAG_NONE ? (step > 0 ? len : -len - 1) : -1);
+            auto fix = [&](int64_t x) {
+                if (x < 0) x += len;
+                if (x < 0) x = step > 0 ? 0 : -1;
+                if (x > len) x = step > 0 ? len : len - 1;
+                return x;
+            };
+            start = fix(start); stop = fix(stop);
+            auto* r = new ListObj();
+            if (step > 0)
+                for (int64_t i = start; i < stop; i += step) r->items.push_back(items[i]);
+            else
+                for (int64_t i = start; i > stop; i += step) r->items.push_back(items[i]);
+            out = Value(r);
+            return true;
+        }
+        vm.runtimeError("列表下标必须是整数或切片");
+    }
+    if (container.isObj() && container.u.obj->type == ObjType::Tuple) {
+        auto& items = container.as<TupleObj>()->items;
+        if (idx.isInt()) {
+            size_t i;
+            if (!normalizeIndex(idx.u.i, items.size(), i))
+                vm.runtimeError(strfmt("元组下标越界: ", idx.u.i));
+            out = items[i];
+            return true;
+        }
+        if (idx.isObj() && idx.u.obj->type == ObjType::Slice) {
+            auto* sl = idx.as<SliceObj>();
+            int64_t len = (int64_t)items.size();
+            int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
+            int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i : (step > 0 ? 0 : len - 1);
+            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i : (step > 0 ? len : -1);
+            auto fix = [&](int64_t x) {
+                if (x < 0) x += len;
+                if (x < 0) x = step > 0 ? 0 : -1;
+                if (x > len) x = step > 0 ? len : len - 1;
+                return x;
+            };
+            start = fix(start); stop = fix(stop);
+            auto* r = new TupleObj();
+            if (step > 0)
+                for (int64_t i = start; i < stop; i += step) r->items.push_back(items[i]);
+            else
+                for (int64_t i = start; i > stop; i += step) r->items.push_back(items[i]);
+            out = Value(r);
+            return true;
+        }
+        vm.runtimeError("元组下标必须是整数或切片");
+    }
+    if (container.isObj() && container.u.obj->type == ObjType::Dict) {
+        if (!container.as<DictObj>()->get(idx, out))
+            vm.runtimeError(strfmt("字典键不存在: ", reprValue(idx)));
+        return true;
+    }
+    if (container.isObj() && container.u.obj->type == ObjType::Instance) {
+        // __getitem__
+        auto* inst = container.as<InstanceObj>();
+        if (inst->cls) {
+            auto it = inst->cls->methods.find("__getitem__");
+            if (it != inst->cls->methods.end()) {
+                CallArgs a;
+                a.pos.push_back(idx);
+                Value self = container;
+                Value fn = it->second;
+                BoundMethodObj* bm = new BoundMethodObj();
+                bm->self = self;
+                bm->func = fn;
+                Value bmv(bm);
+                out = vm.callValue(bmv, a);
+                return true;
+            }
+        }
+        vm.runtimeError("对象不支持下标访问");
+    }
+    vm.runtimeError(strfmt("类型 '", typeNameOf(container), "' 不支持下标访问"));
+}
+
+void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v) {
+    if (container.isObj() && container.u.obj->type == ObjType::List) {
+        auto* list = container.as<ListObj>();
+        if (idx.isInt()) {
+            size_t i;
+            int64_t n = idx.u.i;
+            if (n < 0) n += (int64_t)list->items.size();
+            if (n < 0 || n >= (int64_t)list->items.size())
+                vm.runtimeError(strfmt("列表下标越界: ", idx.u.i));
+            list->items[n] = v;
+            return;
+        }
+        if (idx.isObj() && idx.u.obj->type == ObjType::Slice) {
+            auto* sl = idx.as<SliceObj>();
+            // 切片赋值：仅支持等长替换（简单实现）
+            auto& items = list->items;
+            int64_t len = (int64_t)items.size();
+            int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
+            int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i : (step > 0 ? 0 : len - 1);
+            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i : (step > 0 ? len : -1);
+            auto fix = [&](int64_t x) {
+                if (x < 0) x += len;
+                if (x < 0) x = step > 0 ? 0 : -1;
+                if (x > len) x = step > 0 ? len : len - 1;
+                return x;
+            };
+            start = fix(start); stop = fix(stop);
+            std::vector<size_t> positions;
+            if (step > 0) for (int64_t i = start; i < stop; i += step) positions.push_back(i);
+            else for (int64_t i = start; i > stop; i += step) positions.push_back(i);
+            if (v.isObj() && v.u.obj->type == ObjType::List) {
+                auto& src = v.as<ListObj>()->items;
+                if (src.size() != positions.size())
+                    vm.runtimeError("切片赋值长度不匹配");
+                for (size_t i = 0; i < positions.size(); i++) items[positions[i]] = src[i];
+                return;
+            }
+            if (v.isObj() && v.u.obj->type == ObjType::Tuple) {
+                auto& src = v.as<TupleObj>()->items;
+                if (src.size() != positions.size())
+                    vm.runtimeError("切片赋值长度不匹配");
+                for (size_t i = 0; i < positions.size(); i++) items[positions[i]] = src[i];
+                return;
+            }
+            vm.runtimeError("切片赋值需要列表或元组");
+        }
+        vm.runtimeError("列表下标必须是整数或切片");
+    }
+    if (container.isObj() && container.u.obj->type == ObjType::Dict) {
+        container.as<DictObj>()->set(idx, v);
+        return;
+    }
+    if (container.isObj() && container.u.obj->type == ObjType::Instance) {
+        auto* inst = container.as<InstanceObj>();
+        if (inst->cls) {
+            auto it = inst->cls->methods.find("__setitem__");
+            if (it != inst->cls->methods.end()) {
+                CallArgs a;
+                a.pos.push_back(idx);
+                a.pos.push_back(v);
+                BoundMethodObj* bm = new BoundMethodObj();
+                bm->self = container;
+                bm->func = it->second;
+                Value bmv(bm);
+                vm.callValue(bmv, a);
+                return;
+            }
+        }
+        vm.runtimeError("对象不支持下标赋值");
+    }
+    vm.runtimeError(strfmt("类型 '", typeNameOf(container), "' 不支持下标赋值"));
+}
+
+// ---------------------------------------------------------------- 数值运算辅助
+bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm);
+// op 编码与 Op 枚举一致（OP_BINARY_ADD 等）
+
+// ---------------------------------------------------------------- 字符串方法表
+static Value selfStr(VM& vm, Value self, CallArgs& args) {
+    (void)vm; (void)args;
+    return self;
+}
+
+const std::unordered_map<std::string, NativeMethod>& strMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"upper", [](VM&, Value s, CallArgs&) -> Value {
+            std::string r = s.as<StrObj>()->s;
+            for (auto& c : r) c = toupper((unsigned char)c);
+            return Value(makeStr(r));
+        }},
+        {"lower", [](VM&, Value s, CallArgs&) -> Value {
+            std::string r = s.as<StrObj>()->s;
+            for (auto& c : r) c = tolower((unsigned char)c);
+            return Value(makeStr(r));
+        }},
+        {"title", [](VM&, Value s, CallArgs&) -> Value {
+            std::string r = s.as<StrObj>()->s;
+            bool start = true;
+            for (auto& c : r) {
+                if (isalpha((unsigned char)c)) { c = start ? toupper(c) : tolower(c); start = false; }
+                else start = true;
+            }
+            return Value(makeStr(r));
+        }},
+        {"capitalize", [](VM&, Value s, CallArgs&) -> Value {
+            std::string r = s.as<StrObj>()->s;
+            for (auto& c : r) c = tolower((unsigned char)c);
+            if (!r.empty()) r[0] = toupper((unsigned char)r[0]);
+            return Value(makeStr(r));
+        }},
+        {"strip", [](VM&, Value s, CallArgs&) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            size_t b = str.find_first_not_of(" \t\n\r\f\v");
+            if (b == std::string::npos) return Value(makeStr(""));
+            size_t e = str.find_last_not_of(" \t\n\r\f\v");
+            return Value(makeStr(str.substr(b, e - b + 1)));
+        }},
+        {"lstrip", [](VM&, Value s, CallArgs&) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            size_t b = str.find_first_not_of(" \t\n\r\f\v");
+            return Value(makeStr(b == std::string::npos ? "" : str.substr(b)));
+        }},
+        {"rstrip", [](VM&, Value s, CallArgs&) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            size_t e = str.find_last_not_of(" \t\n\r\f\v");
+            return Value(makeStr(e == std::string::npos ? "" : str.substr(0, e + 1)));
+        }},
+        {"split", [](VM& vm, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            Value sepV = a.get("sep", 0, Value());
+            Value maxV = a.get("maxsplit", 1, Value());
+            auto* result = new ListObj();
+            if (sepV.isNone()) {
+                // 按空白分割 + 压缩
+                size_t i = 0;
+                int64_t max = maxV.isInt() ? maxV.u.i : -1;
+                int64_t count = 0;
+                while (i < str.size()) {
+                    while (i < str.size() && isspace((unsigned char)str[i])) i++;
+                    if (i >= str.size()) break;
+                    if (max >= 0 && count >= max) {
+                        // 剩余作为最后一段
+                        std::string rest;
+                        while (i < str.size()) rest += str[i++];
+                        result->items.push_back(Value(makeStr(rest)));
+                        break;
+                    }
+                    size_t j = i;
+                    while (j < str.size() && !isspace((unsigned char)str[j])) j++;
+                    result->items.push_back(Value(makeStr(str.substr(i, j - i))));
+                    count++;
+                    i = j;
+                }
+                return Value(result);
+            }
+            std::string sep = strValue(sepV);
+            if (sep.empty()) vm.runtimeError("split() 分隔符不能为空");
+            int64_t max = maxV.isInt() ? maxV.u.i : -1;
+            size_t pos = 0;
+            int64_t count = 0;
+            while (true) {
+                if (max >= 0 && count >= max) {
+                    result->items.push_back(Value(makeStr(str.substr(pos))));
+                    break;
+                }
+                size_t npos = str.find(sep, pos);
+                if (npos == std::string::npos) {
+                    result->items.push_back(Value(makeStr(str.substr(pos))));
+                    break;
+                }
+                result->items.push_back(Value(makeStr(str.substr(pos, npos - pos))));
+                pos = npos + sep.size();
+                count++;
+            }
+            return Value(result);
+        }},
+        {"rsplit", [](VM&, Value s, CallArgs& a) -> Value {
+            // 简化：等同 split
+            auto& str = s.as<StrObj>()->s;
+            Value sepV = a.get("sep", 0, Value());
+            std::string sep = sepV.isNone() ? std::string(" ") : strValue(sepV);
+            auto* result = new ListObj();
+            size_t pos = 0;
+            while (true) {
+                size_t npos = str.find(sep, pos);
+                if (npos == std::string::npos) {
+                    result->items.push_back(Value(makeStr(str.substr(pos))));
+                    break;
+                }
+                result->items.push_back(Value(makeStr(str.substr(pos, npos - pos))));
+                pos = npos + sep.size();
+            }
+            return Value(result);
+        }},
+        {"splitlines", [](VM&, Value s, CallArgs&) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            auto* result = new ListObj();
+            size_t start = 0;
+            for (size_t i = 0; i < str.size(); i++) {
+                if (str[i] == '\n') {
+                    result->items.push_back(Value(makeStr(str.substr(start, i - start))));
+                    start = i + 1;
+                }
+            }
+            if (start < str.size())
+                result->items.push_back(Value(makeStr(str.substr(start))));
+            return Value(result);
+        }},
+        {"join", [](VM& vm, Value s, CallArgs& a) -> Value {
+            std::string sep = s.as<StrObj>()->s;
+            Value it = a.get("iterable", 0, Value());
+            std::string out;
+            Value iter = makeIterator(vm, it);
+            Value item;
+            bool has = false;
+            bool first = true;
+            while (iterNext(vm, iter, item, has)) {
+                if (!first) out += sep;
+                out += strValue(item);
+                first = false;
+            }
+            return Value(makeStr(out));
+        }},
+        {"replace", [](VM&, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            std::string oldS = strValue(a.get("old", 0, Value()));
+            std::string newS = strValue(a.get("new", 1, Value()));
+            int64_t count = a.get("count", 2, Value(-1)).isInt() ? a.get("count", 2, Value(-1)).u.i : -1;
+            if (oldS.empty()) return Value(makeStr(str));
+            std::string r;
+            size_t pos = 0;
+            int64_t n = 0;
+            while (true) {
+                size_t npos = str.find(oldS, pos);
+                if (npos == std::string::npos || (count >= 0 && n >= count)) {
+                    r += str.substr(pos);
+                    break;
+                }
+                r += str.substr(pos, npos - pos);
+                r += newS;
+                pos = npos + oldS.size();
+                n++;
+            }
+            return Value(makeStr(r));
+        }},
+        {"find", [](VM&, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            std::string sub = strValue(a.get("sub", 0, Value()));
+            size_t p = str.find(sub);
+            return Value(p == std::string::npos ? (int64_t)-1 : (int64_t)p);
+        }},
+        {"rfind", [](VM&, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            std::string sub = strValue(a.get("sub", 0, Value()));
+            size_t p = str.rfind(sub);
+            return Value(p == std::string::npos ? (int64_t)-1 : (int64_t)p);
+        }},
+        {"index", [](VM& vm, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            std::string sub = strValue(a.get("sub", 0, Value()));
+            size_t p = str.find(sub);
+            if (p == std::string::npos) vm.runtimeError("substring not found");
+            return Value((int64_t)p);
+        }},
+        {"count", [](VM&, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            std::string sub = strValue(a.get("sub", 0, Value()));
+            if (sub.empty()) return Value((int64_t)str.size() + 1);
+            int64_t n = 0;
+            size_t pos = 0;
+            while (true) {
+                size_t p = str.find(sub, pos);
+                if (p == std::string::npos) break;
+                n++;
+                pos = p + sub.size();
+            }
+            return Value(n);
+        }},
+        {"startswith", [](VM&, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            std::string sub = strValue(a.get("prefix", 0, Value()));
+            return Value(str.rfind(sub, 0) == 0);
+        }},
+        {"endswith", [](VM&, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            std::string sub = strValue(a.get("suffix", 0, Value()));
+            return Value(sub.size() <= str.size() &&
+                         str.compare(str.size() - sub.size(), sub.size(), sub) == 0);
+        }},
+        {"format", [](VM& vm, Value s, CallArgs& a) -> Value {
+            // 简化：{0} {1} 或 {} 按位置替换 + {name} 按关键字
+            std::string tmpl = s.as<StrObj>()->s;
+            std::string out;
+            size_t pos = 0;
+            size_t autoIdx = 0;
+            while (true) {
+                size_t p = tmpl.find('{', pos);
+                if (p == std::string::npos) { out += tmpl.substr(pos); break; }
+                if (p + 1 < tmpl.size() && tmpl[p + 1] == '{') { out += tmpl.substr(pos, p - pos + 1); out += '{'; pos = p + 2; continue; }
+                out += tmpl.substr(pos, p - pos);
+                size_t e = tmpl.find('}', p);
+                if (e == std::string::npos) { out += tmpl.substr(p); break; }
+                std::string spec = tmpl.substr(p + 1, e - p - 1);
+                // 跳过格式说明 :...（简化：保留）
+                std::string key = spec;
+                auto colon = spec.find(':');
+                if (colon != std::string::npos) key = spec.substr(0, colon);
+                Value v;
+                bool found = false;
+                if (key.empty()) {
+                    if (autoIdx < a.pos.size()) { v = a.pos[autoIdx++]; found = true; }
+                } else {
+                    // 数字索引
+                    bool isNum = !key.empty();
+                    for (char c : key) if (!isdigit((unsigned char)c)) { isNum = false; break; }
+                    if (isNum) {
+                        size_t idx = strtoul(key.c_str(), nullptr, 10);
+                        if (idx < a.pos.size()) { v = a.pos[idx]; found = true; }
+                    } else {
+                        for (auto& [k, val] : a.kw)
+                            if (k == key) { v = val; found = true; break; }
+                    }
+                }
+                if (found) {
+                    // 简单格式说明
+                    if (colon != std::string::npos) {
+                        std::string fspec = spec.substr(colon + 1);
+                        if (fspec == "d" || fspec == "f" || fspec == ".2f" || fspec == ".1f" ||
+                            fspec == ".3f" || fspec == ".4f" || fspec == ".6f") {
+                            double d = v.isNum() ? (v.isInt() ? (double)v.u.i : v.u.d)
+                                                 : strtod(strValue(v).c_str(), nullptr);
+                            char buf[128];
+                            int prec = 2;
+                            if (fspec.size() > 1 && fspec[0] == '.') prec = atoi(fspec.c_str() + 1);
+                            snprintf(buf, sizeof buf, "%.*f", prec, d);
+                            out += buf;
+                        } else if (fspec == "x") {
+                            char buf[32];
+                            snprintf(buf, sizeof buf, "%llx",
+                                     (unsigned long long)(v.isInt() ? v.u.i : 0));
+                            out += buf;
+                        } else if (fspec == "s" || fspec.empty()) {
+                            out += strValue(v);
+                        } else {
+                            out += strValue(v);
+                        }
+                    } else {
+                        out += strValue(v);
+                    }
+                } else {
+                    out += tmpl.substr(p, e - p + 1);
+                }
+                pos = e + 1;
+            }
+            (void)vm;
+            return Value(makeStr(out));
+        }},
+        {"center", [](VM&, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            int64_t width = a.get("width", 0, Value(0)).u.i;
+            std::string fill = strValue(a.get("fillchar", 1, Value(makeStr(" "))));
+            if ((int64_t)str.size() >= width) return Value(makeStr(str));
+            int64_t pad = width - (int64_t)str.size();
+            int64_t left = pad / 2;
+            char fc = fill.empty() ? ' ' : fill[0];
+            std::string r;
+            for (int64_t i = 0; i < left; i++) r += fc;
+            r += str;
+            for (int64_t i = left; i < pad; i++) r += fc;
+            return Value(makeStr(r));
+        }},
+        {"zfill", [](VM&, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            int64_t width = a.get("width", 0, Value(0)).u.i;
+            if ((int64_t)str.size() >= width) return Value(makeStr(str));
+            std::string r((size_t)(width - str.size()), '0');
+            if (!str.empty() && (str[0] == '-' || str[0] == '+')) {
+                r = str[0] + std::string((size_t)(width - str.size() - 1), '0') + str.substr(1);
+            } else r += str;
+            return Value(makeStr(r));
+        }},
+        {"partition", [](VM&, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            std::string sep = strValue(a.get("sep", 0, Value()));
+            auto* t = new TupleObj();
+            size_t p = sep.empty() ? std::string::npos : str.find(sep);
+            if (p == std::string::npos) {
+                t->items.push_back(Value(makeStr(str)));
+                t->items.push_back(Value(makeStr("")));
+                t->items.push_back(Value(makeStr("")));
+            } else {
+                t->items.push_back(Value(makeStr(str.substr(0, p))));
+                t->items.push_back(Value(makeStr(sep)));
+                t->items.push_back(Value(makeStr(str.substr(p + sep.size()))));
+            }
+            return Value(t);
+        }},
+        {"isalpha", [](VM&, Value s, CallArgs&) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            if (str.empty()) return Value(false);
+            for (char c : str) if (!isalpha((unsigned char)c)) return Value(false);
+            return Value(true);
+        }},
+        {"isdigit", [](VM&, Value s, CallArgs&) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            if (str.empty()) return Value(false);
+            for (char c : str) if (!isdigit((unsigned char)c)) return Value(false);
+            return Value(true);
+        }},
+        {"isalnum", [](VM&, Value s, CallArgs&) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            if (str.empty()) return Value(false);
+            for (char c : str) if (!isalnum((unsigned char)c)) return Value(false);
+            return Value(true);
+        }},
+        {"isspace", [](VM&, Value s, CallArgs&) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            if (str.empty()) return Value(false);
+            for (char c : str) if (!isspace((unsigned char)c)) return Value(false);
+            return Value(true);
+        }},
+        {"isupper", [](VM&, Value s, CallArgs&) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            bool has = false;
+            for (char c : str) {
+                if (islower((unsigned char)c)) return Value(false);
+                if (isupper((unsigned char)c)) has = true;
+            }
+            return Value(has);
+        }},
+        {"islower", [](VM&, Value s, CallArgs&) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            bool has = false;
+            for (char c : str) {
+                if (isupper((unsigned char)c)) return Value(false);
+                if (islower((unsigned char)c)) has = true;
+            }
+            return Value(has);
+        }},
+        {"expandtabs", [](VM&, Value s, CallArgs& a) -> Value {
+            auto& str = s.as<StrObj>()->s;
+            int64_t tab = a.get("tabsize", 0, Value(8)).isInt() ? a.get("tabsize", 0, Value(8)).u.i : 8;
+            std::string r;
+            int64_t col = 0;
+            for (char c : str) {
+                if (c == '\t') {
+                    int64_t n = tab - (col % tab);
+                    for (int64_t i = 0; i < n; i++) r += ' ';
+                    col += n;
+                } else {
+                    r += c;
+                    col++;
+                }
+            }
+            return Value(makeStr(r));
+        }},
+        {"__len__", [](VM&, Value s, CallArgs&) -> Value {
+            return Value((int64_t)s.as<StrObj>()->s.size());
+        }},
+    };
+    return m;
+}
+
+// ---------------------------------------------------------------- 列表方法表
+const std::unordered_map<std::string, NativeMethod>& listMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"append", [](VM&, Value self, CallArgs& a) -> Value {
+            self.as<ListObj>()->items.push_back(a.get("item", 0, Value()));
+            return Value();
+        }},
+        {"extend", [](VM& vm, Value self, CallArgs& a) -> Value {
+            Value it = a.get("iterable", 0, Value());
+            auto* list = self.as<ListObj>();
+            if (it.isObj() && it.u.obj->type == ObjType::List) {
+                for (auto& x : it.as<ListObj>()->items) list->items.push_back(x);
+                return Value();
+            }
+            if (it.isObj() && it.u.obj->type == ObjType::Tuple) {
+                for (auto& x : it.as<TupleObj>()->items) list->items.push_back(x);
+                return Value();
+            }
+            if (it.isObj() && it.u.obj->type == ObjType::Str) {
+                for (char c : it.as<StrObj>()->s)
+                    list->items.push_back(Value(makeStr(std::string(1, c))));
+                return Value();
+            }
+            // 通用迭代
+            Value iter = makeIterator(vm, it);
+            Value item;
+            bool has;
+            while (iterNext(vm, iter, item, has)) {
+                if (!has) break;
+                list->items.push_back(item);
+            }
+            return Value();
+        }},
+        {"insert", [](VM&, Value self, CallArgs& a) -> Value {
+            int64_t idx = a.get("index", 0, Value(0)).isInt() ? a.get("index", 0, Value(0)).u.i : 0;
+            Value item = a.get("item", 1, Value());
+            auto& items = self.as<ListObj>()->items;
+            if (idx < 0) idx += (int64_t)items.size();
+            if (idx < 0) idx = 0;
+            if (idx > (int64_t)items.size()) idx = (int64_t)items.size();
+            items.insert(items.begin() + idx, item);
+            return Value();
+        }},
+        {"remove", [](VM& vm, Value self, CallArgs& a) -> Value {
+            Value item = a.get("item", 0, Value());
+            auto& items = self.as<ListObj>()->items;
+            for (size_t i = 0; i < items.size(); i++) {
+                if (equalValue(items[i], item)) {
+                    items.erase(items.begin() + i);
+                    return Value();
+                }
+            }
+            vm.runtimeError(strfmt("list.remove: ", reprValue(item), " 不在列表中"));
+        }},
+        {"pop", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto& items = self.as<ListObj>()->items;
+            if (items.empty()) vm.runtimeError("pop from empty list");
+            if (a.get("index", 0, Value()).isInt()) {
+                int64_t idx = a.get("index", 0, Value()).u.i;
+                if (idx < 0) idx += (int64_t)items.size();
+                if (idx < 0 || idx >= (int64_t)items.size())
+                    vm.runtimeError("pop index out of range");
+                Value v = items[idx];
+                items.erase(items.begin() + idx);
+                return v;
+            }
+            Value v = items.back();
+            items.pop_back();
+            return v;
+        }},
+        {"index", [](VM&, Value self, CallArgs& a) -> Value {
+            Value item = a.get("item", 0, Value());
+            auto& items = self.as<ListObj>()->items;
+            int64_t start = a.get("start", 1, Value(0)).isInt() ? a.get("start", 1, Value(0)).u.i : 0;
+            if (start < 0) start += (int64_t)items.size();
+            for (int64_t i = start; i < (int64_t)items.size(); i++)
+                if (equalValue(items[i], item)) return Value(i);
+            return Value((int64_t)-1);   // 调用方（.index()）应报错——简化返回 -1
+        }},
+        {"count", [](VM&, Value self, CallArgs& a) -> Value {
+            Value item = a.get("item", 0, Value());
+            int64_t n = 0;
+            for (auto& x : self.as<ListObj>()->items)
+                if (equalValue(x, item)) n++;
+            return Value(n);
+        }},
+        {"sort", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto& items = self.as<ListObj>()->items;
+            Value keyFn = a.get("key", 0, Value());
+            bool reverse = truthy(a.get("reverse", 1, Value(false)));
+            if (keyFn.isNone()) {
+                std::stable_sort(items.begin(), items.end(), [](const Value& x, const Value& y) {
+                    return compareValues(x, y) < 0;
+                });
+            } else {
+                // 带 key：装饰-排序-解装饰
+                std::vector<std::pair<Value, Value>> dec;
+                for (auto& x : items) {
+                    CallArgs ca;
+                    ca.pos.push_back(x);
+                    Value k = vm.callValue(keyFn, ca);
+                    dec.push_back({k, x});
+                }
+                std::stable_sort(dec.begin(), dec.end(), [](const auto& p, const auto& q) {
+                    return compareValues(p.first, q.first) < 0;
+                });
+                items.clear();
+                for (auto& p : dec) items.push_back(p.second);
+            }
+            if (reverse) std::reverse(items.begin(), items.end());
+            return Value();
+        }},
+        {"reverse", [](VM&, Value self, CallArgs&) -> Value {
+            auto& items = self.as<ListObj>()->items;
+            std::reverse(items.begin(), items.end());
+            return Value();
+        }},
+        {"clear", [](VM&, Value self, CallArgs&) -> Value {
+            self.as<ListObj>()->items.clear();
+            return Value();
+        }},
+        {"copy", [](VM&, Value self, CallArgs&) -> Value {
+            auto* r = new ListObj();
+            r->items = self.as<ListObj>()->items;
+            return Value(r);
+        }},
+        {"__len__", [](VM&, Value self, CallArgs&) -> Value {
+            return Value((int64_t)self.as<ListObj>()->items.size());
+        }},
+    };
+    return m;
+}
+
+// ---------------------------------------------------------------- 元组方法表
+const std::unordered_map<std::string, NativeMethod>& tupleMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"count", [](VM&, Value self, CallArgs& a) -> Value {
+            Value item = a.get("item", 0, Value());
+            int64_t n = 0;
+            for (auto& x : self.as<TupleObj>()->items)
+                if (equalValue(x, item)) n++;
+            return Value(n);
+        }},
+        {"index", [](VM&, Value self, CallArgs& a) -> Value {
+            Value item = a.get("item", 0, Value());
+            auto& items = self.as<TupleObj>()->items;
+            for (size_t i = 0; i < items.size(); i++)
+                if (equalValue(items[i], item)) return Value((int64_t)i);
+            return Value((int64_t)-1);
+        }},
+        {"__len__", [](VM&, Value self, CallArgs&) -> Value {
+            return Value((int64_t)self.as<TupleObj>()->items.size());
+        }},
+    };
+    return m;
+}
+
+// ---------------------------------------------------------------- 字典方法表
+const std::unordered_map<std::string, NativeMethod>& dictMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"get", [](VM&, Value self, CallArgs& a) -> Value {
+            Value out;
+            if (self.as<DictObj>()->get(a.get("key", 0, Value()), out)) return out;
+            return a.get("default", 1, Value());
+        }},
+        {"keys", [](VM&, Value self, CallArgs&) -> Value {
+            auto* r = new ListObj();
+            for (auto& e : self.as<DictObj>()->entries) r->items.push_back(e.first);
+            return Value(r);
+        }},
+        {"values", [](VM&, Value self, CallArgs&) -> Value {
+            auto* r = new ListObj();
+            for (auto& e : self.as<DictObj>()->entries) r->items.push_back(e.second);
+            return Value(r);
+        }},
+        {"items", [](VM&, Value self, CallArgs&) -> Value {
+            auto* r = new ListObj();
+            for (auto& e : self.as<DictObj>()->entries) {
+                auto* t = new TupleObj();
+                t->items.push_back(e.first);
+                t->items.push_back(e.second);
+                r->items.push_back(Value(t));
+            }
+            return Value(r);
+        }},
+        {"pop", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto* d = self.as<DictObj>();
+            Value key = a.get("key", 0, Value());
+            Value out;
+            if (d->get(key, out)) {
+                d->remove(key);
+                return out;
+            }
+            if (a.has("default")) return a.get("default", 1, Value());
+            vm.runtimeError(strfmt("dict.pop: 键不存在: ", reprValue(key)));
+        }},
+        {"popitem", [](VM& vm, Value self, CallArgs&) -> Value {
+            auto* d = self.as<DictObj>();
+            if (d->entries.empty()) vm.runtimeError("popitem from empty dict");
+            auto* t = new TupleObj();
+            t->items.push_back(d->entries.back().first);
+            t->items.push_back(d->entries.back().second);
+            Value k = d->entries.back().first;
+            d->remove(k);
+            return Value(t);
+        }},
+        {"update", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* d = self.as<DictObj>();
+            Value other = a.get("other", 0, Value());
+            if (other.isObj() && other.u.obj->type == ObjType::Dict) {
+                for (auto& e : other.as<DictObj>()->entries) d->set(e.first, e.second);
+            }
+            return Value();
+        }},
+        {"setdefault", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* d = self.as<DictObj>();
+            Value key = a.get("key", 0, Value());
+            Value out;
+            if (d->get(key, out)) return out;
+            Value def = a.get("default", 1, Value());
+            d->set(key, def);
+            return def;
+        }},
+        {"clear", [](VM&, Value self, CallArgs&) -> Value {
+            auto* d = self.as<DictObj>();
+            d->entries.clear();
+            d->index.clear();
+            return Value();
+        }},
+        {"copy", [](VM&, Value self, CallArgs&) -> Value {
+            auto* r = new DictObj();
+            for (auto& e : self.as<DictObj>()->entries) r->set(e.first, e.second);
+            return Value(r);
+        }},
+        {"__len__", [](VM&, Value self, CallArgs&) -> Value {
+            return Value((int64_t)self.as<DictObj>()->entries.size());
+        }},
+    };
+    return m;
+}
+
+// ---------------------------------------------------------------- 集合方法表
+const std::unordered_map<std::string, NativeMethod>& setMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"add", [](VM&, Value self, CallArgs& a) -> Value {
+            self.as<SetObj>()->add(a.get("item", 0, Value()));
+            return Value();
+        }},
+        {"remove", [](VM& vm, Value self, CallArgs& a) -> Value {
+            if (!self.as<SetObj>()->remove(a.get("item", 0, Value())))
+                vm.runtimeError("set.remove: 元素不存在");
+            return Value();
+        }},
+        {"discard", [](VM&, Value self, CallArgs& a) -> Value {
+            self.as<SetObj>()->remove(a.get("item", 0, Value()));
+            return Value();
+        }},
+        {"pop", [](VM& vm, Value self, CallArgs&) -> Value {
+            auto* s = self.as<SetObj>();
+            if (s->items.empty()) vm.runtimeError("pop from empty set");
+            Value v = s->items.back();
+            s->remove(v);
+            return v;
+        }},
+        {"clear", [](VM&, Value self, CallArgs&) -> Value {
+            auto* s = self.as<SetObj>();
+            s->items.clear();
+            s->index.clear();
+            return Value();
+        }},
+        {"union", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto* r = new SetObj();
+            for (auto& x : self.as<SetObj>()->items) r->add(x);
+            Value it = makeIterator(vm, a.get("other", 0, Value()));
+            Value item;
+            bool has = false;
+            while (iterNext(vm, it, item, has)) r->add(item);
+            return Value(r);
+        }},
+        {"intersection", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto* r = new SetObj();
+            Value other = a.get("other", 0, Value());
+            for (auto& x : self.as<SetObj>()->items) {
+                if (other.isObj() && other.u.obj->type == ObjType::Set) {
+                    if (other.as<SetObj>()->contains(x)) r->add(x);
+                } else {
+                    Value it = makeIterator(vm, other);
+                    Value item;
+                    bool has = false;
+                    bool found = false;
+                    while (iterNext(vm, it, item, has)) {
+                        if (equalValue(item, x)) { found = true; break; }
+                    }
+                    if (found) r->add(x);
+                }
+            }
+            return Value(r);
+        }},
+        {"difference", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto* r = new SetObj();
+            Value other = a.get("other", 0, Value());
+            for (auto& x : self.as<SetObj>()->items) {
+                if (other.isObj() && other.u.obj->type == ObjType::Set) {
+                    if (!other.as<SetObj>()->contains(x)) r->add(x);
+                } else {
+                    Value it = makeIterator(vm, other);
+                    Value item;
+                    bool has = false;
+                    bool found = false;
+                    while (iterNext(vm, it, item, has)) {
+                        if (equalValue(item, x)) { found = true; break; }
+                    }
+                    if (!found) r->add(x);
+                }
+            }
+            return Value(r);
+        }},
+        {"issubset", [](VM&, Value self, CallArgs& a) -> Value {
+            Value other = a.get("other", 0, Value());
+            if (!(other.isObj() && other.u.obj->type == ObjType::Set)) return Value(false);
+            auto* o = other.as<SetObj>();
+            for (auto& x : self.as<SetObj>()->items)
+                if (!o->contains(x)) return Value(false);
+            return Value(true);
+        }},
+        {"update", [](VM& vm, Value self, CallArgs& a) -> Value {
+            Value it = makeIterator(vm, a.get("other", 0, Value()));
+            Value item;
+            bool has = false;
+            while (iterNext(vm, it, item, has)) self.as<SetObj>()->add(item);
+            return Value();
+        }},
+        {"copy", [](VM&, Value self, CallArgs&) -> Value {
+            auto* r = new SetObj();
+            for (auto& x : self.as<SetObj>()->items) r->add(x);
+            return Value(r);
+        }},
+        {"__len__", [](VM&, Value self, CallArgs&) -> Value {
+            return Value((int64_t)self.as<SetObj>()->items.size());
+        }},
+    };
+    return m;
+}
+
+// ---------------------------------------------------------------- 其他方法表
+const std::unordered_map<std::string, NativeMethod>& funcMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"__call__", [](VM& vm, Value self, CallArgs& a) -> Value {
+            return vm.callValue(self, a);
+        }},
+    };
+    return m;
+}
+
+const std::unordered_map<std::string, NativeMethod>& genMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"__iter__", [](VM&, Value self, CallArgs&) -> Value { return self; }},
+        {"__next__", [](VM& vm, Value self, CallArgs&) -> Value {
+            return vm.generatorNext(self.as<GeneratorObj>());
+        }},
+    };
+    return m;
+}
+
+const std::unordered_map<std::string, NativeMethod>& fileMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"read", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto* f = self.as<FileObj>();
+            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            if (a.get("size", 0, Value()).isInt()) {
+                size_t n = (size_t)a.get("size", 0, Value()).u.i;
+                std::string buf(n, '\0');
+                size_t got = n ? fread(&buf[0], 1, n, f->fp) : 0;
+                buf.resize(got);
+                return Value(makeStr(buf));
+            }
+            std::string out;
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f->fp)) > 0) out.append(buf, n);
+            return Value(makeStr(out));
+        }},
+        {"readline", [](VM& vm, Value self, CallArgs&) -> Value {
+            auto* f = self.as<FileObj>();
+            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            std::string line;
+            int c = 0;
+            while ((c = fgetc(f->fp)) != EOF) {
+                line += (char)c;
+                if (c == '\n') break;
+            }
+            return Value(makeStr(line));
+        }},
+        {"readlines", [](VM& vm, Value self, CallArgs&) -> Value {
+            auto* f = self.as<FileObj>();
+            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            auto* r = new ListObj();
+            std::string line;
+            int c;
+            while ((c = fgetc(f->fp)) != EOF) {
+                line += (char)c;
+                if (c == '\n') { r->items.push_back(Value(makeStr(line))); line.clear(); }
+            }
+            if (!line.empty()) r->items.push_back(Value(makeStr(line)));
+            return Value(r);
+        }},
+        {"write", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto* f = self.as<FileObj>();
+            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            std::string s = strValue(a.get("data", 0, Value()));
+            size_t n = fwrite(s.data(), 1, s.size(), f->fp);
+            return Value((int64_t)n);
+        }},
+        {"close", [](VM&, Value self, CallArgs&) -> Value {
+            auto* f = self.as<FileObj>();
+            if (f->fp && !f->closed) { fclose(f->fp); f->closed = true; }
+            return Value();
+        }},
+        {"flush", [](VM&, Value self, CallArgs&) -> Value {
+            auto* f = self.as<FileObj>();
+            if (f->fp && !f->closed) fflush(f->fp);
+            return Value();
+        }},
+        {"tell", [](VM& vm, Value self, CallArgs&) -> Value {
+            auto* f = self.as<FileObj>();
+            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            return Value((int64_t)ftell(f->fp));
+        }},
+        {"seek", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto* f = self.as<FileObj>();
+            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            int64_t off = a.get("offset", 0, Value(0)).isInt() ? a.get("offset", 0, Value(0)).u.i : 0;
+            int whence = a.get("whence", 1, Value(0)).isInt() ? (int)a.get("whence", 1, Value(0)).u.i : 0;
+            fseek(f->fp, (long)off, whence);
+            return Value((int64_t)ftell(f->fp));
+        }},
+        {"__iter__", [](VM&, Value self, CallArgs&) -> Value {
+            auto* it = new IteratorObj(IteratorObj::ListIt);
+            it->src = self;
+            return Value(it);
+        }},
+    };
+    return m;
+}
+
+const std::unordered_map<std::string, NativeMethod>& objMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"get", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* inst = self.as<InstanceObj>();
+            auto it = inst->attrs.find(strValue(a.get("name", 0, Value())));
+            if (it != inst->attrs.end()) return it->second;
+            return a.get("default", 1, Value());
+        }},
+        {"set", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* inst = self.as<InstanceObj>();
+            inst->attrs[strValue(a.get("name", 0, Value()))] = a.get("value", 1, Value());
+            return Value();
+        }},
+        {"keys", [](VM&, Value self, CallArgs&) -> Value {
+            auto* r = new ListObj();
+            for (auto& [k, v] : self.as<InstanceObj>()->attrs)
+                r->items.push_back(Value(makeStr(k)));
+            return Value(r);
+        }},
+    };
+    return m;
+}
+
+const std::unordered_map<std::string, NativeMethod>& moduleMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"__len__", [](VM&, Value self, CallArgs&) -> Value {
+            return Value((int64_t)self.as<ModuleObj>()->attrs.size());
+        }},
+    };
+    return m;
+}
+
+const std::unordered_map<std::string, NativeMethod>& intMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"bit_length", [](VM&, Value self, CallArgs&) -> Value {
+            uint64_t u = (uint64_t)(self.u.i < 0 ? -self.u.i : self.u.i);
+            int n = 0;
+            while (u) { n++; u >>= 1; }
+            return Value((int64_t)n);
+        }},
+        {"to_bytes", [](VM&, Value self, CallArgs& a) -> Value {
+            int64_t len = a.get("length", 0, Value(8)).isInt() ? a.get("length", 0, Value(8)).u.i : 8;
+            auto* r = new ListObj();
+            uint64_t u = (uint64_t)self.u.i;
+            for (int64_t i = 0; i < len; i++) {
+                r->items.push_back(Value((int64_t)(u & 0xFF)));
+                u >>= 8;
+            }
+            return Value(r);
+        }},
+    };
+    return m;
+}
+
+const std::unordered_map<std::string, NativeMethod>& floatMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"is_integer", [](VM&, Value self, CallArgs&) -> Value {
+            double d = self.u.d;
+            return Value(d == (double)(int64_t)d);
+        }},
+    };
+    return m;
+}
+
+// 特殊类型方法表（定义见下方）
+const std::unordered_map<std::string, NativeMethod>& patternMethods();
+const std::unordered_map<std::string, NativeMethod>& regexMatchMethods();
+const std::unordered_map<std::string, NativeMethod>& tokenMethods();
+const std::unordered_map<std::string, NativeMethod>& parserMethods();
+
+const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t) {
+    switch (t) {
+        case ObjType::Str: return &strMethods();
+        case ObjType::List: return &listMethods();
+        case ObjType::Dict: return &dictMethods();
+        case ObjType::Set: return &setMethods();
+        case ObjType::Tuple: return &tupleMethods();
+        case ObjType::Func: return &funcMethods();
+        case ObjType::Generator: return &genMethods();
+        case ObjType::File: return &fileMethods();
+        case ObjType::Instance: return &objMethods();
+        case ObjType::Module: return &moduleMethods();
+        case ObjType::Pattern: return &patternMethods();
+        case ObjType::RegexMatch: return &regexMatchMethods();
+        case ObjType::Token: return &tokenMethods();
+        case ObjType::ArgParser: return &parserMethods();
+        case ObjType::Int: return nullptr;   // 标量类型方法在 loadAttr 特判
+        case ObjType::Float: return nullptr;
+        case ObjType::Bool: return nullptr;
+        case ObjType::NoneType: return nullptr;
+        default: return nullptr;
+    }
+}
+
+// ---------------------------------------------------------------- 特殊类型方法表
+// 正则 Pattern
+const std::unordered_map<std::string, NativeMethod>& patternMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"match", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* p = self.as<PatternObj>();
+            return makeRegexMatch(p, strValue(a.get("string", 0, Value())), 1);
+        }},
+        {"search", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* p = self.as<PatternObj>();
+            return makeRegexMatch(p, strValue(a.get("string", 0, Value())), 0);
+        }},
+        {"findall", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* p = self.as<PatternObj>();
+            std::string subj = strValue(a.get("string", 0, Value()));
+            auto* r = new ListObj();
+            auto* re = static_cast<std::regex*>(p->regex);
+            for (auto it = std::sregex_iterator(subj.begin(), subj.end(), *re);
+                 it != std::sregex_iterator(); ++it) {
+                const std::smatch& sm = *it;
+                if (sm.size() == 2) r->items.push_back(Value(new StrObj(sm[1].str())));
+                else if (sm.size() > 1) {
+                    auto* t = new TupleObj();
+                    for (size_t i = 1; i < sm.size(); i++)
+                        t->items.push_back(Value(new StrObj(sm[i].str())));
+                    r->items.push_back(Value(t));
+                } else r->items.push_back(Value(new StrObj(sm[0].str())));
+            }
+            return Value(r);
+        }},
+        {"sub", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* p = self.as<PatternObj>();
+            std::string repl = strValue(a.get("repl", 0, Value()));
+            std::string subj = strValue(a.get("string", 1, Value()));
+            std::string result;
+            size_t last = 0;
+            for (auto it = std::sregex_iterator(subj.begin(), subj.end(),
+                                                *static_cast<std::regex*>(p->regex));
+                 it != std::sregex_iterator(); ++it) {
+                const std::smatch& sm = *it;
+                result += subj.substr(last, sm.position(0) - (int64_t)last);
+                for (size_t i = 0; i < repl.size(); i++) {
+                    if ((repl[i] == '\\' || repl[i] == '$') && i + 1 < repl.size() &&
+                        isdigit((unsigned char)repl[i + 1])) {
+                        int g = repl[i + 1] - '0';
+                        if (g < (int)sm.size()) result += sm[g].str();
+                        i++;
+                    } else result += repl[i];
+                }
+                last = sm.position(0) + sm.length(0);
+            }
+            result += subj.substr(last);
+            return Value(new StrObj(result));
+        }},
+        {"split", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* p = self.as<PatternObj>();
+            std::string subj = strValue(a.get("string", 0, Value()));
+            auto* r = new ListObj();
+            for (auto it = std::sregex_token_iterator(subj.begin(), subj.end(),
+                                                      *static_cast<std::regex*>(p->regex), -1);
+                 it != std::sregex_token_iterator(); ++it)
+                r->items.push_back(Value(new StrObj(it->str())));
+            return Value(r);
+        }},
+    };
+    return m;
+}
+
+// 正则匹配结果
+const std::unordered_map<std::string, NativeMethod>& regexMatchMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"group", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* m2 = self.as<RegexMatchObj>();
+            auto& sm = *static_cast<std::smatch*>(m2->smatch);
+            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            if (g < 0 || g >= (int)sm.size()) return Value();
+            if (sm[g].matched) return Value(new StrObj(sm[g].str()));
+            return Value();
+        }},
+        {"groups", [](VM&, Value self, CallArgs&) -> Value {
+            auto* m2 = self.as<RegexMatchObj>();
+            auto& sm = *static_cast<std::smatch*>(m2->smatch);
+            auto* r = new ListObj();
+            for (size_t i = 1; i < sm.size(); i++) {
+                if (sm[i].matched) r->items.push_back(Value(new StrObj(sm[i].str())));
+                else r->items.push_back(Value());
+            }
+            return Value(r);
+        }},
+        {"start", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* m2 = self.as<RegexMatchObj>();
+            auto& sm = *static_cast<std::smatch*>(m2->smatch);
+            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            if (g < 0 || g >= (int)sm.size()) return Value((int64_t)-1);
+            return Value((int64_t)sm.position(g));
+        }},
+        {"end", [](VM&, Value self, CallArgs& a) -> Value {
+            auto* m2 = self.as<RegexMatchObj>();
+            auto& sm = *static_cast<std::smatch*>(m2->smatch);
+            int g = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            if (g < 0 || g >= (int)sm.size()) return Value((int64_t)-1);
+            return Value((int64_t)(sm.position(g) + sm.length(g)));
+        }},
+    };
+    return m;
+}
+
+// Token
+const std::unordered_map<std::string, NativeMethod>& tokenMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"__len__", [](VM&, Value self, CallArgs&) -> Value {
+            return Value((int64_t)self.as<TokenObj>()->text.size());
+        }},
+    };
+    return m;
+}
+
+// ArgumentParser
+const std::unordered_map<std::string, NativeMethod>& parserMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"add_argument", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto* p = self.as<ArgParserObj>();
+            ArgSpec spec;
+            // 位置参数是 flag 字符串（"--name", "-n"）
+            for (auto& v : a.pos) {
+                std::string s = strValue(v);
+                if (!spec.flags.empty()) spec.flags += ", ";
+                spec.flags += s;
+                if (s.rfind("--", 0) == 0) {
+                    spec.dest = s.substr(2);
+                    for (char& c : spec.dest) if (c == '-') c = '_';
+                } else if (s.rfind("-", 0) == 0 && s.size() == 2) {
+                    if (spec.dest.empty()) spec.dest = s.substr(1);
+                } else {
+                    spec.isPositional = true;
+                    spec.dest = s;
+                }
+            }
+            for (auto& [k, v] : a.kw) {
+                if (k == "help") spec.help = strValue(v);
+                else if (k == "type") {
+                    if (v.isObj() && v.u.obj->type == ObjType::Class)
+                        spec.type = v.as<ClassObj>()->name;
+                    else spec.type = strValue(v);
+                }
+                else if (k == "default") { spec.defaultValue = v; spec.hasDefault = true; }
+                else if (k == "action") { if (strValue(v) == "store_true") spec.isFlag = true; }
+                else if (k == "required") spec.required = truthy(v);
+                else if (k == "choices") spec.choices = strValue(v);
+                else if (k == "dest") spec.dest = strValue(v);
+            }
+            if (spec.dest.empty() && !spec.flags.empty()) {
+                spec.dest = spec.flags;
+                for (char& c : spec.dest) if (c == '-') c = '_';
+            }
+            p->specs.push_back(spec);
+            return self;
+        }},
+        {"parse_args", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto* p = self.as<ArgParserObj>();
+            // 参数来源：a.pos[0] 是列表（可选）或使用 vm.argv
+            std::vector<std::string> args;
+            if (!a.pos.empty() && a.pos[0].isObj() &&
+                a.pos[0].u.obj->type == ObjType::List) {
+                for (auto& v : a.pos[0].as<ListObj>()->items) args.push_back(strValue(v));
+            } else {
+                for (size_t i = 1; i < vm.argv.size(); i++) args.push_back(vm.argv[i]);
+            }
+            auto* ns = new ArgNamespaceObj();
+            // 初始化默认值
+            for (auto& s : p->specs)
+                if (s.hasDefault) ns->attrs[s.dest] = s.defaultValue;
+                else if (s.isFlag) ns->attrs[s.dest] = Value(false);
+                else if (s.isPositional) ns->attrs[s.dest] = Value();
+
+            size_t posIdx = 0;   // 已消费的位置参数
+            for (size_t i = 0; i < args.size(); i++) {
+                const std::string& tok = args[i];
+                if (tok.rfind("--", 0) == 0) {
+                    std::string key = tok.substr(2);
+                    std::string val;
+                    bool hasVal = false;
+                    auto eq = key.find('=');
+                    if (eq != std::string::npos) {
+                        val = key.substr(eq + 1);
+                        key = key.substr(0, eq);
+                        hasVal = true;
+                    }
+                    for (char& c : key) if (c == '-') c = '_';
+                    const ArgSpec* spec = nullptr;
+                    for (auto& s : p->specs)
+                        if (s.dest == key) { spec = &s; break; }
+                    if (!spec) {
+                        fprintf(stderr, "%s: 未定义的参数 --%s\n",
+                                p->prog.c_str(), key.c_str());
+                        exit(2);
+                    }
+                    if (spec->isFlag) {
+                        ns->attrs[spec->dest] = Value(true);
+                        continue;
+                    }
+                    if (!hasVal) {
+                        if (i + 1 >= args.size()) {
+                            fprintf(stderr, "%s: 参数 --%s 需要值\n", p->prog.c_str(), key.c_str());
+                            exit(2);
+                        }
+                        val = args[++i];
+                    }
+                    Value cv;
+                    if (spec->type == "int") cv = Value((int64_t)strtoll(val.c_str(), nullptr, 10));
+                    else if (spec->type == "float") cv = Value(strtod(val.c_str(), nullptr));
+                    else cv = Value(new StrObj(val));
+                    ns->attrs[spec->dest] = cv;
+                } else if (!tok.empty() && tok[0] == '-' && tok.size() == 2) {
+                    std::string key(1, tok[1]);
+                    const ArgSpec* spec = nullptr;
+                    for (auto& s : p->specs)
+                        if (s.dest == key) { spec = &s; break; }
+                    if (!spec) {
+                        fprintf(stderr, "%s: 未定义的参数 -%s\n", p->prog.c_str(), key.c_str());
+                        exit(2);
+                    }
+                    if (spec->isFlag) { ns->attrs[spec->dest] = Value(true); continue; }
+                    if (i + 1 >= args.size()) {
+                        fprintf(stderr, "%s: 参数 -%s 需要值\n", p->prog.c_str(), key.c_str());
+                        exit(2);
+                    }
+                    std::string val = args[++i];
+                    Value cv;
+                    if (spec->type == "int") cv = Value((int64_t)strtoll(val.c_str(), nullptr, 10));
+                    else if (spec->type == "float") cv = Value(strtod(val.c_str(), nullptr));
+                    else cv = Value(new StrObj(val));
+                    ns->attrs[spec->dest] = cv;
+                } else {
+                    // 位置参数
+                    const ArgSpec* spec = nullptr;
+                    for (auto& s : p->specs)
+                        if (s.isPositional) {
+                            auto it = ns->attrs.find(s.dest);
+                            if (it == ns->attrs.end() || it->second.isNone()) { spec = &s; break; }
+                        }
+                    if (!spec) {
+                        fprintf(stderr, "%s: 多余的位置参数 '%s'\n", p->prog.c_str(), tok.c_str());
+                        exit(2);
+                    }
+                    Value cv;
+                    if (spec->type == "int") cv = Value((int64_t)strtoll(tok.c_str(), nullptr, 10));
+                    else if (spec->type == "float") cv = Value(strtod(tok.c_str(), nullptr));
+                    else cv = Value(new StrObj(tok));
+                    ns->attrs[spec->dest] = cv;
+                    (void)posIdx;
+                }
+            }
+            // required 检查
+            for (auto& s : p->specs) {
+                if (!s.required) continue;
+                auto it = ns->attrs.find(s.dest);
+                if (it == ns->attrs.end() || it->second.isNone()) {
+                    fprintf(stderr, "%s: 缺少必需参数 %s\n", p->prog.c_str(),
+                            s.flags.empty() ? s.dest.c_str() : s.flags.c_str());
+                    exit(2);
+                }
+            }
+            return Value(ns);
+        }},
+        {"parse_known_args", [](VM& vm, Value self, CallArgs& a) -> Value {
+            // 简化：同 parse_args，返回 (ns, [])
+            Value r = parserMethods().at("parse_args")(vm, self, a);
+            auto* t = new TupleObj();
+            t->items.push_back(r);
+            auto* empty = new ListObj();
+            t->items.push_back(Value(empty));
+            return Value(t);
+        }},
+    };
+    return m;
+}
+
+// ---------------------------------------------------------------- 内建类型类对象（单例）
+Value builtinTypeClass(ObjType t) {
+    static std::unordered_map<int, Value> cache;
+    int key = (int)t;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;   // Value 拷贝 → incref
+    auto* c = new ClassObj();
+    c->isBuiltin = true;
+    c->builtinType = key;
+    switch (t) {
+        case ObjType::Int: c->name = "int"; break;
+        case ObjType::Float: c->name = "float"; break;
+        case ObjType::Bool: c->name = "bool"; break;
+        case ObjType::NoneType: c->name = "NoneType"; break;
+        case ObjType::Str: c->name = "str"; break;
+        case ObjType::List: c->name = "list"; break;
+        case ObjType::Tuple: c->name = "tuple"; break;
+        case ObjType::Dict: c->name = "dict"; break;
+        case ObjType::Set: c->name = "set"; break;
+        case ObjType::Range: c->name = "range"; break;
+        case ObjType::Func: c->name = "function"; break;
+        case ObjType::Generator: c->name = "generator"; break;
+        case ObjType::Iterator: c->name = "iterator"; break;
+        case ObjType::File: c->name = "file"; break;
+        case ObjType::Module: c->name = "module"; break;
+        case ObjType::Code: c->name = "code"; break;
+        case ObjType::Slice: c->name = "slice"; break;
+        case ObjType::Cell: c->name = "cell"; break;
+        case ObjType::Pattern: c->name = "pattern"; break;
+        case ObjType::RegexMatch: c->name = "match"; break;
+        case ObjType::Token: c->name = "token"; break;
+        case ObjType::AstNode: c->name = "astnode"; break;
+        case ObjType::ArgParser: c->name = "ArgumentParser"; break;
+        case ObjType::ArgNamespace: c->name = "Namespace"; break;
+        case ObjType::ExceptionObj: c->name = "Exception"; break;
+        case ObjType::BoundMethod: c->name = "method"; break;
+        default: c->name = "object"; break;
+    }
+    cache[key] = Value(c);
+    return cache[key];   // Value 拷贝 → incref
+}
+
+// ---------------------------------------------------------------- 属性查找
+bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out) {
+    (void)vm;
+    if (!obj.isObj()) return false;
+    Obj* o = obj.u.obj;
+    if (o->type == ObjType::Instance) {
+        auto* inst = static_cast<InstanceObj*>(o);
+        std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+            auto it = c->methods.find(name);
+            if (it != c->methods.end()) {
+                auto* bm = new BoundMethodObj();
+                bm->self = obj;
+                bm->func = it->second;
+                out = Value(bm);
+                return true;
+            }
+            for (auto* b : c->bases)
+                if (find(b)) return true;
+            return false;
+        };
+        return inst->cls ? find(inst->cls) : false;
+    }
+    if (o->type == ObjType::Class) {
+        auto* cls = static_cast<ClassObj*>(o);
+        std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+            auto it = c->methods.find(name);
+            if (it != c->methods.end()) { out = it->second; return true; }
+            for (auto* b : c->bases)
+                if (find(b)) return true;
+            return false;
+        };
+        return find(cls);
+    }
+    return loadAttr(vm, obj, name, out);
+}
+
+// AST 字段值 → 运行时值（节点包装共享 arena 保活）
+static Value fieldValueToValue(const ast::FieldValue& v, std::shared_ptr<void> arena) {
+    if (auto* p = std::get_if<ast::AST*>(&v)) {
+        if (!*p) return Value();
+        auto* o = new AstNodeObj();
+        o->node = *p;
+        o->typeName = (*p)->clsName();
+        o->arena = arena;
+        return Value(o);
+    }
+    if (auto* p = std::get_if<std::vector<ast::AST*>>(&v)) {
+        auto* r = new ListObj();
+        for (auto* n : *p) {
+            if (!n) { r->items.push_back(Value()); continue; }
+            auto* o = new AstNodeObj();
+            o->node = n;
+            o->typeName = n->clsName();
+            o->arena = arena;
+            r->items.push_back(Value(o));
+        }
+        return Value(r);
+    }
+    if (auto* p = std::get_if<std::string>(&v)) return Value(new StrObj(*p));
+    if (auto* p = std::get_if<int64_t>(&v)) return Value(*p);
+    if (auto* p = std::get_if<double>(&v)) return Value(*p);
+    if (auto* p = std::get_if<bool>(&v)) return Value(*p);
+    if (auto* p = std::get_if<std::vector<std::string>>(&v)) {
+        auto* r = new ListObj();
+        for (auto& s : *p) r->items.push_back(Value(new StrObj(s)));
+        return Value(r);
+    }
+    if (auto* p = std::get_if<std::vector<int64_t>>(&v)) {
+        auto* r = new ListObj();
+        for (auto i : *p) r->items.push_back(Value(i));
+        return Value(r);
+    }
+    return Value();
+}
+
+bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out) {
+    if (!obj.isObj()) {
+        if (name == "__class__") {
+            if (obj.isInt()) { out = builtinTypeClass(ObjType::Int); return true; }
+            if (obj.isFloat()) { out = builtinTypeClass(ObjType::Float); return true; }
+            if (obj.isBool()) { out = builtinTypeClass(ObjType::Bool); return true; }
+            if (obj.isNone()) { out = builtinTypeClass(ObjType::NoneType); return true; }  // NoneType
+        }
+        // 标量类型方法
+        if (obj.isInt()) {
+            auto& t = intMethods();
+            auto it = t.find(name);
+            if (it != t.end()) {
+                NativeMethod m = it->second;
+                auto* nf = new FuncObj();
+                nf->name = name;
+                nf->native = [m, obj](VM& v, CallArgs& ca) -> Value { return m(v, obj, ca); };
+                out = Value(nf);
+                return true;
+            }
+        }
+        if (obj.isFloat()) {
+            auto& t = floatMethods();
+            auto it = t.find(name);
+            if (it != t.end()) {
+                NativeMethod m = it->second;
+                auto* nf = new FuncObj();
+                nf->name = name;
+                nf->native = [m, obj](VM& v, CallArgs& ca) -> Value { return m(v, obj, ca); };
+                out = Value(nf);
+                return true;
+            }
+        }
+        return false;
+    }
+    Obj* o = obj.u.obj;
+    if (name == "__class__") {
+        if (o->type == ObjType::Instance) {
+            out = Value(static_cast<InstanceObj*>(o)->cls);
+            return true;
+        }
+        out = builtinTypeClass(o->type);
+        return true;
+    }
+    switch (o->type) {
+        case ObjType::Instance: {
+            auto* inst = static_cast<InstanceObj*>(o);
+            auto it = inst->attrs.find(name);
+            if (it != inst->attrs.end()) { out = it->second; return true; }
+            if (inst->cls) {
+                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                    auto mit = c->methods.find(name);
+                    if (mit != c->methods.end()) {
+                        auto* bm = new BoundMethodObj();
+                        bm->self = obj;
+                        bm->func = mit->second;
+                        out = Value(bm);
+                        return true;
+                    }
+                    auto ait = c->attrs.find(name);
+                    if (ait != c->attrs.end()) { out = ait->second; return true; }
+                    for (auto* b : c->bases)
+                        if (find(b)) return true;
+                    return false;
+                };
+                if (find(inst->cls)) return true;
+            }
+            return false;
+        }
+        case ObjType::Class: {
+            auto* cls = static_cast<ClassObj*>(o);
+            auto it = cls->attrs.find(name);
+            if (it != cls->attrs.end()) { out = it->second; return true; }
+            auto mit = cls->methods.find(name);
+            if (mit != cls->methods.end()) { out = mit->second; return true; }
+            for (auto* b : cls->bases) {
+                Value bv(b);
+                if (loadAttr(vm, bv, name, out)) return true;
+            }
+            return false;
+        }
+        case ObjType::Module: {
+            auto* mod = static_cast<ModuleObj*>(o);
+            auto it = mod->attrs.find(name);
+            if (it != mod->attrs.end()) { out = it->second; return true; }
+            return false;
+        }
+        case ObjType::Func: {
+            auto* f = static_cast<FuncObj*>(o);
+            if (name == "__name__") { out = Value(makeStr(f->name)); return true; }
+            if (name == "__doc__") { out = Value(makeStr(f->doc)); return true; }
+            if (name == "__module__") {
+                out = Value(makeStr(f->module ? f->module->name : ""));
+                return true;
+            }
+            if (name == "__annotations__") {
+                auto* d = new DictObj();
+                for (size_t i = 0; i < f->paramNames.size() && i < f->paramAnnos.size(); i++) {
+                    if (f->paramAnnos[i].empty()) continue;
+                    d->set(Value(makeStr(f->paramNames[i])), Value(makeStr(f->paramAnnos[i])));
+                }
+                if (!f->returnAnno.empty())
+                    d->set(Value(makeStr("return")), Value(makeStr(f->returnAnno)));
+                out = Value(d);
+                return true;
+            }
+            if (name == "__defaults__") {
+                auto* t = new TupleObj();
+                t->items = f->defaults;
+                out = Value(t);
+                return true;
+            }
+            if (name == "__kwdefaults__") { out = Value(); return true; }
+            return false;
+        }
+        case ObjType::BoundMethod: {
+            auto* bm = static_cast<BoundMethodObj*>(o);
+            if (name == "__self__") { out = bm->self; return true; }
+            if (name == "__func__") { out = bm->func; return true; }
+            if (name == "__name__") {
+                if (bm->func.isObj() && bm->func.u.obj->type == ObjType::Func)
+                    out = Value(makeStr(bm->func.as<FuncObj>()->name));
+                else out = Value(makeStr(""));
+                return true;
+            }
+            return false;
+        }
+        case ObjType::AstNode: {
+            auto* n = static_cast<AstNodeObj*>(o);
+            auto* node = static_cast<ast::AST*>(n->node);
+            if (name == "type" || name == "_type") {
+                out = Value(makeStr(n->typeName));
+                return true;
+            }
+            if (name == "_fields") {
+                auto* r = new ListObj();
+                for (auto& f : node->fields()) r->items.push_back(Value(makeStr(f)));
+                out = Value(r);
+                return true;
+            }
+            if (name == "_field_types") {
+                auto* r = new ListObj();
+                for (auto& f : node->fieldTypes()) r->items.push_back(Value(makeStr(f)));
+                out = Value(r);
+                return true;
+            }
+            if (name == "dump") {
+                out = Value(makeStr(node->dump()));
+                return true;
+            }
+            if (name == "repr") {
+                out = Value(makeStr(node->repr()));
+                return true;
+            }
+            if (name == "children") {
+                auto* r = new ListObj();
+                for (auto* c : node->children()) {
+                    auto* o2 = new AstNodeObj();
+                    o2->node = c;
+                    o2->typeName = c->clsName();
+                    o2->arena = n->arena;
+                    r->items.push_back(Value(o2));
+                }
+                out = Value(r);
+                return true;
+            }
+            ast::FieldValue fv;
+            if (node->getField(name, fv)) {
+                out = fieldValueToValue(fv, n->arena);
+                return true;
+            }
+            return false;
+        }
+        case ObjType::ArgNamespace: {
+            auto* ns = static_cast<ArgNamespaceObj*>(o);
+            auto it = ns->attrs.find(name);
+            if (it != ns->attrs.end()) { out = it->second; return true; }
+            return false;
+        }
+        case ObjType::Token: {
+            auto* t = static_cast<TokenObj*>(o);
+            if (name == "type") { out = Value(makeStr(t->type)); return true; }
+            if (name == "text") { out = Value(makeStr(t->text)); return true; }
+            if (name == "string") { out = Value(makeStr(t->string)); return true; }
+            if (name == "line") { out = Value((int64_t)t->line); return true; }
+            if (name == "col") { out = Value((int64_t)t->col); return true; }
+            if (name == "int") { out = Value(t->intVal); return true; }
+            if (name == "float") { out = Value(t->floatVal); return true; }
+            return false;
+        }
+        default: break;
+    }
+    if (name == "__dict__" && o->type == ObjType::Instance) {
+        auto* d = new DictObj();
+        for (auto& [k, v] : static_cast<InstanceObj*>(o)->attrs) d->set(Value(makeStr(k)), v);
+        out = Value(d);
+        return true;
+    }
+    if (auto* table = methodsForType(o->type)) {
+        auto it = table->find(name);
+        if (it != table->end()) {
+            NativeMethod m = it->second;
+            auto* nf = new FuncObj();
+            nf->name = name;
+            nf->native = [m, obj](VM& v, CallArgs& ca) -> Value { return m(v, obj, ca); };
+            out = Value(nf);
+            return true;
+        }
+    }
+    return false;
+}
+
+void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v) {
+    if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
+        obj.as<InstanceObj>()->attrs[name] = v;
+        return;
+    }
+    if (obj.isObj() && obj.u.obj->type == ObjType::Module) {
+        obj.as<ModuleObj>()->attrs[name] = v;
+        return;
+    }
+    if (obj.isObj() && obj.u.obj->type == ObjType::Class) {
+        obj.as<ClassObj>()->attrs[name] = v;
+        return;
+    }
+    vm.runtimeError(strfmt("类型 '", typeNameOf(obj), "' 的属性不可赋值"));
+}
+
+std::vector<std::string> dirOf(const Value& v) {
+    std::vector<std::string> out;
+    if (!v.isObj()) {
+        if (v.isInt()) { out = {"bit_length", "to_bytes", "__class__"}; return out; }
+        if (v.isFloat()) { out = {"is_integer", "__class__"}; return out; }
+        return out;
+    }
+    Obj* o = v.u.obj;
+    switch (o->type) {
+        case ObjType::Instance: {
+            auto* inst = v.as<InstanceObj>();
+            for (auto& [k, x] : inst->attrs) out.push_back(k);
+            std::function<void(ClassObj*)> walk = [&](ClassObj* c) {
+                for (auto& [k, x] : c->methods) out.push_back(k);
+                for (auto& [k, x] : c->attrs) out.push_back(k);
+                for (auto* b : c->bases) walk(b);
+            };
+            if (inst->cls) walk(inst->cls);
+            break;
+        }
+        case ObjType::Class: {
+            auto* cls = v.as<ClassObj>();
+            for (auto& [k, x] : cls->methods) out.push_back(k);
+            for (auto& [k, x] : cls->attrs) out.push_back(k);
+            for (auto* b : cls->bases)
+                for (auto& [k, x] : b->methods) out.push_back(k);
+            break;
+        }
+        case ObjType::Module: {
+            for (auto& [k, x] : v.as<ModuleObj>()->attrs) out.push_back(k);
+            break;
+        }
+        default: {
+            if (auto* table = methodsForType(o->type))
+                for (auto& [k, x] : *table) out.push_back(k);
+            break;
+        }
+    }
+    out.push_back("__class__");
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// ---------------------------------------------------------------- 二元运算
+static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm);
+
+bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
+    // 字符串拼接/重复
+    if (op == OP_BINARY_ADD) {
+        if (a.isObj() && a.u.obj->type == ObjType::Str &&
+            b.isObj() && b.u.obj->type == ObjType::Str) {
+            out = Value(makeStr(a.as<StrObj>()->s + b.as<StrObj>()->s));
+            return true;
+        }
+        if (a.isObj() && a.u.obj->type == ObjType::List &&
+            b.isObj() && b.u.obj->type == ObjType::List) {
+            auto* r = new ListObj();
+            r->items = a.as<ListObj>()->items;
+            for (auto& x : b.as<ListObj>()->items) r->items.push_back(x);
+            out = Value(r);
+            return true;
+        }
+        if (a.isObj() && a.u.obj->type == ObjType::Tuple &&
+            b.isObj() && b.u.obj->type == ObjType::Tuple) {
+            auto* r = new TupleObj();
+            r->items = a.as<TupleObj>()->items;
+            for (auto& x : b.as<TupleObj>()->items) r->items.push_back(x);
+            out = Value(r);
+            return true;
+        }
+    }
+    if (op == OP_BINARY_MUL) {
+        // str * int / list * int
+        if (a.isObj() && a.u.obj->type == ObjType::Str && b.isInt()) {
+            int64_t n = b.u.i;
+            if (n < 0) n = 0;
+            std::string r;
+            for (int64_t i = 0; i < n; i++) r += a.as<StrObj>()->s;
+            out = Value(makeStr(r));
+            return true;
+        }
+        if (b.isObj() && b.u.obj->type == ObjType::Str && a.isInt()) {
+            int64_t n = a.u.i;
+            if (n < 0) n = 0;
+            std::string r;
+            for (int64_t i = 0; i < n; i++) r += b.as<StrObj>()->s;
+            out = Value(makeStr(r));
+            return true;
+        }
+        if (a.isObj() && a.u.obj->type == ObjType::List && b.isInt()) {
+            int64_t n = b.u.i;
+            if (n < 0) n = 0;
+            auto* r = new ListObj();
+            for (int64_t i = 0; i < n; i++)
+                for (auto& x : a.as<ListObj>()->items) r->items.push_back(x);
+            out = Value(r);
+            return true;
+        }
+        if (a.isObj() && a.u.obj->type == ObjType::Tuple && b.isInt()) {
+            int64_t n = b.u.i;
+            if (n < 0) n = 0;
+            auto* r = new TupleObj();
+            for (int64_t i = 0; i < n; i++)
+                for (auto& x : a.as<TupleObj>()->items) r->items.push_back(x);
+            out = Value(r);
+            return true;
+        }
+    }
+    // 集合运算
+    if ((a.isObj() && a.u.obj->type == ObjType::Set) ||
+        (b.isObj() && b.u.obj->type == ObjType::Set)) {
+        auto asSet = [&](const Value& v, std::vector<Value>& outv) {
+            if (v.isObj() && v.u.obj->type == ObjType::Set)
+                for (auto& x : v.as<SetObj>()->items) outv.push_back(x);
+            else {
+                Value it = makeIterator(vm, v);
+                Value item;
+                bool has = false;
+                while (iterNext(vm, it, item, has)) outv.push_back(item);
+            }
+        };
+        if (op == OP_BINARY_ADD || op == OP_BINARY_BOR) {
+            auto* r = new SetObj();
+            std::vector<Value> xs;
+            asSet(a, xs);
+            for (auto& x : xs) r->add(x);
+            asSet(b, xs);
+            for (auto& x : xs) r->add(x);
+            out = Value(r);
+            return true;
+        }
+        if (op == OP_BINARY_MUL || op == OP_BINARY_BAND) {
+            // 交集
+            auto* r = new SetObj();
+            if (a.isObj() && a.u.obj->type == ObjType::Set &&
+                b.isObj() && b.u.obj->type == ObjType::Set)
+                for (auto& x : a.as<SetObj>()->items)
+                    if (b.as<SetObj>()->contains(x)) r->add(x);
+            out = Value(r);
+            return true;
+        }
+        if (op == OP_BINARY_SUB) {
+            auto* r = new SetObj();
+            if (a.isObj() && a.u.obj->type == ObjType::Set) {
+                for (auto& x : a.as<SetObj>()->items) {
+                    bool inB = false;
+                    if (b.isObj() && b.u.obj->type == ObjType::Set)
+                        inB = b.as<SetObj>()->contains(x);
+                    if (!inB) r->add(x);
+                }
+            }
+            out = Value(r);
+            return true;
+        }
+    }
+    // 字典合并 |
+    if (op == OP_BINARY_BOR && a.isObj() && a.u.obj->type == ObjType::Dict &&
+        b.isObj() && b.u.obj->type == ObjType::Dict) {
+        auto* r = new DictObj();
+        for (auto& e : a.as<DictObj>()->entries) r->set(e.first, e.second);
+        for (auto& e : b.as<DictObj>()->entries) r->set(e.first, e.second);
+        out = Value(r);
+        return true;
+    }
+    return numericOp(op, a, b, out, vm);
+}
+
+static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm) {
+    bool bothInt = a.isInt() && b.isInt();
+    if (a.isNum() && b.isNum()) {
+        double x = a.isInt() ? (double)a.u.i : a.u.d;
+        double y = b.isInt() ? (double)b.u.i : b.u.d;
+        switch (op) {
+            case OP_BINARY_ADD:
+                if (bothInt) { out = Value(a.u.i + b.u.i); return true; }
+                out = Value(x + y); return true;
+            case OP_BINARY_SUB:
+                if (bothInt) { out = Value(a.u.i - b.u.i); return true; }
+                out = Value(x - y); return true;
+            case OP_BINARY_MUL:
+                if (bothInt) { out = Value(a.u.i * b.u.i); return true; }
+                out = Value(x * y); return true;
+            case OP_BINARY_DIV:
+                if (y == 0) vm.runtimeError("除零错误");
+                out = Value(x / y); return true;
+            case OP_BINARY_FLOORDIV:
+                if (y == 0) vm.runtimeError("除零错误");
+                if (bothInt) {
+                    int64_t q = a.u.i / b.u.i;
+                    if ((a.u.i % b.u.i != 0) && ((a.u.i < 0) != (b.u.i < 0))) q--;
+                    out = Value(q);
+                    return true;
+                }
+                out = Value(floor(x / y)); return true;
+            case OP_BINARY_MOD:
+                if (y == 0) vm.runtimeError("除零错误");
+                if (bothInt) {
+                    int64_t r = a.u.i % b.u.i;
+                    if (r != 0 && ((r < 0) != (b.u.i < 0))) r += b.u.i;
+                    out = Value(r);
+                    return true;
+                }
+                { double r = fmod(x, y);
+                  if (r != 0 && ((r < 0) != (y < 0))) r += y;
+                  out = Value(r); return true; }
+            case OP_BINARY_POW:
+                if (bothInt && b.u.i >= 0 && b.u.i < 62) {
+                    int64_t r = 1, base = a.u.i;
+                    int64_t k = b.u.i;
+                    while (k) { if (k & 1) r *= base; base *= base; k >>= 1; }
+                    out = Value(r);
+                    return true;
+                }
+                out = Value(pow(x, y)); return true;
+            case OP_BINARY_LSHIFT:
+                if (!bothInt) vm.runtimeError("位移运算需要整数");
+                if (b.u.i < 0 || b.u.i >= 63) vm.runtimeError("无效的位移量");
+                out = Value(a.u.i << b.u.i); return true;
+            case OP_BINARY_RSHIFT:
+                if (!bothInt) vm.runtimeError("位移运算需要整数");
+                if (b.u.i < 0 || b.u.i >= 63) vm.runtimeError("无效的位移量");
+                out = Value(a.u.i >> b.u.i); return true;
+            case OP_BINARY_BAND:
+                if (!bothInt) vm.runtimeError("位运算需要整数");
+                out = Value(a.u.i & b.u.i); return true;
+            case OP_BINARY_BOR:
+                if (!bothInt) vm.runtimeError("位运算需要整数");
+                out = Value(a.u.i | b.u.i); return true;
+            case OP_BINARY_BXOR:
+                if (!bothInt) vm.runtimeError("位运算需要整数");
+                out = Value(a.u.i ^ b.u.i); return true;
+        }
+    }
+    vm.runtimeError(strfmt("不支持的二元运算: ", typeNameOf(a), " 和 ", typeNameOf(b)));
+}
+
+// ---------------------------------------------------------------- 比较
+bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) {
+    switch (op) {
+        case OP_COMPARE_EQ: out = Value(equalValue(a, b)); return true;
+        case OP_COMPARE_NE: out = Value(!equalValue(a, b)); return true;
+        case OP_COMPARE_IS: out = Value(&a == &b || (a.tag == b.tag &&
+            (a.tag != TAG_OBJ || a.u.obj == b.u.obj) &&
+            (a.tag == TAG_NONE || a.tag == TAG_BOOL || a.tag == TAG_INT || a.tag == TAG_FLOAT
+             ? true : a.u.obj == b.u.obj))); return true;
+        case OP_COMPARE_IS_NOT: {
+            bool same = (a.tag == TAG_NONE && b.tag == TAG_NONE) ||
+                        (a.isBool() && b.isBool() && a.u.b == b.u.b) ||
+                        (a.isInt() && b.isInt() && a.u.i == b.u.i) ||
+                        (a.isFloat() && b.isFloat() && a.u.d == b.u.d) ||
+                        (a.isObj() && b.isObj() && a.u.obj == b.u.obj);
+            out = Value(!same);
+            return true;
+        }
+        case OP_COMPARE_IN:
+        case OP_COMPARE_NOT_IN: {
+            bool found = false;
+            if (b.isObj() && b.u.obj->type == ObjType::List) {
+                for (auto& x : b.as<ListObj>()->items)
+                    if (equalValue(x, a)) { found = true; break; }
+            } else if (b.isObj() && b.u.obj->type == ObjType::Tuple) {
+                for (auto& x : b.as<TupleObj>()->items)
+                    if (equalValue(x, a)) { found = true; break; }
+            } else if (b.isObj() && b.u.obj->type == ObjType::Dict) {
+                found = b.as<DictObj>()->index.count(hashValue(a)) > 0;
+                if (found) {
+                    Value tmp;
+                    found = b.as<DictObj>()->get(a, tmp);
+                }
+            } else if (b.isObj() && b.u.obj->type == ObjType::Set) {
+                found = b.as<SetObj>()->contains(a);
+            } else if (b.isObj() && b.u.obj->type == ObjType::Str &&
+                       a.isObj() && a.u.obj->type == ObjType::Str) {
+                found = b.as<StrObj>()->s.find(a.as<StrObj>()->s) != std::string::npos;
+            } else if (b.isObj() && b.u.obj->type == ObjType::Range) {
+                auto* r = b.as<RangeObj>();
+                if (a.isInt()) {
+                    int64_t v = a.u.i;
+                    if (r->step > 0) found = v >= r->start && v < r->stop;
+                    else found = v <= r->start && v > r->stop;
+                }
+            } else {
+                // 通用迭代查找
+                Value it = makeIterator(vm, b);
+                Value item;
+                bool has = false;
+                while (iterNext(vm, it, item, has)) {
+                    if (equalValue(item, a)) { found = true; break; }
+                }
+            }
+            out = Value(op == OP_COMPARE_IN ? found : !found);
+            return true;
+        }
+        // 大小比较
+        case OP_COMPARE_LT: case OP_COMPARE_LE:
+        case OP_COMPARE_GT: case OP_COMPARE_GE: {
+            if (a.isNum() && b.isNum()) {
+                double x = a.isInt() ? (double)a.u.i : a.u.d;
+                double y = b.isInt() ? (double)b.u.i : b.u.d;
+                switch (op) {
+                    case OP_COMPARE_LT: out = Value(x < y); break;
+                    case OP_COMPARE_LE: out = Value(x <= y); break;
+                    case OP_COMPARE_GT: out = Value(x > y); break;
+                    default: out = Value(x >= y); break;
+                }
+                return true;
+            }
+            if (a.isObj() && b.isObj() && a.u.obj->type == ObjType::Str &&
+                b.u.obj->type == ObjType::Str) {
+                int c = a.as<StrObj>()->s.compare(b.as<StrObj>()->s);
+                switch (op) {
+                    case OP_COMPARE_LT: out = Value(c < 0); break;
+                    case OP_COMPARE_LE: out = Value(c <= 0); break;
+                    case OP_COMPARE_GT: out = Value(c > 0); break;
+                    default: out = Value(c >= 0); break;
+                }
+                return true;
+            }
+            if (a.isObj() && b.isObj() && a.u.obj->type == ObjType::List &&
+                b.u.obj->type == ObjType::List) {
+                auto& x = a.as<ListObj>()->items;
+                auto& y = b.as<ListObj>()->items;
+                size_t n = std::min(x.size(), y.size());
+                int c = 0;
+                for (size_t i = 0; i < n && c == 0; i++) c = compareValues(x[i], y[i]);
+                if (c == 0) c = x.size() < y.size() ? -1 : (x.size() > y.size() ? 1 : 0);
+                switch (op) {
+                    case OP_COMPARE_LT: out = Value(c < 0); break;
+                    case OP_COMPARE_LE: out = Value(c <= 0); break;
+                    case OP_COMPARE_GT: out = Value(c > 0); break;
+                    default: out = Value(c >= 0); break;
+                }
+                return true;
+            }
+            vm.runtimeError(strfmt("不支持比较: ", typeNameOf(a), " 和 ", typeNameOf(b)));
+        }
+    }
+    vm.runtimeError("无效的比较操作");
+}
+
+// ---------------------------------------------------------------- 迭代
+Value makeIterator(VM& vm, const Value& v) {
+    if (v.isObj()) {
+        Obj* o = v.u.obj;
+        switch (o->type) {
+            case ObjType::Iterator: return v;
+            case ObjType::List: {
+                auto* it = new IteratorObj(IteratorObj::ListIt);
+                it->src = v;
+                return Value(it);
+            }
+            case ObjType::Tuple: {
+                auto* it = new IteratorObj(IteratorObj::ListIt);
+                it->src = v;
+                return Value(it);
+            }
+            case ObjType::Str: {
+                auto* it = new IteratorObj(IteratorObj::StrIt);
+                it->src = v;
+                return Value(it);
+            }
+            case ObjType::Dict: {
+                auto* it = new IteratorObj(IteratorObj::DictIt);
+                it->src = v;
+                return Value(it);
+            }
+            case ObjType::Set: {
+                auto* it = new IteratorObj(IteratorObj::SetIt);
+                it->src = v;
+                return Value(it);
+            }
+            case ObjType::Range: {
+                auto* it = new IteratorObj(IteratorObj::RangeIt);
+                it->src = v;
+                return Value(it);
+            }
+            case ObjType::Generator: {
+                auto* it = new IteratorObj(IteratorObj::GenIt);
+                it->src = v;
+                return Value(it);
+            }
+            case ObjType::File: {
+                auto* it = new IteratorObj(IteratorObj::ListIt);
+                it->src = v;
+                return Value(it);
+            }
+            case ObjType::Instance: {
+                // __iter__
+                auto* inst = v.as<InstanceObj>();
+                if (inst->cls) {
+                    std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                        auto it2 = c->methods.find("__iter__");
+                        if (it2 != c->methods.end()) {
+                            CallArgs ca;
+                            BoundMethodObj* bm = new BoundMethodObj();
+                            bm->self = v;
+                            bm->func = it2->second;
+                            Value bmv(bm);
+                            Value r = vm.callValue(bmv, ca);
+                            return true;
+                        }
+                        for (auto* b : c->bases) if (find(b)) return true;
+                        return false;
+                    };
+                    if (inst->cls && find(inst->cls)) {
+                        // 找到 __iter__ 的结果——上面的 lambda 没返回结果，重新实现
+                    }
+                }
+                // fallback：报错
+                vm.runtimeError(strfmt("类型 '", typeNameOf(v), "' 不可迭代"));
+            }
+            default:
+                vm.runtimeError(strfmt("类型 '", typeNameOf(v), "' 不可迭代"));
+        }
+    }
+    vm.runtimeError(strfmt("类型 '", typeNameOf(v), "' 不可迭代"));
+}
+
+bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
+    hasValue = false;
+    if (!iter.isObj()) return false;
+    // 非迭代器对象：先包装（list/str/dict/...）
+    if (iter.u.obj->type != ObjType::Iterator) {
+        Value it = makeIterator(vm, iter);
+        return iterNext(vm, it, out, hasValue);
+    }
+    auto* it = iter.as<IteratorObj>();
+    // 包装型迭代器：src 若为原始可迭代对象 → 转换为迭代器（保持推进状态）
+    if ((it->kind == IteratorObj::MapIt || it->kind == IteratorObj::FilterIt ||
+         it->kind == IteratorObj::ZipIt || it->kind == IteratorObj::EnumIt ||
+         it->kind == IteratorObj::ReversedIt) &&
+        it->src.isObj() && it->src.u.obj->type != ObjType::Iterator &&
+        it->src.u.obj->type != ObjType::Generator) {
+        it->src = makeIterator(vm, it->src);
+    }
+    if (it->kind == IteratorObj::ZipIt && it->zipOther.isObj() &&
+        it->zipOther.u.obj->type != ObjType::Iterator &&
+        it->zipOther.u.obj->type != ObjType::Generator) {
+        it->zipOther = makeIterator(vm, it->zipOther);
+    }
+    switch (it->kind) {
+        case IteratorObj::ListIt: {
+            Value src = it->src;
+            if (src.isObj() && src.u.obj->type == ObjType::List) {
+                auto& items = src.as<ListObj>()->items;
+                if (it->index >= items.size()) return false;
+                out = items[it->index++];
+                hasValue = true;
+                return true;
+            }
+            if (src.isObj() && src.u.obj->type == ObjType::Tuple) {
+                auto& items = src.as<TupleObj>()->items;
+                if (it->index >= items.size()) return false;
+                out = items[it->index++];
+                hasValue = true;
+                return true;
+            }
+            if (src.isObj() && src.u.obj->type == ObjType::File) {
+                auto* f = src.as<FileObj>();
+                if (f->closed || !f->fp) return false;
+                std::string line;
+                int c;
+                while ((c = fgetc(f->fp)) != EOF) {
+                    line += (char)c;
+                    if (c == '\n') break;
+                }
+                if (line.empty() && c == EOF) return false;
+                out = Value(makeStr(line));
+                hasValue = true;
+                return true;
+            }
+            return false;
+        }
+        case IteratorObj::StrIt: {
+            auto& s = it->src.as<StrObj>()->s;
+            if (it->index >= s.size()) return false;
+            out = Value(makeStr(std::string(1, s[it->index++])));
+            hasValue = true;
+            return true;
+        }
+        case IteratorObj::DictIt: {
+            auto& es = it->src.as<DictObj>()->entries;
+            if (it->index >= es.size()) return false;
+            out = es[it->index++].first;
+            hasValue = true;
+            return true;
+        }
+        case IteratorObj::SetIt: {
+            auto& items = it->src.as<SetObj>()->items;
+            if (it->index >= items.size()) return false;
+            out = items[it->index++];
+            hasValue = true;
+            return true;
+        }
+        case IteratorObj::RangeIt: {
+            auto* r = it->src.as<RangeObj>();
+            int64_t cur = r->start + (int64_t)it->index * r->step;
+            if (r->step > 0 && cur >= r->stop) return false;
+            if (r->step < 0 && cur <= r->stop) return false;
+            it->index++;
+            out = Value(cur);
+            hasValue = true;
+            return true;
+        }
+        case IteratorObj::GenIt: {
+            auto* g = it->src.as<GeneratorObj>();
+            try {
+                out = vm.generatorNext(g);
+                hasValue = true;
+                return true;
+            } catch (XError&) {
+                return false;   // StopIteration
+            }
+        }
+        case IteratorObj::MapIt: {
+            // src 是源迭代器，mapFunc 是函数
+            Value item;
+            bool has = false;
+            if (!iterNext(vm, it->src, item, has)) return false;
+            CallArgs ca;
+            ca.pos.push_back(item);
+            out = vm.callValue(it->mapFunc, ca);
+            hasValue = true;
+            return true;
+        }
+        case IteratorObj::FilterIt: {
+            while (true) {
+                Value item;
+                bool has = false;
+                if (!iterNext(vm, it->src, item, has)) return false;
+                CallArgs ca;
+                ca.pos.push_back(item);
+                Value keep = vm.callValue(it->mapFunc, ca);
+                if (truthy(keep)) {
+                    out = item;
+                    hasValue = true;
+                    return true;
+                }
+            }
+        }
+        case IteratorObj::ZipIt: {
+            Value a, b;
+            bool ha = false, hb = false;
+            if (!iterNext(vm, it->src, a, ha)) return false;
+            if (!iterNext(vm, it->zipOther, b, hb)) return false;
+            auto* t = new TupleObj();
+            t->items.push_back(a);
+            t->items.push_back(b);
+            out = Value(t);
+            hasValue = true;
+            return true;
+        }
+        case IteratorObj::EnumIt: {
+            Value item;
+            bool has = false;
+            if (!iterNext(vm, it->src, item, has)) return false;
+            auto* t = new TupleObj();
+            t->items.push_back(Value(it->enumStart + (int64_t)it->index));
+            t->items.push_back(item);
+            it->index++;
+            out = Value(t);
+            hasValue = true;
+            return true;
+        }
+        case IteratorObj::ReversedIt: {
+            // 简化：预取到列表（首次调用时物化）
+            if (it->index == 0) {
+                auto* buf = new ListObj();
+                Value item;
+                bool has = false;
+                while (iterNext(vm, it->src, item, has)) buf->items.push_back(item);
+                std::reverse(buf->items.begin(), buf->items.end());
+                it->src = Value(buf);
+                it->kind = IteratorObj::ListIt;
+                return iterNext(vm, iter, out, hasValue);
+            }
+            return false;
+        }
+        case IteratorObj::CustomIt: {
+            // __next__ 方法
+            auto* inst = it->src.as<InstanceObj>();
+            if (inst && inst->cls) {
+                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                    auto nit = c->methods.find("__next__");
+                    if (nit != c->methods.end()) {
+                        BoundMethodObj* bm = new BoundMethodObj();
+                        bm->self = it->src;
+                        bm->func = nit->second;
+                        Value bmv(bm);
+                        CallArgs ca;
+                        out = vm.callValue(bmv, ca);
+                        hasValue = true;
+                        return true;
+                    }
+                    for (auto* b : c->bases) if (find(b)) return true;
+                    return false;
+                };
+                if (inst->cls && find(inst->cls)) return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+} // namespace lax
+
+// ---------------------------------------------------------------- 字典方法表

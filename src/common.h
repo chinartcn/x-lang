@@ -1,0 +1,67 @@
+// common.h - x-lang 基础定义与工具
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <cctype>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <unordered_set>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <sstream>
+#include <functional>
+#include <algorithm>
+#include <initializer_list>
+#include <variant>
+#include <type_traits>
+
+namespace lax {
+
+// 语言级错误（带位置信息）
+struct XError : std::runtime_error {
+    std::string filename;
+    int line = 0, col = 0;
+    XError(const std::string& msg, const std::string& file = "", int l = 0, int c = 0)
+        : std::runtime_error(msg), filename(file), line(l), col(c) {}
+};
+
+// 运行时错误（在 VM 中抛出，携带回溯）
+struct RuntimeError : XError {
+    RuntimeError(const std::string& msg, const std::string& file = "", int l = 0, int c = 0)
+        : XError(msg, file, l, c) {}
+};
+
+// 工具：字符串格式化
+template <typename... Args>
+std::string strfmt(Args&&... args) {
+    std::ostringstream os;
+    (os << ... << std::forward<Args>(args));
+    return os.str();
+}
+
+// JSON 字符串转义（用于 lax ast 输出）
+inline std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\t': out += "\\t"; break;
+            case '\r': out += "\\r"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof buf, "\\u%04x", c);
+                    out += buf;
+                } else out += (char)c;
+        }
+    }
+    return out;
+}
+
+} // namespace lax

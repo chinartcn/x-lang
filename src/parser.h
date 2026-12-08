@@ -1,0 +1,115 @@
+// parser.h - x-lang 语法分析器（递归下降）
+#pragma once
+#include "common.h"
+#include "lexer.h"
+#include "ast.h"
+
+namespace lax {
+
+class Parser {
+public:
+    Parser(std::vector<Token> toks, const std::string& filename);
+
+    ast::Module* parseModule();                       // 解析整个文件
+    std::vector<std::unique_ptr<ast::AST>> takeArena() { return std::move(arena); }
+
+private:
+    std::vector<Token> toks;
+    size_t pos = 0;
+    std::string filename;
+    std::vector<std::unique_ptr<ast::AST>> arena;
+    bool noCmp = false;   // for target 等上下文跳过比较运算（避免吞掉 in）
+
+    // ---- token 工具 ----
+    const Token& cur() const { return toks[pos]; }
+    const Token& peek(size_t n = 1) const {
+        return toks[pos + n < toks.size() ? pos + n : toks.size() - 1];
+    }
+    bool atEnd() const { return cur().type == TokType::EOF_; }
+    bool checkOp(const char* op) const {
+        return cur().type == TokType::OP && cur().text == op;
+    }
+    bool checkName(const char* name) const {
+        return cur().type == TokType::NAME && cur().text == name;
+    }
+    bool checkType(TokType t) const { return cur().type == t; }
+    bool matchOp(const char* op) {
+        if (checkOp(op)) { pos++; return true; }
+        return false;
+    }
+    bool matchName(const char* name) {
+        if (checkName(name)) { pos++; return true; }
+        return false;
+    }
+    Token expectOp(const char* op);
+    Token expectName(const char* what = "标识符");
+    Token expectType(TokType t, const char* what);
+    void expectNewline();
+
+    [[noreturn]] void err(const std::string& msg) {
+        const Token& t = cur();
+        throw XError(strfmt(filename, ":", t.line, ":", t.col, ": ", msg),
+                     filename, t.line, t.col);
+    }
+
+    // ---- 节点创建（arena 分配） ----
+    template <class T, class... Args>
+    T* make(Args&&... args) {
+        auto p = std::make_unique<T>(std::forward<Args>(args)...);
+        T* raw = p.get();
+        raw->line = cur().line;
+        raw->col = cur().col;
+        arena.push_back(std::move(p));
+        return raw;
+    }
+
+    // ---- 语句 ----
+    std::vector<ast::AST*> parseStmtList(bool allowDedentEnd = false);
+    std::vector<ast::AST*> parseStatement();
+    ast::AST* parseSimpleStmt();
+    std::vector<ast::AST*> parseBlock();
+    ast::AST* parseIf();
+    ast::AST* parseWhile();
+    ast::AST* parseFor();
+    ast::AST* parseFunctionDef(std::vector<ast::AST*> decorators);
+    ast::AST* parseClassDef(std::vector<ast::AST*> decorators);
+    ast::AST* parseInterfaceDef();
+    ast::AST* parseEnumDef();
+    ast::AST* parseMatch();
+    ast::AST* parseImport();
+    ast::AST* parseReturn();
+    ast::AST* parseAssert();
+    ast::AST* parseGlobalNonlocal(bool isGlobal);
+
+    // ---- 表达式 ----
+    ast::AST* parseExprList();          // 表达式或元组（逗号分隔）
+    ast::AST* parseTest();              // 赋值右侧 / 条件表达式（lambda 优先级最低）
+    ast::AST* parseOr();
+    ast::AST* parseAnd();
+    ast::AST* parseNot();
+    ast::AST* parseComparison();
+    ast::AST* parseBitOr();
+    ast::AST* parseBitXor();
+    ast::AST* parseBitAnd();
+    ast::AST* parseShift();
+    ast::AST* parseArith();
+    ast::AST* parseTerm();
+    ast::AST* parseFactor();            // 一元 + - ~
+    ast::AST* parsePower();
+    ast::AST* parsePostfix();           // 调用/属性/下标
+    ast::AST* parseAtom();
+    ast::AST* parseLambda();
+    ast::AST* parseYield();
+
+    // ---- 参数 / f-string ----
+    ast::AST* parseArguments(bool allowDefaults, bool allowAnnotations);
+    ast::AST* parseFString(const Token& tok);
+    ast::AST* parseSubexpr(const std::string& src, int line, int col);
+
+    // ---- match 模式 ----
+    ast::AST* parsePattern();
+    ast::AST* parseOrPattern();
+    ast::AST* parseClosedPattern();
+};
+
+} // namespace lax

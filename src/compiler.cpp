@@ -1,0 +1,1710 @@
+// compiler.cpp - x-lang 编译器实现（AST → 字节码 IR）
+#include "compiler.h"
+#include "lexer.h"
+#include <cmath>
+
+namespace lax {
+
+using namespace ast;
+
+// ---------------------------------------------------------------- 内置模块名单
+bool isBuiltinModuleName(const std::string& name) {
+    static const char* builtins[] = {
+        "re", "sys", "os", "argparse", "ast", "tokenize",
+        "math", "json", "time", "random", "io",
+    };
+    for (auto* b : builtins)
+        if (name == b) return true;
+    return false;
+}
+
+Compiler::Compiler(CompileOptions o) : opts(std::move(o)) {
+    if (!opts.readFile) {
+        opts.readFile = [](const std::string& path) -> std::string {
+            FILE* f = fopen(path.c_str(), "rb");
+            if (!f) throw XError(strfmt("无法读取文件: ", path), path);
+            std::string s;
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+            fclose(f);
+            return s;
+        };
+    }
+}
+
+// ---------------------------------------------------------------- emit 工具
+void Compiler::emit(Gen& g, uint8_t op) { g.code.push_back(op); }
+void Compiler::emitU8(Gen& g, uint8_t v) { g.code.push_back(v); }
+void Compiler::emitU16(Gen& g, uint16_t v) {
+    g.code.push_back(v & 0xFF);
+    g.code.push_back((v >> 8) & 0xFF);
+}
+void Compiler::emitU32(Gen& g, uint32_t v) {
+    g.code.push_back(v & 0xFF);
+    g.code.push_back((v >> 8) & 0xFF);
+    g.code.push_back((v >> 16) & 0xFF);
+    g.code.push_back((v >> 24) & 0xFF);
+}
+void Compiler::emitI32(Gen& g, int32_t v) { emitU32(g, (uint32_t)v); }
+
+size_t Compiler::emitJump(Gen& g, uint8_t op) {
+    emit(g, op);
+    size_t at = g.code.size();
+    emitI32(g, 0);
+    return at;
+}
+void Compiler::patchTo(Gen& g, size_t operandPos, size_t target) {
+    int32_t rel = (int32_t)((int64_t)target - (int64_t)(operandPos + 4));
+    g.code[operandPos] = rel & 0xFF;
+    g.code[operandPos + 1] = (rel >> 8) & 0xFF;
+    g.code[operandPos + 2] = (rel >> 16) & 0xFF;
+    g.code[operandPos + 3] = (rel >> 24) & 0xFF;
+}
+
+uint32_t Compiler::addStrConst(const std::string& s) {
+    IRConst c;
+    c.type = KC_STR;
+    c.s = s;
+    return prog.addConst(c);
+}
+
+void Compiler::emitConst(Gen& g, const FieldValue& v) {
+    IRConst c;
+    if (auto* p = std::get_if<std::nullptr_t>(&v)) { (void)p; c.type = KC_NONE; }
+    else if (auto* p = std::get_if<bool>(&v)) { c.type = KC_BOOL; c.b = *p; }
+    else if (auto* p = std::get_if<int64_t>(&v)) { c.type = KC_INT; c.i = *p; }
+    else if (auto* p = std::get_if<double>(&v)) { c.type = KC_FLOAT; c.d = *p; }
+    else if (auto* p = std::get_if<std::string>(&v)) { c.type = KC_STR; c.s = *p; }
+    else { c.type = KC_NONE; }
+    emit(g, OP_PUSH_CONST);
+    emitU32(g, prog.addConst(c));
+}
+
+// ---------------------------------------------------------------- 常量折叠
+static bool foldBinOp(int64_t op, const FieldValue& a, const FieldValue& b, FieldValue& out) {
+    auto asNum = [](const FieldValue& v, double& d, bool& isInt, int64_t& i) -> bool {
+        if (auto* p = std::get_if<int64_t>(&v)) { d = (double)*p; isInt = true; i = *p; return true; }
+        if (auto* p = std::get_if<double>(&v)) { d = *p; isInt = false; i = 0; return true; }
+        return false;
+    };
+    double da, db; bool ia, ib; int64_t na, nb;
+    if (op == Add && std::holds_alternative<std::string>(a) && std::holds_alternative<std::string>(b)) {
+        out = std::get<std::string>(a) + std::get<std::string>(b);
+        return true;
+    }
+    if (!asNum(a, da, ia, na) || !asNum(b, db, ib, nb)) return false;
+    bool bothInt = ia && ib;
+    switch (op) {
+        case Add: if (bothInt) { out = na + nb; return true; } out = da + db; return true;
+        case Sub: if (bothInt) { out = na - nb; return true; } out = da - db; return true;
+        case Mult: if (bothInt) { out = na * nb; return true; } out = da * db; return true;
+        case Div:
+            if (db == 0) return false;
+            out = da / db; return true;
+        case FloorDiv:
+            if (db == 0) return false;
+            if (bothInt) { out = (int64_t)floor((double)na / (double)nb); return true; }
+            out = floor(da / db); return true;
+        case Mod:
+            if (db == 0) return false;
+            if (bothInt) {
+                int64_t r = na % nb;
+                if (r != 0 && ((r < 0) != (nb < 0))) r += nb;
+                out = r; return true;
+            }
+            { double r = fmod(da, db);
+              if (r != 0 && ((r < 0) != (db < 0))) r += db;
+              out = r; return true; }
+        case Pow: if (bothInt && nb >= 0) {
+                int64_t r = 1, base = na;
+                for (int64_t k = nb; k; k >>= 1) { if (k & 1) r *= base; base *= base; }
+                out = r; return true;
+              }
+              out = pow(da, db); return true;
+        case LShift: if (bothInt && nb >= 0 && nb < 63) { out = na << nb; return true; } return false;
+        case RShift: if (bothInt && nb >= 0 && nb < 63) { out = na >> nb; return true; } return false;
+        case BitAnd: if (bothInt) { out = na & nb; return true; } return false;
+        case BitOr: if (bothInt) { out = na | nb; return true; } return false;
+        case BitXor: if (bothInt) { out = na ^ nb; return true; } return false;
+    }
+    return false;
+}
+
+static bool foldUnary(int64_t op, const FieldValue& a, FieldValue& out) {
+    if (op == Not) {
+        bool t;
+        if (auto* p = std::get_if<bool>(&a)) t = *p;
+        else if (auto* p = std::get_if<std::nullptr_t>(&a)) { (void)p; t = false; }
+        else if (auto* p = std::get_if<int64_t>(&a)) t = (*p != 0);
+        else if (auto* p = std::get_if<double>(&a)) t = (*p != 0);
+        else return false;
+        out = !t;
+        return true;
+    }
+    if (op == UAdd || op == USub) {
+        if (auto* p = std::get_if<int64_t>(&a)) { out = op == UAdd ? *p : -*p; return true; }
+        if (auto* p = std::get_if<double>(&a)) { out = op == UAdd ? *p : -*p; return true; }
+        return false;
+    }
+    if (op == Invert) {
+        if (auto* p = std::get_if<int64_t>(&a)) { out = ~*p; return true; }
+        return false;
+    }
+    return false;
+}
+
+static bool foldCmp(int64_t op, const FieldValue& a, const FieldValue& b, FieldValue& out) {
+    auto numCmp = [](int64_t op, double x, double y) -> bool {
+        switch (op) {
+            case Eq: return x == y;
+            case NotEq: return x != y;
+            case Lt: return x < y;
+            case LtE: return x <= y;
+            case Gt: return x > y;
+            case GtE: return x >= y;
+        }
+        return false;
+    };
+    double da, db; bool ia, ib; int64_t na, nb;
+    auto asNum = [](const FieldValue& v, double& d, bool& isInt, int64_t& i) -> bool {
+        if (auto* p = std::get_if<int64_t>(&v)) { d = (double)*p; isInt = true; i = *p; return true; }
+        if (auto* p = std::get_if<double>(&v)) { d = *p; isInt = false; i = 0; return true; }
+        return false;
+    };
+    bool bothNum = asNum(a, da, ia, na) && asNum(b, db, ib, nb);
+    if (op == Eq || op == NotEq) {
+        if (bothNum) { out = (op == Eq) ? (da == db) : (da != db); return true; }
+        if (std::holds_alternative<std::string>(a) && std::holds_alternative<std::string>(b)) {
+            bool eq = std::get<std::string>(a) == std::get<std::string>(b);
+            out = (op == Eq) ? eq : !eq;
+            return true;
+        }
+        if (std::holds_alternative<bool>(a) && std::holds_alternative<bool>(b)) {
+            bool eq = std::get<bool>(a) == std::get<bool>(b);
+            out = (op == Eq) ? eq : !eq;
+            return true;
+        }
+        if (std::holds_alternative<std::nullptr_t>(a) && std::holds_alternative<std::nullptr_t>(b)) {
+            out = (op == Eq); return true;
+        }
+        return false;
+    }
+    if (op == Lt || op == LtE || op == Gt || op == GtE) {
+        if (bothNum) { out = numCmp(op, da, db); return true; }
+        if (std::holds_alternative<std::string>(a) && std::holds_alternative<std::string>(b)) {
+            int c = std::get<std::string>(a).compare(std::get<std::string>(b));
+            switch (op) {
+                case Lt: out = c < 0; break;
+                case LtE: out = c <= 0; break;
+                case Gt: out = c > 0; break;
+                default: out = c >= 0; break;
+            }
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool Compiler::constFoldExpr(AST* node, FieldValue& out) {
+    if (!opts.foldConstants) return false;
+    if (auto* c = dynamic_cast<Constant*>(node)) { out = c->value; return true; }
+    if (auto* b = dynamic_cast<BinOp*>(node)) {
+        FieldValue lv, rv;
+        if (!constFoldExpr(b->left, lv) || !constFoldExpr(b->right, rv)) return false;
+        return foldBinOp(b->op, lv, rv, out);
+    }
+    if (auto* u = dynamic_cast<UnaryOp*>(node)) {
+        FieldValue v;
+        if (!constFoldExpr(u->operand, v)) return false;
+        return foldUnary(u->op, v, out);
+    }
+    if (auto* cmp = dynamic_cast<Compare*>(node)) {
+        if (cmp->ops.size() != 1) return false;
+        FieldValue lv, rv;
+        if (!constFoldExpr(cmp->left, lv) || !constFoldExpr(cmp->comparators[0], rv)) return false;
+        return foldCmp(cmp->ops[0], lv, rv, out);
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- 作用域收集
+// 绑定/读取收集器（friend 类，可访问 Compiler 私有类型）
+class ScopeBuilder : public Visitor {
+public:
+    Compiler& c;
+    Compiler::FnCtx* cur;
+    ScopeBuilder(Compiler& comp, Compiler::FnCtx* ctx) : c(comp), cur(ctx) {}
+
+    Compiler::Scope* S() { return cur->scope; }
+
+    void bind(const std::string& name) {
+        auto* s = S();
+        if (s->kind == Compiler::Scope::Kind::Module) return;   // 模块级 = 全局，不占 slot
+        if (s->globalDecl.count(name)) return;
+        if (s->vars.count(name)) return;
+        Compiler::VarInfo vi;
+        vi.kind = Compiler::VarKind::Local;
+        vi.index = s->allocSlot();
+        s->vars[name] = vi;
+    }
+
+    void bindTarget(AST* t) {
+        if (auto* nm = dynamic_cast<Name*>(t)) { bind(nm->id); return; }
+        if (auto* at = dynamic_cast<Attribute*>(t)) { visit(at->value); return; }
+        if (auto* sb = dynamic_cast<Subscript*>(t)) { visit(sb->value); visit(sb->index); return; }
+        if (auto* tup = dynamic_cast<Tuple*>(t)) { for (auto* e : tup->elts) bindTarget(e); return; }
+        if (auto* lst = dynamic_cast<List*>(t)) { for (auto* e : lst->elts) bindTarget(e); return; }
+        visit(t);
+    }
+
+    // ---- 语句 ----
+    void visitName(Name& n) override { S()->reads.insert(n.id); }
+
+    void visitAssign(Assign& n) override {
+        for (auto* t : n.targets) bindTarget(t);
+        visit(n.value);
+    }
+    void visitAugAssign(AugAssign& n) override {
+        bindTarget(n.target);
+        visit(n.target);   // 也读取
+        visit(n.value);
+    }
+    void visitAnnAssign(AnnAssign& n) override {
+        bindTarget(n.target);
+        visit(n.annotation);
+        if (n.value) visit(n.value);
+    }
+    void visitFor(For& n) override {
+        bindTarget(n.target);
+        visit(n.iter);
+        visit(n.body);
+    }
+    void visitImport(Import& n) override {
+        for (auto* a : n.names) {
+            if (auto* al = dynamic_cast<Alias*>(a)) {
+                std::string bound = al->asname.empty() ? al->name.substr(0, al->name.find('.')) : al->asname;
+                bind(bound);
+            }
+        }
+    }
+    void visitImportFrom(ImportFrom& n) override {
+        for (auto* a : n.names) {
+            if (auto* al = dynamic_cast<Alias*>(a)) {
+                std::string bound = al->asname.empty() ? al->name : al->asname;
+                bind(bound);
+            }
+        }
+    }
+    void visitGlobal(Global& n) override {
+        for (auto& x : n.names) S()->globalDecl.insert(x);
+    }
+    void visitNonlocal(Nonlocal& n) override {
+        for (auto& x : n.names) S()->nonlocalDecl.insert(x);
+    }
+    void visitYield(Yield& n) override {
+        if (n.value) visit(n.value);
+        if (cur->isModule || cur->isClassBody)
+            c.err("yield 只能出现在函数内", n.line);
+        cur->isGenerator = true;
+    }
+
+    // ---- 函数 / 类（作用域边界）----
+    Compiler::FnCtx* makeChild(AST* node, Compiler::Scope::Kind kind, const std::string& name) {
+        auto* ch = new Compiler::FnCtx();
+        ch->node = node;
+        ch->parent = cur;
+        ch->name = name;
+        ch->line = node->line;
+        ch->scope = new Compiler::Scope();
+        ch->scope->kind = kind;
+        if (kind == Compiler::Scope::Kind::Function) {
+            if (cur->isClassBody) {
+                // 方法：跳过类作用域
+                ch->scope->parent = cur->scope->parent;
+                ch->parentScopeCtx = cur->parentScopeCtx;
+            } else {
+                ch->scope->parent = cur->scope;
+                ch->parentScopeCtx = cur;
+            }
+        } else {
+            ch->scope->parent = cur->scope;
+            ch->parentScopeCtx = cur;
+        }
+        if (kind == Compiler::Scope::Kind::Class) ch->isClassBody = true;
+        cur->children.push_back(ch);
+        return ch;
+    }
+
+    void bindParams(Compiler::Scope* s, AST* argsNode) {
+        auto* args = dynamic_cast<arguments*>(argsNode);
+        if (!args) return;
+        for (auto* a : args->args) {
+            auto* A = dynamic_cast<arg*>(a);
+            if (!A) continue;
+            s->params.push_back(A->name);
+            Compiler::VarInfo vi;
+            vi.kind = Compiler::VarKind::Local;
+            vi.index = s->allocSlot();
+            s->vars[A->name] = vi;
+        }
+    }
+
+    void visitFunctionDef(FunctionDef& n) override {
+        bind(n.name);
+        for (auto* d : n.decorator_list) visit(d);
+        if (n.returns) visit(n.returns);
+        auto* args = dynamic_cast<arguments*>(n.args);
+        if (args) {
+            for (auto* d : args->defaults) visit(d);
+            for (auto* a : args->args)
+                if (auto* A = dynamic_cast<arg*>(a))
+                    if (A->annotation) visit(A->annotation);
+        }
+        auto* child = makeChild(&n, Compiler::Scope::Kind::Function, n.name);
+        bindParams(child->scope, n.args);
+        auto* prev = cur;
+        cur = child;
+        visit(n.body);
+        cur = prev;
+    }
+
+    void visitLambda(Lambda& n) override {
+        auto* args = dynamic_cast<arguments*>(n.args);
+        if (args)
+            for (auto* d : args->defaults) visit(d);   // 默认值在定义处求值
+        auto* child = makeChild(&n, Compiler::Scope::Kind::Function, "<lambda>");
+        bindParams(child->scope, n.args);
+        auto* prev = cur;
+        cur = child;
+        visit(n.body);
+        cur = prev;
+    }
+
+    void visitClassDef(ClassDef& n) override {
+        bind(n.name);
+        for (auto* d : n.decorator_list) visit(d);
+        for (auto* b : n.bases) visit(b);
+        auto* child = makeChild(&n, Compiler::Scope::Kind::Class, n.name);
+        auto* prev = cur;
+        cur = child;
+        visit(n.body);
+        cur = prev;
+    }
+
+    void visitInterfaceDef(InterfaceDef& n) override {
+        bind(n.name);
+        auto* child = makeChild(&n, Compiler::Scope::Kind::Class, n.name);
+        auto* prev = cur;
+        cur = child;
+        visit(n.body);
+        cur = prev;
+    }
+
+    void visitEnumDef(EnumDef& n) override {
+        bind(n.name);
+        auto* child = makeChild(&n, Compiler::Scope::Kind::Class, n.name);
+        auto* prev = cur;
+        cur = child;
+        for (auto* s : n.body) {
+            // 枚举裸成员（ExprStmt(Name)）是类属性绑定
+            if (auto* es = dynamic_cast<ExprStmt*>(s)) {
+                if (auto* nm = dynamic_cast<Name*>(es->value)) {
+                    bind(nm->id);
+                    continue;
+                }
+            }
+            visit(s);
+        }
+        cur = prev;
+    }
+
+    // ---- match 模式绑定 ----
+    void collectPattern(AST* p) {
+        if (!p) return;
+        if (auto* as = dynamic_cast<MatchAs*>(p)) {
+            if (!as->pattern && as->name != "_") bind(as->name);
+            if (as->pattern) collectPattern(as->pattern);
+            return;
+        }
+        if (auto* seq = dynamic_cast<MatchSequence*>(p)) {
+            for (auto* x : seq->patterns) collectPattern(x);
+            return;
+        }
+        if (auto* mp = dynamic_cast<MatchMapping*>(p)) {
+            for (auto* x : mp->patterns) collectPattern(x);
+            return;
+        }
+        if (auto* mo = dynamic_cast<MatchOr*>(p)) {
+            for (auto* x : mo->patterns) collectPattern(x);
+            return;
+        }
+        visit(p);   // MatchValue 的表达式是读取
+    }
+
+    void visitMatchCase(MatchCase& n) override {
+        collectPattern(n.pattern);
+        if (n.guard) visit(n.guard);
+        visit(n.body);
+    }
+};
+
+// ---------------------------------------------------------------- 作用域解析
+void Compiler::resolveInScope(Scope* s) {
+    // 读取的名字
+    for (auto& name : s->reads) {
+        if (s->globalDecl.count(name)) continue;
+        if (s->vars.count(name)) continue;   // 本作用域绑定
+        bool found = false;
+        for (Scope* p = s->parent; p; p = p->parent) {
+            if (p->kind == Scope::Kind::Class) continue;   // 类作用域对嵌套函数不可见
+            auto it = p->vars.find(name);
+            if (it == p->vars.end()) continue;
+            if (it->second.kind == VarKind::Global) {
+                VarInfo vi;
+                vi.kind = VarKind::Global;
+                s->vars[name] = vi;
+            } else {
+                if (it->second.kind == VarKind::Local) {
+                    it->second.kind = VarKind::Cell;
+                    it->second.index = (int)p->cellvars.size();
+                    p->cellvars.push_back(name);
+                }
+                VarInfo vi;
+                vi.kind = VarKind::Free;
+                vi.index = (int)s->freevars.size();
+                s->freevars.push_back(name);
+                s->vars[name] = vi;
+            }
+            found = true;
+            break;
+        }
+        if (!found) {
+            VarInfo vi;
+            vi.kind = VarKind::Global;   // 运行时回退到内建
+            s->vars[name] = vi;
+        }
+    }
+    // nonlocal 声明
+    for (auto& name : s->nonlocalDecl) {
+        bool found = false;
+        for (Scope* p = s->parent; p; p = p->parent) {
+            if (p->kind == Scope::Kind::Class) continue;
+            auto it = p->vars.find(name);
+            if (it == p->vars.end() || it->second.kind == VarKind::Global) continue;
+            if (it->second.kind == VarKind::Local) {
+                it->second.kind = VarKind::Cell;
+                it->second.index = (int)p->cellvars.size();
+                p->cellvars.push_back(name);
+            }
+            VarInfo vi;
+            vi.kind = VarKind::Free;
+            vi.index = (int)s->freevars.size();
+            s->freevars.push_back(name);
+            s->vars[name] = vi;
+            found = true;
+            break;
+        }
+        if (!found) err(strfmt("nonlocal '", name, "'：外层作用域没有该绑定"));
+    }
+}
+
+void Compiler::resolveScope(FnCtx* ctx) {
+    resolveInScope(ctx->scope);
+    for (auto* ch : ctx->children) resolveScope(ch);
+}
+
+// 两遍：先自顶向下 global 覆盖（passG），再解析
+
+// ---------------------------------------------------------------- FnCtx 树
+Compiler::FnCtx* Compiler::buildCtxTree(Module* mod) {
+    auto* root = new FnCtx();
+    root->node = mod;
+    root->isModule = true;
+    root->name = "<module>";
+    root->scope = new Scope();
+    root->scope->kind = Scope::Kind::Module;
+    ScopeBuilder sb(*this, root);
+    sb.visit(mod->body);
+    return root;
+}
+
+// ---------------------------------------------------------------- IR 索引分配
+void Compiler::assignIRIndices(FnCtx* ctx) {
+    IRFunc f;
+    f.name = ctx->name;
+    f.line = ctx->line;
+    if (ctx->name != "<module>" && ctx->name != "<lambda>" && !ctx->name.empty())
+        f.name_idx = prog.addName(ctx->name);
+    if (ctx->isModule) f.flags |= FF_MODULE;
+    if (ctx->isClassBody) f.flags |= FF_CLASSBODY;
+    if (ctx->isGenerator) f.flags |= FF_GENERATOR;
+    if (auto* ld = dynamic_cast<Lambda*>(ctx->node)) { (void)ld; f.flags |= FF_LAMBDA; }
+    if (auto* fd = dynamic_cast<FunctionDef*>(ctx->node)) {
+        f.n_params = (uint16_t)ctx->scope->params.size();
+        if (ctx->parentScopeCtx && ctx->parentScopeCtx->isClassBody) f.flags |= FF_METHOD;
+        // *args：最后一个参数为可变参数
+        if (auto* args = dynamic_cast<arguments*>(fd->args)) {
+            if (!args->args.empty()) {
+                auto* last = dynamic_cast<arg*>(args->args.back());
+                if (last && last->vararg) f.flags |= FF_VARARG;
+            }
+        }
+    }
+    if (auto* la = dynamic_cast<Lambda*>(ctx->node)) { (void)la; f.n_params = (uint16_t)ctx->scope->params.size(); }
+    ctx->irIdx = prog.addFunc(std::move(f));
+
+    // ClassDef / EnumDef / InterfaceDef → IRClass
+    uint8_t cflags = 0;
+    bool isClassLike = false;
+    if (dynamic_cast<InterfaceDef*>(ctx->node)) { cflags |= CF_INTERFACE; isClassLike = true; }
+    if (dynamic_cast<EnumDef*>(ctx->node)) { cflags |= CF_ENUM; isClassLike = true; }
+    if (dynamic_cast<ClassDef*>(ctx->node)) isClassLike = true;
+    if (ctx->isClassBody && isClassLike) {
+        IRClass ic;
+        ic.name = ctx->name;
+        ic.name_idx = prog.addName(ctx->name);
+        ic.body_func = ctx->irIdx;
+        ic.flags = cflags;
+        ic.line = ctx->line;
+        ctx->classIdx = (uint32_t)prog.classes.size();
+        prog.classes.push_back(ic);
+    }
+
+    for (auto* ch : ctx->children) assignIRIndices(ch);
+}
+
+// ---------------------------------------------------------------- 名字加载/存储
+Compiler::VarInfo Compiler::lookupName(Scope* s, const std::string& name, int line, bool forStore) {
+    (void)line;
+    (void)forStore;
+    auto it = s->vars.find(name);
+    if (it != s->vars.end()) return it->second;
+    VarInfo vi;
+    vi.kind = VarKind::Global;
+    vi.index = -1;
+    return vi;
+}
+
+void Compiler::emitLoadName(Gen& g, const std::string& name, int line) {
+    VarInfo vi = lookupName(g.scope, name, line, false);
+    switch (vi.kind) {
+        case VarKind::Local:
+            emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)vi.index); break;
+        case VarKind::Cell:
+            emit(g, OP_LOAD_CELL); emitU16(g, (uint16_t)vi.index); break;
+        case VarKind::Free:
+            emit(g, OP_LOAD_DEREF); emitU16(g, (uint16_t)vi.index); break;
+        default:
+            emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName(name)); break;
+    }
+}
+
+void Compiler::emitStoreName(Gen& g, const std::string& name, int line) {
+    VarInfo vi = lookupName(g.scope, name, line, true);
+    switch (vi.kind) {
+        case VarKind::Local:
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)vi.index); break;
+        case VarKind::Cell:
+            emit(g, OP_STORE_CELL); emitU16(g, (uint16_t)vi.index); break;
+        case VarKind::Free:
+            emit(g, OP_STORE_DEREF); emitU16(g, (uint16_t)vi.index); break;
+        default:
+            emit(g, OP_STORE_GLOBAL); emitU32(g, prog.addName(name)); break;
+    }
+}
+
+// 值在栈顶 → 存入 target（Attribute/Subscript 用临时 slot 重排）
+void Compiler::bindTargetStore(AST* target, Gen& g) {
+    if (auto* nm = dynamic_cast<Name*>(target)) {
+        emitStoreName(g, nm->id, nm->line);
+        return;
+    }
+    if (auto* at = dynamic_cast<Attribute*>(target)) {
+        int tmp = g.scope->allocSlot();
+        emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)tmp);
+        genExpr(at->value, g, true);
+        emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)tmp);
+        emit(g, OP_STORE_ATTR); emitU32(g, prog.addName(at->attr));
+        return;
+    }
+    if (auto* sb = dynamic_cast<Subscript*>(target)) {
+        int tmp = g.scope->allocSlot();
+        emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)tmp);
+        genExpr(sb->value, g, true);
+        genExpr(sb->index, g, true);
+        emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)tmp);
+        emit(g, OP_STORE_INDEX);
+        return;
+    }
+    if (auto* tup = dynamic_cast<Tuple*>(target)) {
+        emit(g, OP_UNPACK_SEQUENCE); emitU16(g, (uint16_t)tup->elts.size());
+        for (auto* e : tup->elts) bindTargetStore(e, g);
+        return;
+    }
+    if (auto* lst = dynamic_cast<List*>(target)) {
+        emit(g, OP_UNPACK_SEQUENCE); emitU16(g, (uint16_t)lst->elts.size());
+        for (auto* e : lst->elts) bindTargetStore(e, g);
+        return;
+    }
+    err(strfmt("无效的赋值目标: ", target->clsName()), target->line);
+}
+
+// ---------------------------------------------------------------- 语句生成
+void Compiler::genStmt(AST* node, Gen& g) {
+    if (node->line != g.lastLine) {
+        g.lineTable.push_back({(uint32_t)g.code.size(), (uint32_t)node->line});
+        g.lastLine = node->line;
+    }
+    if (auto* s = dynamic_cast<ExprStmt*>(node)) {
+        genExpr(s->value, g, false);
+        return;
+    }
+    if (auto* s = dynamic_cast<Pass*>(node)) { emit(g, OP_NOP); return; }
+    if (auto* s = dynamic_cast<Break*>(node)) {
+        if (g.loops.empty()) err("break 只能出现在循环内", s->line);
+        g.loops.back()->breakJumps.push_back(emitJump(g, OP_JUMP));
+        return;
+    }
+    if (auto* s = dynamic_cast<Continue*>(node)) {
+        if (g.loops.empty()) err("continue 只能出现在循环内", s->line);
+        g.loops.back()->continueJumps.push_back(emitJump(g, OP_JUMP));
+        return;
+    }
+    if (auto* s = dynamic_cast<Return*>(node)) {
+        if (s->value) genExpr(s->value, g, true);
+        else { IRConst c; c.type = KC_NONE; emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(c)); }
+        emit(g, OP_RETURN);
+        return;
+    }
+    if (auto* s = dynamic_cast<Assert*>(node)) {
+        genExpr(s->test, g, true);
+        if (s->msg) { genExpr(s->msg, g, true); emit(g, OP_ASSERT); emitU8(g, 1); }
+        else { emit(g, OP_ASSERT); emitU8(g, 0); }
+        return;
+    }
+    if (auto* s = dynamic_cast<Global*>(node)) { return; }
+    if (auto* s = dynamic_cast<Nonlocal*>(node)) { return; }
+
+    if (auto* s = dynamic_cast<Assign*>(node)) {
+        if (s->targets.size() == 1) {
+            AST* t = s->targets[0];
+            if (auto* nm = dynamic_cast<Name*>(t)) {
+                genExpr(s->value, g, true);
+                emitStoreName(g, nm->id, nm->line);
+            } else if (auto* at = dynamic_cast<Attribute*>(t)) {
+                genExpr(at->value, g, true);
+                genExpr(s->value, g, true);
+                emit(g, OP_STORE_ATTR); emitU32(g, prog.addName(at->attr));
+            } else if (auto* sb = dynamic_cast<Subscript*>(t)) {
+                genExpr(sb->value, g, true);
+                genIndexValue(sb->index, g);
+                genExpr(s->value, g, true);
+                emit(g, OP_STORE_INDEX);
+            } else if (auto* tup = dynamic_cast<Tuple*>(t)) {
+                genExpr(s->value, g, true);
+                emit(g, OP_UNPACK_SEQUENCE); emitU16(g, (uint16_t)tup->elts.size());
+                for (auto* e : tup->elts) bindTargetStore(e, g);
+            } else if (auto* lst = dynamic_cast<List*>(t)) {
+                genExpr(s->value, g, true);
+                emit(g, OP_UNPACK_SEQUENCE); emitU16(g, (uint16_t)lst->elts.size());
+                for (auto* e : lst->elts) bindTargetStore(e, g);
+            } else {
+                err(strfmt("无效的赋值目标: ", t->clsName()), t->line);
+            }
+            return;
+        }
+        // 链式赋值 a = b = c：值先存临时 slot
+        int tmp = g.scope->allocSlot();
+        genExpr(s->value, g, true);
+        emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)tmp);
+        for (size_t i = 0; i < s->targets.size(); i++) {
+            emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)tmp);
+            bindTargetStore(s->targets[i], g);
+        }
+        return;
+    }
+
+    if (auto* s = dynamic_cast<AugAssign*>(node)) {
+        int binOp = 0;
+        switch ((int64_t)s->op) {
+            case Add: binOp = OP_BINARY_ADD; break;
+            case Sub: binOp = OP_BINARY_SUB; break;
+            case Mult: binOp = OP_BINARY_MUL; break;
+            case Div: binOp = OP_BINARY_DIV; break;
+            case FloorDiv: binOp = OP_BINARY_FLOORDIV; break;
+            case Mod: binOp = OP_BINARY_MOD; break;
+            case Pow: binOp = OP_BINARY_POW; break;
+            case LShift: binOp = OP_BINARY_LSHIFT; break;
+            case RShift: binOp = OP_BINARY_RSHIFT; break;
+            case BitAnd: binOp = OP_BINARY_BAND; break;
+            case BitOr: binOp = OP_BINARY_BOR; break;
+            case BitXor: binOp = OP_BINARY_BXOR; break;
+            default: err("无效的增强赋值运算符", s->line);
+        }
+        if (auto* nm = dynamic_cast<Name*>(s->target)) {
+            emitLoadName(g, nm->id, nm->line);
+            genExpr(s->value, g, true);
+            emit(g, (uint8_t)binOp);
+            emitStoreName(g, nm->id, nm->line);
+        } else if (auto* at = dynamic_cast<Attribute*>(s->target)) {
+            genExpr(at->value, g, true);
+            emit(g, OP_DUP);
+            emit(g, OP_LOAD_ATTR); emitU32(g, prog.addName(at->attr));
+            genExpr(s->value, g, true);
+            emit(g, (uint8_t)binOp);
+            emit(g, OP_STORE_ATTR); emitU32(g, prog.addName(at->attr));
+        } else if (auto* sb = dynamic_cast<Subscript*>(s->target)) {
+            genExpr(sb->value, g, true);
+            genIndexValue(sb->index, g);
+            emit(g, OP_DUP2);
+            emit(g, OP_LOAD_INDEX);
+            genExpr(s->value, g, true);
+            emit(g, (uint8_t)binOp);
+            emit(g, OP_STORE_INDEX);
+        } else {
+            err("无效的增强赋值目标", s->line);
+        }
+        return;
+    }
+
+    if (auto* s = dynamic_cast<AnnAssign*>(node)) {
+        if (s->value) {
+            if (auto* nm = dynamic_cast<Name*>(s->target)) {
+                genExpr(s->value, g, true);
+                emitStoreName(g, nm->id, nm->line);
+            } else {
+                AST* t = s->target;
+                // 复用 Assign 单目标逻辑
+                Assign fake;
+                fake.targets.push_back(t);
+                fake.value = s->value;
+                fake.line = s->line;
+                genStmt(&fake, g);
+            }
+        }
+        // 注解存元数据（编译期字符串化）
+        if (auto* nm = dynamic_cast<Name*>(s->target)) {
+            std::string anno = typeReprStr(s->annotation);
+            uint32_t annoIdx = addStrConst(anno);
+            uint32_t nameIdx = prog.addName(nm->id);
+            if (g.ctx->isModule) prog.moduleVarAnnots.push_back({nameIdx, annoIdx});
+            else if (g.ctx->isClassBody && g.ctx->classIdx != UINT32_MAX)
+                prog.classes[g.ctx->classIdx].varAnnots.push_back({nameIdx, annoIdx});
+        }
+        return;
+    }
+
+    if (auto* s = dynamic_cast<If*>(node)) {
+        genExpr(s->test, g, true);
+        size_t elseJmp = emitJump(g, OP_JUMP_IF_FALSE);
+        for (auto* b : s->body) genStmt(b, g);
+        if (!s->orelse.empty()) {
+            size_t endJmp = emitJump(g, OP_JUMP);
+            patchTo(g, elseJmp, g.code.size());
+            for (auto* b : s->orelse) genStmt(b, g);
+            patchTo(g, endJmp, g.code.size());
+        } else {
+            patchTo(g, elseJmp, g.code.size());
+        }
+        return;
+    }
+
+    if (auto* s = dynamic_cast<While*>(node)) {
+        size_t loopStart = g.code.size();
+        genExpr(s->test, g, true);
+        size_t exitJmp = emitJump(g, OP_JUMP_IF_FALSE);
+        LoopCtx lc;
+        lc.continueTarget = loopStart;
+        g.loops.push_back(&lc);
+        for (auto* b : s->body) genStmt(b, g);
+        // 回到循环开始
+        size_t backJmp = emitJump(g, OP_JUMP);
+        patchTo(g, backJmp, loopStart);
+        patchTo(g, exitJmp, g.code.size());
+        for (auto j : lc.breakJumps) patchTo(g, j, g.code.size());
+        for (auto j : lc.continueJumps) patchTo(g, j, lc.continueTarget);
+        g.loops.pop_back();
+        return;
+    }
+
+    if (auto* s = dynamic_cast<For*>(node)) {
+        genExpr(s->iter, g, true);
+        emit(g, OP_GET_ITER);
+        size_t loopStart = g.code.size();
+        size_t exitJmp = emitJump(g, OP_FOR_ITER);
+        // 存储循环变量
+        AST* t = s->target;
+        if (auto* nm = dynamic_cast<Name*>(t)) emitStoreName(g, nm->id, nm->line);
+        else if (auto* tup = dynamic_cast<Tuple*>(t)) {
+            emit(g, OP_UNPACK_SEQUENCE); emitU16(g, (uint16_t)tup->elts.size());
+            for (auto* e : tup->elts) bindTargetStore(e, g);
+        } else if (auto* lst = dynamic_cast<List*>(t)) {
+            emit(g, OP_UNPACK_SEQUENCE); emitU16(g, (uint16_t)lst->elts.size());
+            for (auto* e : lst->elts) bindTargetStore(e, g);
+        } else bindTargetStore(t, g);
+
+        LoopCtx lc;
+        lc.continueTarget = loopStart;
+        g.loops.push_back(&lc);
+        for (auto* b : s->body) genStmt(b, g);
+        // continue → 回到 FOR_ITER
+        size_t backJmp = emitJump(g, OP_JUMP);
+        patchTo(g, backJmp, loopStart);
+        patchTo(g, exitJmp, g.code.size());
+        for (auto j : lc.breakJumps) patchTo(g, j, g.code.size());
+        for (auto j : lc.continueJumps) patchTo(g, j, lc.continueTarget);
+        g.loops.pop_back();
+        return;
+    }
+
+    if (auto* s = dynamic_cast<Match*>(node)) {
+        int subjSlot = g.scope->allocSlot();
+        genExpr(s->subject, g, true);
+        emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)subjSlot);
+        auto loader = [this, subjSlot](Gen& gg) {
+            emit(gg, OP_LOAD_LOCAL); emitU16(gg, (uint16_t)subjSlot);
+        };
+        std::vector<size_t> endJumps;
+        for (auto* cs : s->cases) {
+            auto* cse = dynamic_cast<MatchCase*>(cs);
+            std::vector<size_t> fails;
+            genPatternTest(cse->pattern, g, fails, loader);
+            if (cse->guard) {
+                genExpr(cse->guard, g, true);
+                fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+            }
+            genPatternBind(cse->pattern, g, loader);
+            for (auto* b : cse->body) genStmt(b, g);
+            endJumps.push_back(emitJump(g, OP_JUMP));
+            size_t nextCase = g.code.size();
+            for (auto f : fails) patchTo(g, f, nextCase);
+        }
+        // 全部未匹配 → 静默通过（Python 抛 MatchError；我们无异常 → 不做处理）
+        size_t end = g.code.size();
+        for (auto e : endJumps) patchTo(g, e, end);
+        return;
+    }
+
+    if (auto* s = dynamic_cast<Import*>(node)) {
+        for (auto* a : s->names) {
+            auto* al = dynamic_cast<Alias*>(a);
+            if (!al) continue;
+            uint32_t modIdx = 0;
+            if (pendingImportMap) {
+                auto it = pendingImportMap->find(al);
+                modIdx = it != pendingImportMap->end() ? it->second : registerModule(al->name, curFile);
+            } else {
+                modIdx = registerModule(al->name, curFile);
+            }
+            std::string bound = al->asname.empty() ? al->name.substr(0, al->name.find('.')) : al->asname;
+            emit(g, OP_IMPORT_MODULE);
+            emitU32(g, modIdx);
+            emitStoreName(g, bound, al->line);
+        }
+        return;
+    }
+    if (auto* s = dynamic_cast<ImportFrom*>(node)) {
+        for (auto* a : s->names) {
+            auto* al = dynamic_cast<Alias*>(a);
+            if (!al) continue;
+            uint32_t modIdx = 0;
+            if (pendingImportMap) {
+                auto it = pendingImportMap->find(al);
+                modIdx = it != pendingImportMap->end() ? it->second : registerModule(s->module, curFile);
+            } else {
+                modIdx = registerModule(s->module, curFile);
+            }
+            std::string bound = al->asname.empty() ? al->name : al->asname;
+            emit(g, OP_IMPORT_MODULE);
+            emitU32(g, modIdx);
+            emit(g, OP_IMPORT_ATTR);
+            emitU32(g, prog.addName(al->name));
+            emitStoreName(g, bound, al->line);
+        }
+        return;
+    }
+
+    if (auto* s = dynamic_cast<FunctionDef*>(node)) {
+        auto* ctx = findCtxFor(g.ctx, s);
+        if (!ctx) err("内部错误：找不到函数上下文", s->line);
+        // 默认值在定义处求值
+        auto* args = dynamic_cast<arguments*>(s->args);
+        uint16_t nDefaults = 0;
+        if (args) {
+            for (auto* d : args->defaults) { genExpr(d, g, true); nDefaults++; }
+        }
+        // MAKE_FUNCTION（含闭包自由变量）
+        auto& fnScope = *ctx->scope;
+        emit(g, OP_MAKE_FUNCTION);
+        emitU32(g, ctx->irIdx);
+        emitU16(g, nDefaults);
+        emitU16(g, (uint16_t)fnScope.freevars.size());
+        for (auto& fv : fnScope.freevars) emitU32(g, prog.addName(fv));
+        emitStoreName(g, s->name, s->line);
+        // 装饰器（逆序应用）
+        for (auto it = s->decorator_list.rbegin(); it != s->decorator_list.rend(); ++it) {
+            genExpr(*it, g, true);            // 装饰器函数（callable 在栈底）
+            emitLoadName(g, s->name, s->line); // 被装饰的函数（参数）
+            emit(g, OP_CALL); emitU16(g, 1); emitU16(g, 0);
+            emitStoreName(g, s->name, s->line);
+        }
+        return;
+    }
+
+    if (auto* s = dynamic_cast<ClassDef*>(node)) {
+        auto* ctx = findCtxFor(g.ctx, s);
+        if (!ctx) err("内部错误：找不到类上下文", s->line);
+        for (auto* b : s->bases) genExpr(b, g, true);
+        emit(g, OP_MAKE_CLASS);
+        emitU32(g, ctx->classIdx);
+        emitU16(g, (uint16_t)s->bases.size());
+        emitU16(g, (uint16_t)ctx->scope->freevars.size());
+        for (auto& fv : ctx->scope->freevars) emitU32(g, prog.addName(fv));
+        emitStoreName(g, s->name, s->line);
+        for (auto it = s->decorator_list.rbegin(); it != s->decorator_list.rend(); ++it) {
+            genExpr(*it, g, true);            // 装饰器函数（callable 在栈底）
+            emitLoadName(g, s->name, s->line); // 被装饰的函数（参数）
+            emit(g, OP_CALL); emitU16(g, 1); emitU16(g, 0);
+            emitStoreName(g, s->name, s->line);
+        }
+        return;
+    }
+
+    if (auto* s = dynamic_cast<InterfaceDef*>(node)) {
+        auto* ctx = findCtxFor(g.ctx, s);
+        if (!ctx) err("内部错误：找不到接口上下文", s->line);
+        emit(g, OP_MAKE_INTERFACE);
+        emitU32(g, ctx->classIdx);
+        emitU16(g, (uint16_t)ctx->scope->freevars.size());
+        for (auto& fv : ctx->scope->freevars) emitU32(g, prog.addName(fv));
+        emitStoreName(g, s->name, s->line);
+        return;
+    }
+
+    if (auto* s = dynamic_cast<EnumDef*>(node)) {
+        auto* ctx = findCtxFor(g.ctx, s);
+        if (!ctx) err("内部错误：找不到枚举上下文", s->line);
+        emit(g, OP_MAKE_CLASS);
+        emitU32(g, ctx->classIdx);
+        emitU16(g, 0);
+        emitU16(g, (uint16_t)ctx->scope->freevars.size());
+        for (auto& fv : ctx->scope->freevars) emitU32(g, prog.addName(fv));
+        emitStoreName(g, s->name, s->line);
+        return;
+    }
+
+    err(strfmt("未实现的语句: ", node->clsName()), node->line);
+}
+
+// 查找节点对应的 FnCtx
+Compiler::FnCtx* Compiler::findCtxFor(FnCtx* from, AST* node) {
+    for (FnCtx* c = from; c; c = c->parent)
+        for (auto* ch : c->children)
+            if (ch->node == node) return ch;
+    std::function<FnCtx*(FnCtx*)> dfs = [&](FnCtx* c) -> FnCtx* {
+        if (c->node == node) return c;
+        for (auto* ch : c->children) {
+            auto* r = dfs(ch);
+            if (r) return r;
+        }
+        return nullptr;
+    };
+    return dfs(from);
+}
+
+// ---------------------------------------------------------------- 类型注解字符串化
+std::string typeReprStr(AST* n) {
+    if (!n) return "";
+    if (auto* nm = dynamic_cast<Name*>(n)) return nm->id;
+    if (auto* at = dynamic_cast<Attribute*>(n))
+        return typeReprStr(at->value) + "." + at->attr;
+    if (auto* c = dynamic_cast<Constant*>(n)) {
+        if (auto* p = std::get_if<std::string>(&c->value)) return *p;
+        if (auto* p = std::get_if<int64_t>(&c->value)) return std::to_string(*p);
+        if (auto* p = std::get_if<double>(&c->value)) {
+            std::ostringstream os; os << *p; return os.str();
+        }
+        if (auto* p = std::get_if<bool>(&c->value)) return *p ? "True" : "False";
+        return "None";
+    }
+    if (auto* sb = dynamic_cast<Subscript*>(n)) {
+        std::string base = typeReprStr(sb->value);
+        if (auto* t = dynamic_cast<Tuple*>(sb->index)) {
+            std::string inner;
+            for (size_t i = 0; i < t->elts.size(); i++) {
+                if (i) inner += ", ";
+                inner += typeReprStr(t->elts[i]);
+            }
+            return base + "[" + inner + "]";
+        }
+        return base + "[" + typeReprStr(sb->index) + "]";
+    }
+    if (auto* t = dynamic_cast<Tuple*>(n)) {
+        std::string s;
+        for (size_t i = 0; i < t->elts.size(); i++) {
+            if (i) s += ", ";
+            s += typeReprStr(t->elts[i]);
+        }
+        return "(" + s + (t->elts.size() == 1 ? "," : "") + ")";
+    }
+    return n->repr();
+}
+
+// 下标/切片值生成
+void Compiler::genIndexValue(AST* index, Gen& g) {
+    if (auto* sl = dynamic_cast<Slice*>(index)) {
+        uint8_t flags = 0;
+        if (sl->lower) flags |= 1;
+        if (sl->upper) flags |= 2;
+        if (sl->step) flags |= 4;
+        if (sl->lower) genExpr(sl->lower, g, true);
+        else { IRConst nc; nc.type = KC_NONE; emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc)); }
+        if (sl->upper) genExpr(sl->upper, g, true);
+        else { IRConst nc; nc.type = KC_NONE; emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc)); }
+        if (sl->step) genExpr(sl->step, g, true);
+        else { IRConst nc; nc.type = KC_NONE; emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc)); }
+        emit(g, OP_BUILD_SLICE); emitU8(g, flags);
+        return;
+    }
+    genExpr(index, g, true);
+}
+
+// ---------------------------------------------------------------- 表达式生成
+void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
+    // 常量折叠
+    FieldValue folded;
+    if (constFoldExpr(node, folded)) {
+        if (needValue) emitConst(g, folded);
+        return;
+    }
+
+    if (auto* c = dynamic_cast<Constant*>(node)) {
+        if (needValue) emitConst(g, c->value);
+        return;
+    }
+    if (auto* nm = dynamic_cast<Name*>(node)) {
+        if (needValue) emitLoadName(g, nm->id, nm->line);
+        return;
+    }
+
+    if (auto* b = dynamic_cast<BinOp*>(node)) {
+        genExpr(b->left, g, needValue);
+        genExpr(b->right, g, needValue);
+        if (!needValue) return;
+        uint8_t op;
+        switch ((int64_t)b->op) {
+            case Add: op = OP_BINARY_ADD; break;
+            case Sub: op = OP_BINARY_SUB; break;
+            case Mult: op = OP_BINARY_MUL; break;
+            case Div: op = OP_BINARY_DIV; break;
+            case FloorDiv: op = OP_BINARY_FLOORDIV; break;
+            case Mod: op = OP_BINARY_MOD; break;
+            case Pow: op = OP_BINARY_POW; break;
+            case LShift: op = OP_BINARY_LSHIFT; break;
+            case RShift: op = OP_BINARY_RSHIFT; break;
+            case BitOr: op = OP_BINARY_BOR; break;
+            case BitXor: op = OP_BINARY_BXOR; break;
+            case BitAnd: op = OP_BINARY_BAND; break;
+            default: err("无效的二元运算符", b->line);
+        }
+        emit(g, op);
+        return;
+    }
+
+    if (auto* u = dynamic_cast<UnaryOp*>(node)) {
+        genExpr(u->operand, g, needValue);
+        if (!needValue) return;
+        uint8_t op;
+        switch ((int64_t)u->op) {
+            case USub: op = OP_UNARY_NEG; break;
+            case UAdd: op = OP_UNARY_POS; break;
+            case Not: op = OP_UNARY_NOT; break;
+            case Invert: op = OP_UNARY_INVERT; break;
+            default: err("无效的一元运算符", u->line);
+        }
+        emit(g, op);
+        return;
+    }
+
+    if (auto* bo = dynamic_cast<BoolOp*>(node)) {
+        // 短路：and → JUMP_IF_FALSE(_OR_POP)，or → JUMP_IF_TRUE(_OR_POP)
+        uint8_t jmpOp = (bo->op == And) ? (needValue ? OP_JUMP_IF_FALSE_OR_POP : OP_JUMP_IF_FALSE)
+                                        : (needValue ? OP_JUMP_IF_TRUE_OR_POP : OP_JUMP_IF_TRUE);
+        std::vector<size_t> jumps;
+        for (size_t i = 0; i < bo->values.size(); i++) {
+            genExpr(bo->values[i], g, true);
+            if (i + 1 < bo->values.size()) jumps.push_back(emitJump(g, jmpOp));
+        }
+        if (!needValue) emit(g, OP_POP);
+        size_t end = g.code.size();
+        for (auto j : jumps) patchTo(g, j, end);
+        return;
+    }
+
+    if (auto* cmp = dynamic_cast<Compare*>(node)) {
+        genExpr(cmp->left, g, true);
+        std::vector<size_t> jumps;
+        for (size_t i = 0; i < cmp->ops.size(); i++) {
+            genExpr(cmp->comparators[i], g, true);
+            uint8_t op;
+            switch ((int64_t)cmp->ops[i]) {
+                case Eq: op = OP_COMPARE_EQ; break;
+                case NotEq: op = OP_COMPARE_NE; break;
+                case Lt: op = OP_COMPARE_LT; break;
+                case LtE: op = OP_COMPARE_LE; break;
+                case Gt: op = OP_COMPARE_GT; break;
+                case GtE: op = OP_COMPARE_GE; break;
+                case Is: op = OP_COMPARE_IS; break;
+                case IsNot: op = OP_COMPARE_IS_NOT; break;
+                case In: op = OP_COMPARE_IN; break;
+                case NotIn: op = OP_COMPARE_NOT_IN; break;
+                default: err("无效的比较运算符", cmp->line);
+            }
+            emit(g, op);
+            if (i + 1 < cmp->ops.size())
+                jumps.push_back(emitJump(g, needValue ? OP_JUMP_IF_FALSE_OR_POP : OP_JUMP_IF_FALSE));
+        }
+        if (!needValue) emit(g, OP_POP);
+        size_t end = g.code.size();
+        for (auto j : jumps) patchTo(g, j, end);
+        return;
+    }
+
+    if (auto* at = dynamic_cast<Attribute*>(node)) {
+        genExpr(at->value, g, true);
+        emit(g, OP_LOAD_ATTR);
+        emitU32(g, prog.addName(at->attr));
+        if (!needValue) emit(g, OP_POP);
+        return;
+    }
+
+    if (auto* sb = dynamic_cast<Subscript*>(node)) {
+        genExpr(sb->value, g, true);
+        genIndexValue(sb->index, g);
+        emit(g, OP_LOAD_INDEX);
+        if (!needValue) emit(g, OP_POP);
+        return;
+    }
+
+    if (auto* call = dynamic_cast<Call*>(node)) {
+        bool isMethod = dynamic_cast<Attribute*>(call->func) != nullptr;
+        bool expand = call->expandLast && !call->args.empty();
+        size_t nFixed = expand ? call->args.size() - 1 : call->args.size();
+        if (isMethod && !expand) {
+            auto* attr = dynamic_cast<Attribute*>(call->func);
+            genExpr(attr->value, g, true);
+            emit(g, OP_LOAD_METHOD);
+            emitU32(g, prog.addName(attr->attr));
+        } else if (isMethod) {
+            // *展开时用普通属性访问（bound method 自带 self）
+            auto* attr = dynamic_cast<Attribute*>(call->func);
+            genExpr(attr->value, g, true);
+            emit(g, OP_LOAD_ATTR);
+            emitU32(g, prog.addName(attr->attr));
+            isMethod = false;
+        } else {
+            genExpr(call->func, g, true);
+        }
+        for (size_t i = 0; i < nFixed; i++) genExpr(call->args[i], g, true);
+        if (expand) genExpr(call->args.back(), g, true);
+        for (auto* k : call->kw_values) genExpr(k, g, true);
+        if (expand) emit(g, OP_CALL_EXPAND);
+        else emit(g, isMethod ? OP_CALL_METHOD : OP_CALL);
+        emitU16(g, (uint16_t)nFixed);
+        emitU16(g, (uint16_t)call->kw_names.size());
+        for (auto& k : call->kw_names) emitU32(g, prog.addName(k));
+        if (!needValue) emit(g, OP_POP);
+        return;
+    }
+
+    if (auto* l = dynamic_cast<List*>(node)) {
+        if (!needValue) { for (auto* e : l->elts) genExpr(e, g, false); return; }
+        for (auto* e : l->elts) genExpr(e, g, true);
+        emit(g, OP_BUILD_LIST); emitU16(g, (uint16_t)l->elts.size());
+        return;
+    }
+    if (auto* t = dynamic_cast<Tuple*>(node)) {
+        if (!needValue) { for (auto* e : t->elts) genExpr(e, g, false); return; }
+        for (auto* e : t->elts) genExpr(e, g, true);
+        emit(g, OP_BUILD_TUPLE); emitU16(g, (uint16_t)t->elts.size());
+        return;
+    }
+    if (auto* st = dynamic_cast<Set*>(node)) {
+        if (!needValue) { for (auto* e : st->elts) genExpr(e, g, false); return; }
+        for (auto* e : st->elts) genExpr(e, g, true);
+        emit(g, OP_BUILD_SET); emitU16(g, (uint16_t)st->elts.size());
+        return;
+    }
+    if (auto* d = dynamic_cast<Dict*>(node)) {
+        if (!needValue) {
+            for (auto* k : d->keys) genExpr(k, g, false);
+            for (auto* v : d->values) genExpr(v, g, false);
+            return;
+        }
+        for (size_t i = 0; i < d->keys.size(); i++) {
+            genExpr(d->keys[i], g, true);
+            genExpr(d->values[i], g, true);
+        }
+        emit(g, OP_BUILD_DICT); emitU16(g, (uint16_t)d->keys.size());
+        return;
+    }
+    if (auto* ol = dynamic_cast<ObjectLit*>(node)) {
+        if (!needValue) { for (auto* v : ol->values) genExpr(v, g, false); return; }
+        for (auto* v : ol->values) genExpr(v, g, true);
+        emit(g, OP_BUILD_OBJECT);
+        emitU16(g, (uint16_t)ol->names.size());
+        for (auto& n : ol->names) emitU32(g, prog.addName(n));
+        return;
+    }
+    if (auto* lam = dynamic_cast<Lambda*>(node)) {
+        auto* ctx = findCtxFor(g.ctx, lam);
+        if (!ctx) err("内部错误：找不到 lambda 上下文", lam->line);
+        auto* args = dynamic_cast<arguments*>(lam->args);
+        uint16_t nDefaults = 0;
+        if (args) for (auto* d : args->defaults) { genExpr(d, g, true); nDefaults++; }
+        emit(g, OP_MAKE_FUNCTION);
+        emitU32(g, ctx->irIdx);
+        emitU16(g, nDefaults);
+        emitU16(g, (uint16_t)ctx->scope->freevars.size());
+        for (auto& fv : ctx->scope->freevars) emitU32(g, prog.addName(fv));
+        if (!needValue) emit(g, OP_POP);
+        return;
+    }
+    if (auto* y = dynamic_cast<Yield*>(node)) {
+        if (y->value) genExpr(y->value, g, true);
+        else { IRConst nc; nc.type = KC_NONE; emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc)); }
+        emit(g, OP_YIELD);
+        if (!needValue) emit(g, OP_POP);
+        return;
+    }
+
+    err(strfmt("未实现的表达式: ", node->clsName()), node->line);
+}
+
+// ---------------------------------------------------------------- 模式匹配生成
+void Compiler::genPatternTest(AST* p, Gen& g, std::vector<size_t>& fails, const SubjectLoader& load) {
+    if (auto* mv = dynamic_cast<MatchValue*>(p)) {
+        load(g);
+        genExpr(mv->value, g, true);
+        emit(g, OP_COMPARE_EQ);
+        fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+        return;
+    }
+    if (auto* ms = dynamic_cast<MatchSingleton*>(p)) {
+        load(g);
+        FieldValue v;
+        if (ms->value == "True") v = true;
+        else if (ms->value == "False") v = false;
+        else v = nullptr;
+        emitConst(g, v);
+        emit(g, OP_COMPARE_EQ);
+        fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+        return;
+    }
+    if (auto* ma = dynamic_cast<MatchAs*>(p)) {
+        if (ma->pattern) genPatternTest(ma->pattern, g, fails, load);
+        return;   // 纯绑定 / 通配符：无条件通过
+    }
+    if (auto* seq = dynamic_cast<MatchSequence*>(p)) {
+        // isinstance(subject, (list, tuple))
+        emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("isinstance"));
+        load(g);
+        emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("list"));
+        emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("tuple"));
+        emit(g, OP_BUILD_TUPLE); emitU16(g, 2);
+        emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
+        fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+        // len(subject) == n
+        emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("len"));
+        load(g);
+        emit(g, OP_CALL); emitU16(g, 1); emitU16(g, 0);
+        emitConst(g, (int64_t)seq->patterns.size());
+        emit(g, OP_COMPARE_EQ);
+        fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+        // 逐元素递归
+        for (size_t i = 0; i < seq->patterns.size(); i++) {
+            SubjectLoader elem = [this, load, i](Gen& gg) {
+                load(gg);
+                emitConst(gg, (int64_t)i);
+                emit(gg, OP_LOAD_INDEX);
+            };
+            genPatternTest(seq->patterns[i], g, fails, elem);
+        }
+        return;
+    }
+    if (auto* mp = dynamic_cast<MatchMapping*>(p)) {
+        // isinstance(subject, dict)
+        emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("isinstance"));
+        load(g);
+        emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("dict"));
+        emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
+        fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+        // 每个 key 存在
+        for (size_t i = 0; i < mp->keys.size(); i++) {
+            genExpr(mp->keys[i], g, true);   // key
+            load(g);                          // subject
+            emit(g, OP_COMPARE_IN);
+            fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+        }
+        for (size_t i = 0; i < mp->patterns.size(); i++) {
+            auto* kc = dynamic_cast<Constant*>(mp->keys[i]);
+            std::string keyStr = (kc && std::holds_alternative<std::string>(kc->value))
+                                     ? std::get<std::string>(kc->value) : std::string();
+            SubjectLoader valLoader = [this, load, keyStr](Gen& gg) {
+                load(gg);
+                emitConst(gg, keyStr);
+                emit(gg, OP_LOAD_INDEX);
+            };
+            genPatternTest(mp->patterns[i], g, fails, valLoader);
+        }
+        return;
+    }
+    if (auto* mo = dynamic_cast<MatchOr*>(p)) {
+        std::vector<size_t> branchEnds;
+        for (size_t i = 0; i < mo->patterns.size(); i++) {
+            std::vector<size_t> branchFails;
+            genPatternTest(mo->patterns[i], g, branchFails, load);
+            branchEnds.push_back(emitJump(g, OP_JUMP));
+            if (i + 1 == mo->patterns.size()) {
+                // 最后分支的失败 → 传播给外层
+                for (auto f : branchFails) fails.push_back(f);
+            } else {
+                size_t nextBranch = g.code.size();
+                for (auto f : branchFails) patchTo(g, f, nextBranch);
+            }
+        }
+        size_t end = g.code.size();
+        for (auto e : branchEnds) patchTo(g, e, end);
+        return;
+    }
+    err(strfmt("未实现的模式: ", p->clsName()), p->line);
+}
+
+void Compiler::genPatternBind(AST* p, Gen& g, const SubjectLoader& load) {
+    if (dynamic_cast<MatchValue*>(p)) return;
+    if (dynamic_cast<MatchSingleton*>(p)) return;
+    if (auto* ma = dynamic_cast<MatchAs*>(p)) {
+        if (ma->pattern) {
+            // 类模式包装：只绑定内部结构，不绑定类名
+            genPatternBind(ma->pattern, g, load);
+            return;
+        }
+        if (ma->name != "_" && !ma->name.empty()) {
+            load(g);
+            emitStoreName(g, ma->name, p->line);
+        }
+        return;
+    }
+    if (auto* seq = dynamic_cast<MatchSequence*>(p)) {
+        for (size_t i = 0; i < seq->patterns.size(); i++) {
+            SubjectLoader elem = [this, load, i](Gen& gg) {
+                load(gg);
+                emitConst(gg, (int64_t)i);
+                emit(gg, OP_LOAD_INDEX);
+            };
+            genPatternBind(seq->patterns[i], g, elem);
+        }
+        return;
+    }
+    if (auto* mp = dynamic_cast<MatchMapping*>(p)) {
+        for (size_t i = 0; i < mp->patterns.size(); i++) {
+            auto* kc = dynamic_cast<Constant*>(mp->keys[i]);
+            std::string keyStr = (kc && std::holds_alternative<std::string>(kc->value))
+                                     ? std::get<std::string>(kc->value) : std::string();
+            SubjectLoader valLoader = [this, load, keyStr](Gen& gg) {
+                load(gg);
+                emitConst(gg, keyStr);
+                emit(gg, OP_LOAD_INDEX);
+            };
+            genPatternBind(mp->patterns[i], g, valLoader);
+        }
+        return;
+    }
+    if (auto* mo = dynamic_cast<MatchOr*>(p)) {
+        if (!mo->patterns.empty()) genPatternBind(mo->patterns[0], g, load);
+        return;
+    }
+}
+
+// ---------------------------------------------------------------- 函数生成
+static bool endsWithReturn(const std::vector<uint8_t>& code) {
+    return !code.empty() && code.back() == OP_RETURN;
+}
+
+void Compiler::genFunction(FnCtx* ctx) {
+    uint32_t idx = ctx->irIdx;
+    Gen g;
+    g.ctx = ctx;
+    g.scope = ctx->scope;
+    auto* node = ctx->node;
+
+    // docstring（首个语句是字符串表达式）
+    auto extractDoc = [&](const std::vector<AST*>& body) -> uint32_t {
+        if (!body.empty()) {
+            if (auto* es = dynamic_cast<ExprStmt*>(body[0])) {
+                if (auto* c = dynamic_cast<Constant*>(es->value)) {
+                    if (auto* s = std::get_if<std::string>(&c->value))
+                        return addStrConst(*s);
+                }
+            }
+        }
+        return UINT32_MAX;
+    };
+
+    if (ctx->isModule) {
+        auto* m = dynamic_cast<Module*>(node);
+        for (auto* s : m->body) genStmt(s, g);
+    } else if (auto* fd = dynamic_cast<FunctionDef*>(node)) {
+        // 参数注解 / 返回注解 / 泛型 / docstring
+        auto& f = prog.funcs[idx];
+        f.doc_idx = extractDoc(fd->body);
+        f.type_params = fd->type_params;
+        if (fd->returns) f.return_anno_idx = addStrConst(typeReprStr(fd->returns));
+        auto* args = dynamic_cast<arguments*>(fd->args);
+        if (args) {
+            for (auto* a : args->args) {
+                auto* A = dynamic_cast<arg*>(a);
+                if (A && A->annotation) f.param_anno_idx.push_back(addStrConst(typeReprStr(A->annotation)));
+                else f.param_anno_idx.push_back(UINT32_MAX);
+            }
+        }
+        for (auto* s : fd->body) genStmt(s, g);
+        if (!endsWithReturn(g.code)) {
+            IRConst nc; nc.type = KC_NONE;
+            emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
+            emit(g, OP_RETURN);
+        }
+    } else if (auto* la = dynamic_cast<Lambda*>(node)) {
+        genExpr(la->body, g, true);
+        emit(g, OP_RETURN);
+    } else if (auto* cd = dynamic_cast<ClassDef*>(node)) {
+        if (ctx->classIdx != UINT32_MAX)
+            prog.classes[ctx->classIdx].doc_idx = extractDoc(cd->body);
+        for (auto* s : cd->body) genStmt(s, g);
+        IRConst nc; nc.type = KC_NONE;
+        emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
+        emit(g, OP_RETURN);
+    } else if (auto* ed = dynamic_cast<EnumDef*>(node)) {
+        // 枚举成员：编译期计算自动编号
+        if (ctx->classIdx != UINT32_MAX)
+            prog.classes[ctx->classIdx].doc_idx = extractDoc(ed->body);
+        int64_t nextVal = 0;
+        for (auto* s : ed->body) {
+            if (auto* as = dynamic_cast<Assign*>(s)) {
+                genExpr(as->value, g, true);
+                FieldValue fv;
+                if (constFoldExpr(as->value, fv)) {
+                    if (auto* pi = std::get_if<int64_t>(&fv)) nextVal = *pi + 1;
+                }
+                if (as->targets.size() == 1) {
+                    if (auto* nm = dynamic_cast<Name*>(as->targets[0]))
+                        emitStoreName(g, nm->id, nm->line);
+                }
+            } else if (auto* es = dynamic_cast<ExprStmt*>(s)) {
+                if (auto* nm = dynamic_cast<Name*>(es->value)) {
+                    emitConst(g, nextVal);
+                    nextVal++;
+                    emitStoreName(g, nm->id, nm->line);
+                }
+            }
+        }
+        IRConst nc; nc.type = KC_NONE;
+        emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
+        emit(g, OP_RETURN);
+    } else if (auto* ide = dynamic_cast<InterfaceDef*>(node)) {
+        if (ctx->classIdx != UINT32_MAX)
+            prog.classes[ctx->classIdx].doc_idx = extractDoc(ide->body);
+        for (auto* s : ide->body) genStmt(s, g);
+        IRConst nc; nc.type = KC_NONE;
+        emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
+        emit(g, OP_RETURN);
+    } else {
+        err(strfmt("无法生成代码: ", node ? node->clsName() : "?"));
+    }
+
+    auto& f = prog.funcs[idx];
+    f.n_locals = (uint16_t)ctx->scope->n_slots;
+    f.n_cells = (uint16_t)ctx->scope->cellvars.size();
+    f.n_free = (uint16_t)ctx->scope->freevars.size();
+    f.free_names.clear();
+    for (auto& fv : ctx->scope->freevars) f.free_names.push_back(prog.addName(fv));
+    f.cell_names.clear();
+    for (auto& cv : ctx->scope->cellvars) f.cell_names.push_back(prog.addName(cv));
+    // slot → 名字（类属性收集 / 参数绑定用）
+    f.local_names.assign(ctx->scope->n_slots, UINT32_MAX);
+    for (auto& [nm, vi] : ctx->scope->vars) {
+        if (vi.kind == VarKind::Local && vi.index >= 0 &&
+            vi.index < (int)f.local_names.size())
+            f.local_names[vi.index] = prog.addName(nm);
+    }
+    // 参数名始终按 slot 填充（即使参数被 cell 化——其 vars.index 已改为 cell 下标）
+    for (size_t i = 0; i < ctx->scope->params.size() && i < f.local_names.size(); i++)
+        f.local_names[i] = prog.addName(ctx->scope->params[i]);
+    f.code = std::move(g.code);
+    f.lineTable = std::move(g.lineTable);
+}
+
+// ---------------------------------------------------------------- import 注册
+uint32_t Compiler::registerModule(const std::string& modName, const std::string& fromFile) {
+    auto it = opts.moduleNameCache.find(modName);
+    if (it != opts.moduleNameCache.end()) return it->second;
+
+    if (isBuiltinModuleName(modName)) {
+        IRModuleEntry e;
+        e.name = modName;
+        e.kind = IRMOD_BUILTIN;
+        prog.modules.push_back(e);
+        uint32_t idx = (uint32_t)(prog.modules.size() - 1);
+        opts.moduleNameCache[modName] = idx;
+        return idx;
+    }
+
+    // 文件模块：a.b → a/b.x
+    std::string rel = modName;
+    for (char& c : rel) if (c == '.') c += '/';   // '.'(46) → '/'(47)
+    rel += ".x";
+
+    std::string found;
+    auto tryDir = [&](const std::string& dir) {
+        if (!found.empty()) return;
+        std::string path = dir.empty() ? rel : dir + "/" + rel;
+        FILE* f = fopen(path.c_str(), "rb");
+        if (f) { fclose(f); found = path; }
+    };
+    // 当前文件所在目录
+    auto slash = fromFile.find_last_of('/');
+    tryDir(slash == std::string::npos ? std::string() : fromFile.substr(0, slash));
+    for (auto& d : opts.searchDirs) tryDir(d);
+
+    if (found.empty()) {
+        // 未知模块 → 按内置模块处理（运行时由扩展或注册表提供；否则 ImportError）
+        IRModuleEntry e;
+        e.name = modName;
+        e.kind = IRMOD_BUILTIN;
+        prog.modules.push_back(e);
+        uint32_t idx = (uint32_t)(prog.modules.size() - 1);
+        opts.moduleNameCache[modName] = idx;
+        return idx;
+    }
+
+    // 先占位（防循环 import），编译后填充 func_idx
+    IRModuleEntry e;
+    e.name = modName;
+    e.kind = IRMOD_FILE;
+    prog.modules.push_back(e);
+    uint32_t modIdx = (uint32_t)(prog.modules.size() - 1);
+    opts.moduleNameCache[modName] = modIdx;
+
+    std::string src = opts.readFile(found);
+    std::string prevFile = curFile;
+    curFile = found;
+    uint32_t fnIdx = compileModuleSource(src, found);
+    curFile = prevFile;
+    prog.modules[modIdx].func_idx = fnIdx;
+    return modIdx;
+}
+
+// ---------------------------------------------------------------- 模块编译
+uint32_t Compiler::compileModuleSource(const std::string& src, const std::string& name) {
+    Lexer lx(src, name);
+    Parser p(lx.tokenize(), name);
+    Module* mod = p.parseModule();
+
+    FnCtx* prevRoot = rootCtx;
+    FnCtx* ctx = buildCtxTree(mod);
+    rootCtx = ctx;
+
+    // pass1：global 声明覆盖（自顶向下）
+    std::function<void(FnCtx*)> passG = [&](FnCtx* c) {
+        for (auto& gname : c->scope->globalDecl) {
+            VarInfo vi;
+            vi.kind = VarKind::Global;
+            c->scope->vars[gname] = vi;
+        }
+        for (auto* ch : c->children) passG(ch);
+    };
+    passG(ctx);
+
+    resolveScope(ctx);
+
+    // import 预处理：注册模块（递归编译），避免代码生成期间 prog.funcs 增长
+    importMapStorage.clear();
+    for (auto* cn : mod->walk()) {
+        auto* n = const_cast<AST*>(cn);
+        if (auto* im = dynamic_cast<Import*>(n)) {
+            for (auto* a : im->names)
+                if (auto* al = dynamic_cast<Alias*>(a))
+                    importMapStorage[al] = registerModule(al->name, name);
+        } else if (auto* imf = dynamic_cast<ImportFrom*>(n)) {
+            uint32_t midx = registerModule(imf->module, name);
+            for (auto* a : imf->names) importMapStorage[a] = midx;
+        }
+    }
+    pendingImportMap = &importMapStorage;
+
+    assignIRIndices(ctx);
+
+    std::function<void(FnCtx*)> genAll = [&](FnCtx* c) {
+        genFunction(c);
+        for (auto* ch : c->children) genAll(ch);
+    };
+    genAll(ctx);
+
+    pendingImportMap = nullptr;
+    uint32_t mainIdx = ctx->irIdx;
+    rootCtx = prevRoot;
+    return mainIdx;
+}
+
+// ---------------------------------------------------------------- 优化
+void Compiler::optimize() {
+    if (!opts.optimize) return;
+    // 1) 跳转链合并：跳转目标是 JUMP 时直接指向链尾
+    for (auto& f : prog.funcs) {
+        auto& code = f.code;
+        for (size_t ip = 0; ip < code.size();) {
+            DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
+            if (d.op == OP__COUNT) break;
+            if (d.op == OP_JUMP || d.op == OP_JUMP_IF_FALSE || d.op == OP_JUMP_IF_TRUE ||
+                d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP ||
+                d.op == OP_FOR_ITER) {
+                size_t opPos = ip + 1;   // i32 操作数位置
+                int32_t rel = d.i32a;
+                size_t target = opPos + 4 + rel;
+                // 跟随纯 JUMP 链（限 64 步）
+                for (int step = 0; step < 64 && target < code.size() && code[target] == OP_JUMP;) {
+                    int32_t r2;
+                    memcpy(&r2, &code[target + 1], 4);
+                    target = target + 5 + r2;
+                }
+                int32_t newRel = (int32_t)((int64_t)target - (int64_t)(opPos + 4));
+                if (newRel != rel) memcpy(&code[opPos], &newRel, 4);
+            }
+            ip += d.length;
+        }
+    }
+    // 2) 常量池/名字池已在构建时去重
+    // 注意：不做指令删除类优化（会破坏相对跳转偏移）
+}
+
+// ---------------------------------------------------------------- 入口
+IRProgram Compiler::compileSource(const std::string& src, const std::string& sourceName) {
+    prog = IRProgram{};
+    opts.moduleNameCache.clear();
+    opts.moduleCache.clear();
+    curFile = sourceName;
+    prog.source_name = sourceName;
+    uint32_t mainIdx = compileModuleSource(src, sourceName);
+    prog.main_func = mainIdx;
+    optimize();
+    return std::move(prog);
+}
+
+IRProgram Compiler::compileFile(const std::string& path) {
+    std::string src = opts.readFile(path);
+    return compileSource(src, path);
+}
+
+} // namespace lax

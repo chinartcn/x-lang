@@ -1,0 +1,1178 @@
+// builtins.cpp - 内置函数与内置模块（re/sys/os/argparse/ast/tokenize/math/json/time/random/io）
+#include "vm.h"
+#include "compiler.h"
+#include "lexer.h"
+#include "parser.h"
+#include "ast.h"
+#include <cmath>
+#include <regex>
+#include <chrono>
+#include <thread>
+#include <random>
+#include <algorithm>
+#include <cstdlib>
+#include <dirent.h>
+#include <unistd.h>
+#include <ctime>
+
+namespace lax {
+
+// ---------------------------------------------------------------- 工具
+static Value argAt(CallArgs& a, int i, const char* name) {
+    return a.get(name, i, Value());
+}
+
+static double toD(const Value& v) {
+    if (v.isInt()) return (double)v.u.i;
+    if (v.isFloat()) return v.u.d;
+    return 0;
+}
+
+// ---------------------------------------------------------------- 内置函数
+void registerBuiltins(VM& vm) {
+    vm.registerBuiltin("print", [](VM&, CallArgs& a) -> Value {
+        std::string out;
+        for (size_t i = 0; i < a.pos.size(); i++) {
+            if (i) out += " ";
+            out += strValue(a.pos[i]);
+        }
+        // sep / end 关键字
+        std::string sep = " ", end = "\n";
+        for (auto& [k, v] : a.kw) {
+            if (k == "sep") sep = strValue(v);
+            else if (k == "end") end = strValue(v);
+        }
+        fputs(out.c_str(), stdout);
+        fputs(end.c_str(), stdout);
+        fflush(stdout);
+        return Value();
+    });
+
+    vm.registerBuiltin("len", [](VM& vm2, CallArgs& a) -> Value {
+        Value v = argAt(a, 0, "obj");
+        if (v.isObj()) {
+            switch (v.u.obj->type) {
+                case ObjType::Str: return Value((int64_t)v.as<StrObj>()->s.size());
+                case ObjType::List: return Value((int64_t)v.as<ListObj>()->items.size());
+                case ObjType::Tuple: return Value((int64_t)v.as<TupleObj>()->items.size());
+                case ObjType::Dict: return Value((int64_t)v.as<DictObj>()->entries.size());
+                case ObjType::Set: return Value((int64_t)v.as<SetObj>()->items.size());
+                case ObjType::Module: return Value((int64_t)v.as<ModuleObj>()->attrs.size());
+                case ObjType::Instance: {
+                    Value m;
+                    if (loadAttr(vm2, v, "__len__", m)) {
+                        CallArgs ca;
+                        return vm2.callValue(m, ca);
+                    }
+                    break;
+                }
+                default: break;
+            }
+        }
+        vm2.runtimeError(strfmt("TypeError: 对象没有长度: ", typeNameOf(v)));
+    });
+
+    vm.registerBuiltin("type", [](VM&, CallArgs& a) -> Value {
+        Value v = argAt(a, 0, "obj");
+        if (v.isInt()) return builtinTypeClass(ObjType::Int);
+        if (v.isFloat()) return builtinTypeClass(ObjType::Float);
+        if (v.isBool()) return builtinTypeClass(ObjType::Bool);
+        if (v.isNone()) return builtinTypeClass(ObjType::NoneType);
+        if (v.isObj()) {
+            if (v.u.obj->type == ObjType::Instance)
+                return Value(v.as<InstanceObj>()->cls);
+            return builtinTypeClass(v.u.obj->type);
+        }
+        return Value();
+    });
+
+    vm.registerBuiltin("isinstance", [](VM& vm2, CallArgs& a) -> Value {
+        Value obj = argAt(a, 0, "obj");
+        Value clsV = argAt(a, 1, "class");
+        // 元组形式 isinstance(x, (a, b))
+        if (clsV.isObj() && clsV.u.obj->type == ObjType::Tuple) {
+            for (auto& c : clsV.as<TupleObj>()->items) {
+                CallArgs ca;
+                ca.pos.push_back(obj);
+                ca.pos.push_back(c);
+                Value r = vm2.callValue(vm2.builtins["isinstance"], ca);
+                if (truthy(r)) return Value(true);
+            }
+            return Value(false);
+        }
+        if (!clsV.isObj() || clsV.u.obj->type != ObjType::Class)
+            vm2.runtimeError("isinstance() 的第二个参数必须是类型");
+        auto* target = clsV.as<ClassObj>();
+        if (target->isBuiltin) {
+            switch (target->builtinType) {
+                case (int)ObjType::Int: return Value(obj.isInt() && !obj.isBool());
+                case (int)ObjType::Float: return Value(obj.isFloat());
+                case (int)ObjType::Bool: return Value(obj.isBool());
+                case (int)ObjType::NoneType: return Value(obj.isNone());
+                case (int)ObjType::Str:
+                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Str);
+                case (int)ObjType::List:
+                    return Value(obj.isObj() && obj.u.obj->type == ObjType::List);
+                case (int)ObjType::Tuple:
+                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Tuple);
+                case (int)ObjType::Dict:
+                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Dict);
+                case (int)ObjType::Set:
+                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Set);
+                case (int)ObjType::Func:
+                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Func);
+                case (int)ObjType::Module:
+                    return Value(obj.isObj() && obj.u.obj->type == ObjType::Module);
+                default: return Value(false);
+            }
+        }
+        if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
+            auto* inst = obj.as<InstanceObj>();
+            if (target->isInterface) {
+                // 接口：检查类的 interfaces / bases
+                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                    for (auto& in : c->interfaces)
+                        if (in == target->name) return true;
+                    for (auto* b : c->bases)
+                        if (b == target || find(b)) return true;
+                    return false;
+                };
+                return Value(inst->cls && find(inst->cls));
+            }
+            std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                if (c == target) return true;
+                for (auto* b : c->bases)
+                    if (find(b)) return true;
+                return false;
+            };
+            return Value(inst->cls && find(inst->cls));
+        }
+        return Value(false);
+    });
+
+    vm.registerBuiltin("issubclass", [](VM&, CallArgs& a) -> Value {
+        Value c = argAt(a, 0, "class");
+        Value t = argAt(a, 1, "class");
+        if (!c.isObj() || c.u.obj->type != ObjType::Class) return Value(false);
+        if (!t.isObj() || t.u.obj->type != ObjType::Class) return Value(false);
+        auto* cls = c.as<ClassObj>();
+        auto* target = t.as<ClassObj>();
+        if (cls->isBuiltin || target->isBuiltin) return Value(cls == target);
+        std::function<bool(ClassObj*)> find = [&](ClassObj* x) -> bool {
+            if (x == target) return true;
+            for (auto* b : x->bases) if (find(b)) return true;
+            return false;
+        };
+        return Value(find(cls));
+    });
+
+    vm.registerBuiltin("hasattr", [](VM& vm2, CallArgs& a) -> Value {
+        Value out;
+        return Value(loadAttr(vm2, argAt(a, 0, "obj"), strValue(argAt(a, 1, "name")), out));
+    });
+    vm.registerBuiltin("getattr", [](VM& vm2, CallArgs& a) -> Value {
+        Value out;
+        if (loadAttr(vm2, argAt(a, 0, "obj"), strValue(argAt(a, 1, "name")), out))
+            return out;
+        if (a.get("default", 2, Value()).tag != 0xDEAD && a.pos.size() >= 3)
+            return a.pos[2];
+        if (a.has("default")) return a.get("default", 2, Value());
+        vm2.runtimeError(strfmt("AttributeError: ", strValue(argAt(a, 1, "name"))));
+    });
+    vm.registerBuiltin("setattr", [](VM& vm2, CallArgs& a) -> Value {
+        storeAttr(vm2, argAt(a, 0, "obj"), strValue(argAt(a, 1, "name")), argAt(a, 2, "value"));
+        return Value();
+    });
+    vm.registerBuiltin("delattr", [](VM& vm2, CallArgs& a) -> Value {
+        Value obj = argAt(a, 0, "obj");
+        std::string name = strValue(argAt(a, 1, "name"));
+        if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
+            auto* inst = obj.as<InstanceObj>();
+            auto it = inst->attrs.find(name);
+            if (it == inst->attrs.end())
+                vm2.runtimeError(strfmt("AttributeError: ", name));
+            inst->attrs.erase(it);
+            return Value();
+        }
+        vm2.runtimeError("delattr 不支持该类型");
+    });
+    vm.registerBuiltin("dir", [](VM&, CallArgs& a) -> Value {
+        auto names = dirOf(argAt(a, 0, "object"));
+        auto* r = new ListObj();
+        for (auto& n : names) r->items.push_back(Value(new StrObj(n)));
+        return Value(r);
+    });
+    vm.registerBuiltin("callable", [](VM&, CallArgs& a) -> Value {
+        Value v = argAt(a, 0, "obj");
+        if (v.isObj() && (v.u.obj->type == ObjType::Func ||
+                          v.u.obj->type == ObjType::BoundMethod ||
+                          v.u.obj->type == ObjType::Class))
+            return Value(true);
+        if (v.isObj() && v.u.obj->type == ObjType::Instance) {
+            auto* inst = v.as<InstanceObj>();
+            if (inst->cls && inst->cls->methods.count("__call__")) return Value(true);
+        }
+        return Value(false);
+    });
+
+    vm.registerBuiltin("int", [](VM& vm, CallArgs& a) -> Value {
+        Value v = argAt(a, 0, "x");
+        Value base = argAt(a, 1, "base");
+        if (v.isObj() && v.u.obj->type == ObjType::Str && base.isInt()) {
+            auto& s = v.as<StrObj>()->s;
+            try {
+                size_t pos = 0;
+                long long r = stoll(s, &pos, (int)base.u.i);
+                if (pos != s.size()) throw std::invalid_argument("");
+                return Value((int64_t)r);
+            } catch (...) {
+                throw RuntimeError(strfmt("无效的字面量: '", s, "'"));
+            }
+        }
+        CallArgs ca;
+        ca.pos.push_back(v);
+        Value cls = builtinTypeClass(ObjType::Int);
+        return vm.callValue(cls, ca);
+    });
+    vm.registerBuiltin("object", [](VM&, CallArgs&) -> Value {
+        auto* inst = new InstanceObj();
+        return Value(inst);
+    });
+
+    vm.registerBuiltin("abs", [](VM&, CallArgs& a) -> Value {
+        Value v = argAt(a, 0, "x");
+        if (v.isInt()) return Value(v.u.i < 0 ? -v.u.i : v.u.i);
+        if (v.isFloat()) return Value(fabs(v.u.d));
+        return Value();
+    });
+    vm.registerBuiltin("round", [](VM&, CallArgs& a) -> Value {
+        Value v = argAt(a, 0, "number");
+        int digits = a.get("ndigits", 1, Value(0)).isInt() ? (int)a.get("ndigits", 1, Value(0)).u.i : 0;
+        if (v.isInt() && digits <= 0) return v;
+        double d = toD(v);
+        double scale = pow(10, digits);
+        double r = round(d * scale) / scale;
+        if (digits <= 0) return Value((int64_t)r);
+        return Value(r);
+    });
+    vm.registerBuiltin("pow", [](VM& vm2, CallArgs& a) -> Value {
+        Value x = argAt(a, 0, "base"), y = argAt(a, 1, "exp");
+        CallArgs ca;
+        ca.pos.push_back(x);
+        ca.pos.push_back(y);
+        if (!a.pos.empty() && a.pos.size() >= 3) {
+            // pow(x, y, mod)
+            Value out;
+            binaryOpValues(OP_BINARY_POW, x, y, out, vm2);
+            return out;
+        }
+        Value out;
+        binaryOpValues(OP_BINARY_POW, x, y, out, vm2);
+        return out;
+    });
+
+    vm.registerBuiltin("min", [](VM& vm2, CallArgs& a) -> Value {
+        std::vector<Value> items;
+        if (a.pos.size() == 1) {
+            Value it = makeIterator(vm2, a.pos[0]);
+            Value v;
+            bool has = false;
+            while (iterNext(vm2, it, v, has)) items.push_back(v);
+        } else items = a.pos;
+        if (items.empty()) vm2.runtimeError("min() 空序列");
+        Value best = items[0];
+        for (auto& v : items) {
+            Value out;
+            compareOpValues(OP_COMPARE_LT, v, best, out, vm2);
+            if (truthy(out)) best = v;
+        }
+        return best;
+    });
+    vm.registerBuiltin("max", [](VM& vm2, CallArgs& a) -> Value {
+        std::vector<Value> items;
+        if (a.pos.size() == 1) {
+            Value it = makeIterator(vm2, a.pos[0]);
+            Value v;
+            bool has = false;
+            while (iterNext(vm2, it, v, has)) items.push_back(v);
+        } else items = a.pos;
+        if (items.empty()) vm2.runtimeError("max() 空序列");
+        Value best = items[0];
+        for (auto& v : items) {
+            Value out;
+            compareOpValues(OP_COMPARE_GT, v, best, out, vm2);
+            if (truthy(out)) best = v;
+        }
+        return best;
+    });
+    vm.registerBuiltin("sum", [](VM& vm2, CallArgs& a) -> Value {
+        Value it = makeIterator(vm2, argAt(a, 0, "iterable"));
+        Value acc = Value((int64_t)0);
+        Value v;
+        bool has = false;
+        while (iterNext(vm2, it, v, has)) {
+            Value out;
+            binaryOpValues(OP_BINARY_ADD, acc, v, out, vm2);
+            acc = out;
+        }
+        return acc;
+    });
+    vm.registerBuiltin("sorted", [](VM& vm2, CallArgs& a) -> Value {
+        Value it = makeIterator(vm2, argAt(a, 0, "iterable"));
+        auto* list = new ListObj();
+        Value v;
+        bool has = false;
+        while (iterNext(vm2, it, v, has)) list->items.push_back(v);
+        Value keyFn = a.get("key", 1, Value());
+        bool reverse = truthy(a.get("reverse", 2, Value(false)));
+        Value lv(list);
+        CallArgs ca;
+        if (!keyFn.isNone()) {
+            ca.kw.emplace_back("key", keyFn);
+        }
+        if (reverse) ca.kw.emplace_back("reverse", Value(true));
+        Value listCls = builtinTypeClass(ObjType::List);
+        Value sortM;
+        if (loadAttr(vm2, lv, "sort", sortM)) vm2.callValue(sortM, ca);
+        return lv;
+    });
+    vm.registerBuiltin("reversed", [](VM& vm2, CallArgs& a) -> Value {
+        Value seq = argAt(a, 0, "sequence");
+        auto* it = new IteratorObj(IteratorObj::ReversedIt);
+        it->src = makeIterator(vm2, seq);
+        return Value(it);
+    });
+    vm.registerBuiltin("enumerate", [](VM&, CallArgs& a) -> Value {
+        auto* it = new IteratorObj(IteratorObj::EnumIt);
+        it->src = argAt(a, 0, "iterable");
+        it->enumStart = a.get("start", 1, Value(0)).isInt() ? a.get("start", 1, Value(0)).u.i : 0;
+        return Value(it);
+    });
+    vm.registerBuiltin("zip", [](VM&, CallArgs& a) -> Value {
+        if (a.pos.size() < 2) {
+            auto* it = new IteratorObj(IteratorObj::EnumIt);
+            it->src = a.pos.empty() ? Value() : a.pos[0];
+            return Value(it);
+        }
+        auto* it = new IteratorObj(IteratorObj::ZipIt);
+        it->src = a.pos[0];
+        it->zipOther = a.pos[1];
+        return Value(it);
+    });
+    vm.registerBuiltin("map", [](VM&, CallArgs& a) -> Value {
+        auto* it = new IteratorObj(IteratorObj::MapIt);
+        it->mapFunc = argAt(a, 0, "func");
+        it->src = argAt(a, 1, "iterable");
+        return Value(it);
+    });
+    vm.registerBuiltin("filter", [](VM&, CallArgs& a) -> Value {
+        auto* it = new IteratorObj(IteratorObj::FilterIt);
+        it->mapFunc = argAt(a, 0, "func");
+        it->src = argAt(a, 1, "iterable");
+        return Value(it);
+    });
+    vm.registerBuiltin("iter", [](VM& vm2, CallArgs& a) -> Value {
+        return makeIterator(vm2, argAt(a, 0, "iterable"));
+    });
+    vm.registerBuiltin("next", [](VM& vm2, CallArgs& a) -> Value {
+        Value it = argAt(a, 0, "iterator");
+        if (it.isObj() && it.u.obj->type == ObjType::Iterator) {
+            Value v;
+            bool has = false;
+            if (iterNext(vm2, it, v, has)) return v;
+        } else if (it.isObj() && it.u.obj->type == ObjType::Generator) {
+            try {
+                return vm2.generatorNext(it.as<GeneratorObj>());
+            } catch (XError&) {
+                if (a.pos.size() >= 2) return a.pos[1];
+                throw;
+            }
+        }
+        if (a.pos.size() >= 2) return a.pos[1];
+        throw RuntimeError("StopIteration");
+    });
+    vm.registerBuiltin("all", [](VM& vm2, CallArgs& a) -> Value {
+        Value it = makeIterator(vm2, argAt(a, 0, "iterable"));
+        Value v;
+        bool has = false;
+        while (iterNext(vm2, it, v, has))
+            if (!truthy(v)) return Value(false);
+        return Value(true);
+    });
+    vm.registerBuiltin("any", [](VM& vm2, CallArgs& a) -> Value {
+        Value it = makeIterator(vm2, argAt(a, 0, "iterable"));
+        Value v;
+        bool has = false;
+        while (iterNext(vm2, it, v, has))
+            if (truthy(v)) return Value(true);
+        return Value(false);
+    });
+    vm.registerBuiltin("hash", [](VM&, CallArgs& a) -> Value {
+        return Value((int64_t)hashValue(argAt(a, 0, "obj")));
+    });
+    vm.registerBuiltin("repr", [](VM&, CallArgs& a) -> Value {
+        return Value(new StrObj(reprValue(argAt(a, 0, "obj"))));
+    });
+    vm.registerBuiltin("id", [](VM&, CallArgs& a) -> Value {
+        Value v = argAt(a, 0, "obj");
+        if (v.isObj()) return Value((int64_t)(uintptr_t)v.u.obj);
+        if (v.isInt()) return Value(v.u.i);
+        if (v.isFloat()) {
+            int64_t u;
+            memcpy(&u, &v.u.d, 8);
+            return Value(u);
+        }
+        return Value((int64_t)0);
+    });
+    vm.registerBuiltin("chr", [](VM&, CallArgs& a) -> Value {
+        int64_t c = argAt(a, 0, "i").u.i;
+        return Value(new StrObj(std::string(1, (char)c)));
+    });
+    vm.registerBuiltin("ord", [](VM& vm2, CallArgs& a) -> Value {
+        Value v = argAt(a, 0, "c");
+        if (v.isObj() && v.u.obj->type == ObjType::Str) {
+            auto& s = v.as<StrObj>()->s;
+            if (s.size() != 1) vm2.runtimeError("ord() 需要单字符字符串");
+            return Value((int64_t)(unsigned char)s[0]);
+        }
+        vm2.runtimeError("ord() 需要字符串");
+    });
+    vm.registerBuiltin("hex", [](VM&, CallArgs& a) -> Value {
+        char buf[32];
+        snprintf(buf, sizeof buf, "0x%llx", (unsigned long long)argAt(a, 0, "i").u.i);
+        return Value(new StrObj(buf));
+    });
+    vm.registerBuiltin("oct", [](VM&, CallArgs& a) -> Value {
+        char buf[32];
+        snprintf(buf, sizeof buf, "0o%llo", (unsigned long long)argAt(a, 0, "i").u.i);
+        return Value(new StrObj(buf));
+    });
+    vm.registerBuiltin("bin", [](VM&, CallArgs& a) -> Value {
+        int64_t v = argAt(a, 0, "i").u.i;
+        if (v == 0) return Value(new StrObj("0b0"));
+        std::string s = "0b";
+        uint64_t u = (uint64_t)v;
+        bool started = false;
+        for (int i = 63; i >= 0; i--) {
+            bool bit = (u >> i) & 1;
+            if (bit) started = true;
+            if (started) s += bit ? '1' : '0';
+        }
+        return Value(new StrObj(s));
+    });
+    vm.registerBuiltin("format", [](VM& vm2, CallArgs& a) -> Value {
+        Value v = argAt(a, 0, "value");
+        std::string spec = a.pos.size() >= 2 ? strValue(a.pos[1]) : "";
+        std::string s = strValue(v);
+        if (!spec.empty() && v.isNum()) {
+            int prec = atoi(spec.c_str() + (spec[0] == '.' ? 1 : 0));
+            if (spec.find('.') == 0 || spec.find('f') != std::string::npos) {
+                char buf[256];
+                snprintf(buf, sizeof buf, "%.*f", prec, toD(v));
+                s = buf;
+            }
+        }
+        (void)vm2;
+        return Value(new StrObj(s));
+    });
+    vm.registerBuiltin("open", [](VM& vm2, CallArgs& a) -> Value {
+        std::string path = strValue(argAt(a, 0, "file"));
+        std::string mode = a.pos.size() >= 2 ? strValue(a.pos[1]) : "r";
+        for (auto& [k, v] : a.kw) if (k == "mode") mode = strValue(v);
+        FILE* fp = fopen(path.c_str(), mode.c_str());
+        if (!fp) {
+            // 相对当前文件目录尝试
+            vm2.runtimeError(strfmt("OSError: 无法打开文件 '", path, "'"));
+        }
+        auto* f = new FileObj();
+        f->fp = fp;
+        f->path = path;
+        f->mode = mode;
+        return Value(f);
+    });
+    vm.registerBuiltin("input", [](VM&, CallArgs& a) -> Value {
+        if (!a.pos.empty()) {
+            fputs(strValue(a.pos[0]).c_str(), stdout);
+            fflush(stdout);
+        }
+        std::string line;
+        int c;
+        while ((c = fgetc(stdin)) != EOF && c != '\n') line += (char)c;
+        return Value(new StrObj(line));
+    });
+    vm.registerBuiltin("locals", [](VM&, CallArgs& a) -> Value {
+        (void)a;
+        auto* d = new DictObj();
+        return Value(d);
+    });
+    vm.registerBuiltin("globals", [](VM&, CallArgs&) -> Value {
+        auto* d = new DictObj();
+        return Value(d);
+    });
+    vm.registerBuiltin("compile", [](VM& vm2, CallArgs& a) -> Value {
+        std::string src = strValue(argAt(a, 0, "source"));
+        std::string filename = a.pos.size() >= 2 ? strValue(a.pos[1]) : "<string>";
+        std::string mode = a.pos.size() >= 3 ? strValue(a.pos[2]) : "exec";
+        return vm2.doCompile(src, filename, mode);
+    });
+    vm.registerBuiltin("exec", [](VM& vm2, CallArgs& a) -> Value {
+        Value codeV = argAt(a, 0, "code");
+        ModuleObj* globals = nullptr;
+        if (a.pos.size() >= 2 && a.pos[1].isObj() &&
+            a.pos[1].u.obj->type == ObjType::Module)
+            globals = a.pos[1].as<ModuleObj>();
+        return vm2.doExec(codeV, globals);
+    });
+    vm.registerBuiltin("eval", [](VM& vm2, CallArgs& a) -> Value {
+        Value codeV = argAt(a, 0, "source");
+        if (codeV.isObj() && codeV.u.obj->type == ObjType::Str) {
+            std::string src = strValue(codeV);
+            std::string filename = a.pos.size() >= 2 ? strValue(a.pos[1]) : "<string>";
+            codeV = vm2.doCompile("return (" + src + ")", filename, "eval");
+        }
+        return vm2.doExec(codeV, nullptr);
+    });
+
+    // 内建类型名 → 类型对象（可调用转换 + isinstance 识别）
+    vm.builtins["str"] = builtinTypeClass(ObjType::Str);
+    vm.builtins["int"] = builtinTypeClass(ObjType::Int);
+    vm.builtins["float"] = builtinTypeClass(ObjType::Float);
+    vm.builtins["bool"] = builtinTypeClass(ObjType::Bool);
+    vm.builtins["list"] = builtinTypeClass(ObjType::List);
+    vm.builtins["tuple"] = builtinTypeClass(ObjType::Tuple);
+    vm.builtins["set"] = builtinTypeClass(ObjType::Set);
+    vm.builtins["dict"] = builtinTypeClass(ObjType::Dict);
+    vm.builtins["range"] = builtinTypeClass(ObjType::Range);
+    (void)vm;
+}
+
+// ---------------------------------------------------------------- 内置模块创建
+static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->attrs[k] = v; }
+
+ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
+    if (name == "sys") {
+        auto* m = new ModuleObj("sys");
+        auto* argv = new ListObj();
+        for (auto& s : vm.argv) argv->items.push_back(Value(new StrObj(s)));
+        setMod(m, "argv", Value(argv));
+        setMod(m, "platform", Value(new StrObj(
+#ifdef __linux__
+            "linux"
+#elif __APPLE__
+            "macos"
+#elif _WIN32
+            "windows"
+#else
+            "unknown"
+#endif
+            )));
+        setMod(m, "version", Value(new StrObj("x-lang 1.0")));
+        vm.registerBuiltinInModule(m, "exit", [](VM&, CallArgs& a) -> Value {
+            int code = a.pos.empty() ? 0 : (int)a.pos[0].u.i;
+            exit(code);
+        });
+        return m;
+    }
+    if (name == "os") {
+        auto* m = new ModuleObj("os");
+        vm.registerBuiltinInModule(m, "getcwd", [](VM&, CallArgs&) -> Value {
+            char buf[4096];
+            if (!getcwd(buf, sizeof buf)) return Value(new StrObj(""));
+            return Value(new StrObj(buf));
+        });
+        vm.registerBuiltinInModule(m, "listdir", [](VM&, CallArgs& a) -> Value {
+            std::string path = a.pos.empty() ? "." : strValue(a.pos[0]);
+            auto* r = new ListObj();
+            DIR* d = opendir(path.c_str());
+            if (d) {
+                while (struct dirent* e = readdir(d)) {
+                    if (std::string(e->d_name) == "." || std::string(e->d_name) == "..") continue;
+                    r->items.push_back(Value(new StrObj(e->d_name)));
+                }
+                closedir(d);
+            }
+            return Value(r);
+        });
+        vm.registerBuiltinInModule(m, "remove", [](VM&, CallArgs& a) -> Value {
+            remove(strValue(a.pos[0]).c_str());
+            return Value();
+        });
+        vm.registerBuiltinInModule(m, "path_join", [](VM&, CallArgs& a) -> Value {
+            std::string out;
+            for (size_t i = 0; i < a.pos.size(); i++) {
+                if (i && !out.empty() && out.back() != '/') out += "/";
+                out += strValue(a.pos[i]);
+            }
+            return Value(new StrObj(out));
+        });
+        return m;
+    }
+    if (name == "math") {
+        auto* m = new ModuleObj("math");
+        auto reg = [&](const char* n, NativeFunction f) { setMod(m, n, vm.makeNative(n, std::move(f))); };
+        reg("sqrt", [](VM&, CallArgs& a) -> Value { return Value(sqrt(toD(a.pos[0]))); });
+        reg("sin", [](VM&, CallArgs& a) -> Value { return Value(sin(toD(a.pos[0]))); });
+        reg("cos", [](VM&, CallArgs& a) -> Value { return Value(cos(toD(a.pos[0]))); });
+        reg("tan", [](VM&, CallArgs& a) -> Value { return Value(tan(toD(a.pos[0]))); });
+        reg("log", [](VM&, CallArgs& a) -> Value {
+            return Value(a.pos.size() >= 2 ? log(toD(a.pos[0])) / log(toD(a.pos[1]))
+                                            : log(toD(a.pos[0])));
+        });
+        reg("log2", [](VM&, CallArgs& a) -> Value { return Value(log2(toD(a.pos[0]))); });
+        reg("log10", [](VM&, CallArgs& a) -> Value { return Value(log10(toD(a.pos[0]))); });
+        reg("exp", [](VM&, CallArgs& a) -> Value { return Value(exp(toD(a.pos[0]))); });
+        reg("pow", [](VM&, CallArgs& a) -> Value { return Value(pow(toD(a.pos[0]), toD(a.pos[1]))); });
+        reg("floor", [](VM&, CallArgs& a) -> Value { return Value((int64_t)floor(toD(a.pos[0]))); });
+        reg("ceil", [](VM&, CallArgs& a) -> Value { return Value((int64_t)ceil(toD(a.pos[0]))); });
+        reg("fabs", [](VM&, CallArgs& a) -> Value { return Value(fabs(toD(a.pos[0]))); });
+        reg("atan2", [](VM&, CallArgs& a) -> Value { return Value(atan2(toD(a.pos[0]), toD(a.pos[1]))); });
+        reg("degrees", [](VM&, CallArgs& a) -> Value { return Value(toD(a.pos[0]) * 180.0 / M_PI); });
+        reg("radians", [](VM&, CallArgs& a) -> Value { return Value(toD(a.pos[0]) * M_PI / 180.0); });
+        setMod(m, "pi", Value(M_PI));
+        setMod(m, "e", Value(M_E));
+        setMod(m, "inf", Value(INFINITY));
+        return m;
+    }
+    if (name == "json") {
+        auto* m = new ModuleObj("json");
+        // 简化的 JSON 解析/生成
+        vm.registerBuiltinInModule(m, "dumps", [](VM&, CallArgs& a) -> Value {
+            std::function<std::string(const Value&, int)> dump =
+                [&](const Value& v, int depth) -> std::string {
+                if (depth > 64) return "null";
+                switch (v.tag) {
+                    case TAG_NONE: return "null";
+                    case TAG_BOOL: return v.u.b ? "true" : "false";
+                    case TAG_INT: return std::to_string(v.u.i);
+                    case TAG_FLOAT: {
+                        char buf[64];
+                        snprintf(buf, sizeof buf, "%.17g", v.u.d);
+                        return buf;
+                    }
+                    case TAG_OBJ: {
+                        switch (v.u.obj->type) {
+                            case ObjType::Str: {
+                                std::string out = "\"";
+                                for (char c : v.as<StrObj>()->s) {
+                                    if (c == '"') out += "\\\"";
+                                    else if (c == '\\') out += "\\\\";
+                                    else if (c == '\n') out += "\\n";
+                                    else if (c == '\t') out += "\\t";
+                                    else if ((unsigned char)c < 0x20) {
+                                        char b[8];
+                                        snprintf(b, sizeof b, "\\u%04x", c);
+                                        out += b;
+                                    } else out += c;
+                                }
+                                out += "\"";
+                                return out;
+                            }
+                            case ObjType::List: {
+                                std::string out = "[";
+                                auto& it = v.as<ListObj>()->items;
+                                for (size_t i = 0; i < it.size(); i++) {
+                                    if (i) out += ",";
+                                    out += dump(it[i], depth + 1);
+                                }
+                                return out + "]";
+                            }
+                            case ObjType::Tuple: {
+                                std::string out = "[";
+                                auto& it = v.as<TupleObj>()->items;
+                                for (size_t i = 0; i < it.size(); i++) {
+                                    if (i) out += ",";
+                                    out += dump(it[i], depth + 1);
+                                }
+                                return out + "]";
+                            }
+                            case ObjType::Dict: {
+                                std::string out = "{";
+                                auto& es = v.as<DictObj>()->entries;
+                                for (size_t i = 0; i < es.size(); i++) {
+                                    if (i) out += ",";
+                                    out += dump(es[i].first, depth + 1) + ":" +
+                                           dump(es[i].second, depth + 1);
+                                }
+                                return out + "}";
+                            }
+                            default: return "null";
+                        }
+                    }
+                }
+                return "null";
+            };
+            if (a.pos.empty()) return Value(new StrObj("null"));
+            return Value(new StrObj(dump(a.pos[0], 0)));
+        });
+        vm.registerBuiltinInModule(m, "loads", [](VM& vm2, CallArgs& a) -> Value {
+            std::string s = strValue(a.pos[0]);
+            size_t pos = 0;
+            std::function<Value()> parseValue;
+            auto skipWs = [&] { while (pos < s.size() && isspace((unsigned char)s[pos])) pos++; };
+            parseValue = [&]() -> Value {
+                skipWs();
+                if (pos >= s.size()) throw RuntimeError("JSON 解析错误");
+                char c = s[pos];
+                if (c == '"') {
+                    pos++;
+                    std::string out;
+                    while (pos < s.size() && s[pos] != '"') {
+                        if (s[pos] == '\\' && pos + 1 < s.size()) {
+                            pos++;
+                            char e = s[pos];
+                            if (e == 'n') out += '\n';
+                            else if (e == 't') out += '\t';
+                            else if (e == 'r') out += '\r';
+                            else out += e;
+                        } else out += s[pos];
+                        pos++;
+                    }
+                    if (pos >= s.size()) throw RuntimeError("JSON 字符串未闭合");
+                    pos++;
+                    return Value(new StrObj(out));
+                }
+                if (c == '{') {
+                    pos++;
+                    auto* d = new DictObj();
+                    skipWs();
+                    if (pos < s.size() && s[pos] == '}') { pos++; return Value(d); }
+                    while (true) {
+                        Value k = parseValue();
+                        skipWs();
+                        if (pos >= s.size() || s[pos] != ':') throw RuntimeError("JSON 期望 ':'");
+                        pos++;
+                        Value v = parseValue();
+                        d->set(k, v);
+                        skipWs();
+                        if (pos < s.size() && s[pos] == ',') { pos++; continue; }
+                        if (pos < s.size() && s[pos] == '}') { pos++; break; }
+                        throw RuntimeError("JSON 期望 ',' 或 '}'");
+                    }
+                    return Value(d);
+                }
+                if (c == '[') {
+                    pos++;
+                    auto* l = new ListObj();
+                    skipWs();
+                    if (pos < s.size() && s[pos] == ']') { pos++; return Value(l); }
+                    while (true) {
+                        l->items.push_back(parseValue());
+                        skipWs();
+                        if (pos < s.size() && s[pos] == ',') { pos++; continue; }
+                        if (pos < s.size() && s[pos] == ']') { pos++; break; }
+                        throw RuntimeError("JSON 期望 ',' 或 ']'");
+                    }
+                    return Value(l);
+                }
+                if (s.compare(pos, 4, "true") == 0) { pos += 4; return Value(true); }
+                if (s.compare(pos, 5, "false") == 0) { pos += 5; return Value(false); }
+                if (s.compare(pos, 4, "null") == 0) { pos += 4; return Value(); }
+                // 数字
+                size_t start = pos;
+                if (pos < s.size() && (s[pos] == '-' || s[pos] == '+')) pos++;
+                bool isFloat = false;
+                while (pos < s.size() && (isdigit((unsigned char)s[pos]) || s[pos] == '.' ||
+                                          s[pos] == 'e' || s[pos] == 'E' ||
+                                          s[pos] == '-' || s[pos] == '+')) {
+                    if (s[pos] == '.' || s[pos] == 'e' || s[pos] == 'E') isFloat = true;
+                    pos++;
+                }
+                if (pos == start) { (void)vm2; throw RuntimeError("JSON 解析错误"); }
+                std::string num = s.substr(start, pos - start);
+                if (isFloat) return Value(strtod(num.c_str(), nullptr));
+                return Value((int64_t)strtoll(num.c_str(), nullptr, 10));
+            };
+            return parseValue();
+        });
+        return m;
+    }
+    if (name == "time") {
+        auto* m = new ModuleObj("time");
+        vm.registerBuiltinInModule(m, "time", [](VM&, CallArgs&) -> Value {
+            auto now = std::chrono::system_clock::now();
+            auto d = now.time_since_epoch();
+            return Value((double)std::chrono::duration_cast<std::chrono::milliseconds>(d).count() / 1000.0);
+        });
+        vm.registerBuiltinInModule(m, "sleep", [](VM&, CallArgs& a) -> Value {
+            double sec = a.pos.empty() ? 0 : toD(a.pos[0]);
+            std::this_thread::sleep_for(std::chrono::duration<double>(sec));
+            return Value();
+        });
+        vm.registerBuiltinInModule(m, "perf_counter", [](VM&, CallArgs&) -> Value {
+            auto now = std::chrono::steady_clock::now();
+            return Value((double)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             now.time_since_epoch()).count() / 1e9);
+        });
+        return m;
+    }
+    if (name == "random") {
+        auto* m = new ModuleObj("random");
+        static std::mt19937 rng((unsigned)time(nullptr));
+        vm.registerBuiltinInModule(m, "random", [](VM&, CallArgs&) -> Value {
+            static std::uniform_real_distribution<double> d(0.0, 1.0);
+            return Value(d(rng));
+        });
+        vm.registerBuiltinInModule(m, "randint", [](VM&, CallArgs& a) -> Value {
+            int64_t lo = a.pos[0].u.i, hi = a.pos[1].u.i;
+            std::uniform_int_distribution<int64_t> d(lo, hi);
+            return Value(d(rng));
+        });
+        vm.registerBuiltinInModule(m, "choice", [](VM& vm2, CallArgs& a) -> Value {
+            Value seq = a.pos[0];
+            std::vector<Value> items;
+            if (seq.isObj() && seq.u.obj->type == ObjType::List)
+                items = seq.as<ListObj>()->items;
+            else {
+                Value it = makeIterator(vm2, seq);
+                Value v;
+                bool has = false;
+                while (iterNext(vm2, it, v, has)) items.push_back(v);
+            }
+            if (items.empty()) throw RuntimeError("choice() 空序列");
+            std::uniform_int_distribution<size_t> d(0, items.size() - 1);
+            return items[d(rng)];
+        });
+        vm.registerBuiltinInModule(m, "seed", [](VM&, CallArgs& a) -> Value {
+            if (!a.pos.empty()) rng.seed((unsigned)a.pos[0].u.i);
+            return Value();
+        });
+        return m;
+    }
+    // ---- re 模块 ----
+    if (name == "re") {
+        auto* m = new ModuleObj("re");
+        auto compileFn = [](VM&, CallArgs& a) -> Value {
+            std::string pat = strValue(a.pos[0]);
+            auto* p = new PatternObj();
+            p->pattern = pat;
+            try {
+                p->regex = new std::regex(pat);
+            } catch (std::regex_error& e) {
+                throw RuntimeError(strfmt("re.error: 无效的正则 '", pat, "': ", e.what()));
+            }
+            return Value(p);
+        };
+        setMod(m, "compile", vm.makeNative("compile", compileFn));
+
+        // 内部：编译（若给字符串则临时编译）
+        auto ensurePattern = [](VM&, const Value& v) -> PatternObj* {
+            if (v.isObj() && v.u.obj->type == ObjType::Pattern) return v.as<PatternObj>();
+            auto* p = new PatternObj();
+            p->pattern = strValue(v);
+            try {
+                p->regex = new std::regex(p->pattern);
+            } catch (std::regex_error& e) {
+                throw RuntimeError(strfmt("re.error: ", e.what()));
+            }
+            return p;
+        };
+        auto toMatchObj = [](PatternObj* p, const std::string& subj, std::smatch* sm) -> Value {
+            auto* m2 = new RegexMatchObj();
+            m2->smatch = sm;
+            m2->subject = subj;
+            m2->pattern = p;
+            return Value(m2);
+        };
+
+        vm.registerBuiltinInModule(m, "match", [ensurePattern](VM&, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+            return makeRegexMatch(p, strValue(a.pos[1]), 1);
+        });
+        vm.registerBuiltinInModule(m, "search", [ensurePattern](VM&, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+            return makeRegexMatch(p, strValue(a.pos[1]), 0);
+        });
+        vm.registerBuiltinInModule(m, "fullmatch", [ensurePattern](VM&, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+            return makeRegexMatch(p, strValue(a.pos[1]), 2);
+        });
+        vm.registerBuiltinInModule(m, "findall", [ensurePattern](VM&, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+            std::string subj = strValue(a.pos[1]);
+            auto* r = new ListObj();
+            auto* re = static_cast<std::regex*>(p->regex);
+            auto begin = std::sregex_iterator(subj.begin(), subj.end(), *re);
+            auto end = std::sregex_iterator();
+            for (auto it = begin; it != end; ++it) {
+                const std::smatch& sm = *it;
+                if (sm.size() == 2) {
+                    r->items.push_back(Value(new StrObj(sm[1].str())));
+                } else if (sm.size() > 1) {
+                    auto* t = new TupleObj();
+                    for (size_t i = 1; i < sm.size(); i++)
+                        t->items.push_back(Value(new StrObj(sm[i].str())));
+                    r->items.push_back(Value(t));
+                } else {
+                    r->items.push_back(Value(new StrObj(sm[0].str())));
+                }
+            }
+            return Value(r);
+        });
+        vm.registerBuiltinInModule(m, "finditer", [ensurePattern](VM&, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+            std::string subj = strValue(a.pos[1]);
+            auto* r = new ListObj();
+            auto* re = static_cast<std::regex*>(p->regex);
+            for (auto it = std::sregex_iterator(subj.begin(), subj.end(), *re);
+                 it != std::sregex_iterator(); ++it) {
+                size_t off = (size_t)it->position(0);
+                auto* m2 = new RegexMatchObj();
+                m2->subject = subj;   // 各自独立副本
+                m2->pattern = p;
+                p->incref();
+                auto* sm = new std::smatch();
+                std::regex_search(m2->subject.cbegin() + (ptrdiff_t)off, m2->subject.cend(),
+                                  *sm, *re, std::regex_constants::match_continuous);
+                m2->smatch = sm;
+                r->items.push_back(Value(m2));
+            }
+            return Value(r);
+        });
+        vm.registerBuiltinInModule(m, "sub", [ensurePattern](VM&, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+            std::string repl = strValue(a.pos[1]);
+            std::string subj = strValue(a.pos[2]);
+            // 替换中 \1 组引用（简化：$1 或 \1）
+            std::string result;
+            auto begin = std::sregex_iterator(subj.begin(), subj.end(),
+                                              *static_cast<std::regex*>(p->regex));
+            auto end = std::sregex_iterator();
+            size_t last = 0;
+            for (auto it = begin; it != end; ++it) {
+                const std::smatch& sm = *it;
+                result += subj.substr(last, sm.position(0) - last);
+                // 展开替换模板
+                std::string r;
+                for (size_t i = 0; i < repl.size(); i++) {
+                    if (repl[i] == '\\' && i + 1 < repl.size() && isdigit((unsigned char)repl[i + 1])) {
+                        int g = repl[i + 1] - '0';
+                        if (g < (int)sm.size()) r += sm[g].str();
+                        i++;
+                    } else if (repl[i] == '$' && i + 1 < repl.size() &&
+                               isdigit((unsigned char)repl[i + 1])) {
+                        int g = repl[i + 1] - '0';
+                        if (g < (int)sm.size()) r += sm[g].str();
+                        i++;
+                    } else r += repl[i];
+                }
+                result += r;
+                last = sm.position(0) + sm.length(0);
+            }
+            result += subj.substr(last);
+            return Value(new StrObj(result));
+        });
+        vm.registerBuiltinInModule(m, "split", [ensurePattern](VM&, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+            std::string subj = strValue(a.pos[1]);
+            auto* r = new ListObj();
+            auto begin = std::sregex_token_iterator(subj.begin(), subj.end(),
+                                                     *static_cast<std::regex*>(p->regex), -1);
+            auto end = std::sregex_token_iterator();
+            for (auto it = begin; it != end; ++it)
+                r->items.push_back(Value(new StrObj(it->str())));
+            return Value(r);
+        });
+        setMod(m, "DOTALL", Value((int64_t)1));
+        setMod(m, "IGNORECASE", Value((int64_t)2));
+        setMod(m, "MULTILINE", Value((int64_t)4));
+        return m;
+    }
+
+    // ---- argparse 模块 ----
+    if (name == "argparse") {
+        auto* m = new ModuleObj("argparse");
+        vm.registerBuiltinInModule(m, "ArgumentParser", [](VM&, CallArgs& a) -> Value {
+            auto* p = new ArgParserObj();
+            for (auto& [k, v] : a.kw) {
+                if (k == "prog") p->prog = strValue(v);
+                else if (k == "description") p->description = strValue(v);
+            }
+            if (!a.pos.empty()) p->prog = strValue(a.pos[0]);
+            return Value(p);
+        });
+        // parser 方法（通过实例方法表——ArgParserObj 需要方法表）
+        // 在 obj.cpp methodsForType 中注册（parserMethods）
+        return m;
+    }
+
+    // ---- ast 模块 ----
+    if (name == "ast") {
+        auto* m = new ModuleObj("ast");
+        vm.registerBuiltinInModule(m, "parse", [](VM&, CallArgs& a) -> Value {
+            std::string src = strValue(a.pos[0]);
+            std::string fn = a.pos.size() >= 2 ? strValue(a.pos[1]) : "<string>";
+            try {
+                Lexer lx(src, fn);
+                Parser p(lx.tokenize(), fn);
+                ast::Module* mod = p.parseModule();
+                auto* node = new AstNodeObj();
+                node->node = mod;
+                node->typeName = "Module";
+                // 保活 arena：把 arena 转为 shared_ptr
+                auto arena = std::make_shared<std::vector<std::unique_ptr<ast::AST>>>(p.takeArena());
+                node->arena = arena;
+                return Value(node);
+            } catch (XError& e) {
+                throw RuntimeError(strfmt("SyntaxError: ", e.what()));
+            }
+        });
+        vm.registerBuiltinInModule(m, "dump", [](VM&, CallArgs& a) -> Value {
+            Value node = a.pos[0];
+            if (!node.isObj() || node.u.obj->type != ObjType::AstNode)
+                throw RuntimeError("ast.dump() 需要 AST 节点");
+            auto* n = node.as<AstNodeObj>();
+            auto* astNode = static_cast<ast::AST*>(n->node);
+            return Value(new StrObj(astNode->dump()));
+        });
+        vm.registerBuiltinInModule(m, "walk", [](VM&, CallArgs& a) -> Value {
+            Value node = a.pos[0];
+            if (!node.isObj() || node.u.obj->type != ObjType::AstNode)
+                throw RuntimeError("ast.walk() 需要 AST 节点");
+            auto* n = node.as<AstNodeObj>();
+            auto* astNode = static_cast<ast::AST*>(n->node);
+            auto* r = new ListObj();
+            // 深度优先（含自身）
+            std::function<void(ast::AST*)> rec = [&](ast::AST* x) {
+                if (!x) return;
+                auto* o = new AstNodeObj();
+                o->node = x;
+                o->typeName = x->clsName();
+                o->arena = n->arena;   // 共享 arena 保活
+                r->items.push_back(Value(o));
+                for (auto* c : x->children()) rec(c);
+            };
+            rec(astNode);
+            return Value(r);
+        });
+        vm.registerBuiltinInModule(m, "literal_eval", [](VM&, CallArgs& a) -> Value {
+            // 简化：仅支持字面量表达式
+            std::string src = strValue(a.pos[0]);
+            try {
+                Lexer lx(src, "<literal>");
+                Parser p(lx.tokenize(), "<literal>");
+                auto* mod = p.parseModule();
+                ast::AST* e = nullptr;
+                if (mod->body.size() == 1) {
+                    if (auto* es = dynamic_cast<ast::ExprStmt*>(mod->body[0])) e = es->value;
+                }
+                if (!e) throw RuntimeError("literal_eval 只支持表达式");
+                // 仅常量
+                if (auto* c = dynamic_cast<ast::Constant*>(e)) {
+                    if (auto* s = std::get_if<std::string>(&c->value))
+                        return Value(new StrObj(*s));
+                    if (auto* i = std::get_if<int64_t>(&c->value)) return Value(*i);
+                    if (auto* d = std::get_if<double>(&c->value)) return Value(*d);
+                    if (auto* b = std::get_if<bool>(&c->value)) return Value(*b);
+                    return Value();
+                }
+                throw RuntimeError("literal_eval 只支持字面量");
+            } catch (XError& e2) {
+                throw RuntimeError(strfmt("SyntaxError: ", e2.what()));
+            }
+        });
+        // NodeVisitor 类（.x 可继承）
+        {
+            auto* visitorCls = new ClassObj();
+            visitorCls->name = "NodeVisitor";
+            visitorCls->isBuiltin = true;
+            auto* visitFn = new FuncObj();
+            visitFn->name = "visit";
+            visitFn->native = [](VM& v, CallArgs& a) -> Value {
+                Value self = a.pos[0];
+                Value node = a.pos.size() >= 2 ? a.pos[1] : Value();
+                if (!node.isObj() || node.u.obj->type != ObjType::AstNode)
+                    throw RuntimeError("visit() 需要 AST 节点");
+                std::string clsName = node.as<AstNodeObj>()->typeName;
+                std::string mname = "visit_" + clsName;
+                Value method;
+                if (loadAttr(v, self, mname, method)) {
+                    CallArgs ca;
+                    ca.pos.push_back(self);
+                    ca.pos.push_back(node);
+                    return v.callValue(method, ca);
+                }
+                // generic_visit
+                CallArgs ca;
+                ca.pos.push_back(self);
+                ca.pos.push_back(node);
+                Value generic;
+                if (loadAttr(v, self, "generic_visit", generic))
+                    return v.callValue(generic, ca);
+                return Value();
+            };
+            // generic_visit：遍历子节点
+            auto* genericFn = new FuncObj();
+            genericFn->name = "generic_visit";
+            genericFn->native = [](VM& v, CallArgs& a) -> Value {
+                Value self = a.pos[0];
+                Value node = a.pos.size() >= 2 ? a.pos[1] : Value();
+                if (node.isObj() && node.u.obj->type == ObjType::AstNode) {
+                    auto* n = node.as<AstNodeObj>();
+                    auto* astNode = static_cast<ast::AST*>(n->node);
+                    for (auto* c : astNode->children()) {
+                        auto* o = new AstNodeObj();
+                        o->node = c;
+                        o->typeName = c->clsName();
+                        o->arena = n->arena;
+                        CallArgs ca;
+                        ca.pos.push_back(self);
+                        ca.pos.push_back(Value(o));
+                        Value m;
+                        if (loadAttr(v, self, "visit", m)) v.callValue(m, ca);
+                    }
+                }
+                return Value();
+            };
+            visitorCls->methods["visit"] = Value(visitFn);
+            visitorCls->methods["generic_visit"] = Value(genericFn);
+            setMod(m, "NodeVisitor", Value(visitorCls));
+        }
+        // AST 基类（标记用）
+        {
+            auto* astBase = new ClassObj();
+            astBase->name = "AST";
+            astBase->isBuiltin = true;
+            setMod(m, "AST", Value(astBase));
+        }
+        // 全部节点类型名
+        auto* types = new ListObj();
+        for (auto& t : ast::allNodeTypes()) types->items.push_back(Value(new StrObj(t)));
+        setMod(m, "nodes", Value(types));
+        return m;
+    }
+
+    // ---- tokenize 模块 ----
+    if (name == "tokenize") {
+        auto* m = new ModuleObj("tokenize");
+        vm.registerBuiltinInModule(m, "tokenize", [](VM&, CallArgs& a) -> Value {
+            std::string src = strValue(a.pos[0]);
+            try {
+                Lexer lx(src, "<tokenize>");
+                auto toks = lx.tokenize();
+                auto* r = new ListObj();
+                for (auto& t : toks) {
+                    auto* o = new TokenObj();
+                    o->type = t.typeName();
+                    o->text = t.text;
+                    o->line = t.line;
+                    o->col = t.col;
+                    if (t.type == TokType::STRING) o->string = t.strVal;
+                    if (t.type == TokType::NUMBER) {
+                        o->isFloat = t.isFloat;
+                        o->intVal = t.intVal;
+                        o->floatVal = t.floatVal;
+                    }
+                    r->items.push_back(Value(o));
+                }
+                return Value(r);
+            } catch (XError& e) {
+                throw RuntimeError(strfmt("tokenize 错误: ", e.what()));
+            }
+        });
+        return m;
+    }
+
+    return nullptr;
+}
+
+} // namespace lax

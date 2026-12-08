@@ -1,0 +1,149 @@
+// compiler.h - x-lang 编译器：AST → 字节码 IR（作用域/闭包分析、import、优化）
+#pragma once
+#include "common.h"
+#include "ast.h"
+#include "parser.h"
+#include "ir.h"
+
+namespace lax {
+
+struct CompileOptions {
+    std::vector<std::string> searchDirs;     // import 文件模块查找目录
+    bool optimize = true;
+    bool foldConstants = true;
+    // 读取模块文件（默认用文件系统）
+    std::function<std::string(const std::string& path)> readFile;
+    // 模块源码缓存（path -> 已编译函数 idx），防循环 import
+    std::unordered_map<std::string, uint32_t> moduleCache;
+    // 模块名 -> 已注册
+    std::unordered_map<std::string, uint32_t> moduleNameCache;
+};
+
+// 内置模块名单（编译期与运行时共用）
+bool isBuiltinModuleName(const std::string& name);
+
+class Compiler {
+public:
+    explicit Compiler(CompileOptions opts = {});
+
+    // 编译源码字符串（独立程序）
+    IRProgram compileSource(const std::string& src, const std::string& sourceName);
+    // 编译文件
+    IRProgram compileFile(const std::string& path);
+
+private:
+    // ---------- 作用域 ----------
+    enum class VarKind { Local, Cell, Free, Global, Builtin };
+    struct VarInfo {
+        VarKind kind = VarKind::Local;
+        int index = -1;
+    };
+    struct Scope {
+        enum class Kind { Module, Function, Class } kind = Kind::Function;
+        Scope* parent = nullptr;            // 词法父作用域（方法跳过类）
+        std::unordered_map<std::string, VarInfo> vars;
+        std::unordered_set<std::string> reads;
+        std::unordered_set<std::string> globalDecl;
+        std::unordered_set<std::string> nonlocalDecl;
+        std::vector<std::string> cellvars;  // 本作用域定义的 cell
+        std::vector<std::string> freevars;  // 继承的自由变量
+        std::vector<std::string> params;
+        int n_slots = 0;                    // local slot 分配计数（含参数）
+        bool isGenerator = false;
+
+        int allocSlot() { return n_slots++; }
+    };
+
+    // 函数上下文（AST 嵌套 ↔ 作用域嵌套）
+    struct FnCtx {
+        ast::AST* node = nullptr;           // Module / FunctionDef / Lambda / ClassDef
+        Scope* scope = nullptr;
+        FnCtx* parent = nullptr;
+        FnCtx* parentScopeCtx = nullptr;    // 作用域级父（方法跳过类体）
+        bool isModule = false, isClassBody = false, isGenerator = false;
+        std::vector<FnCtx*> children;
+        uint32_t irIdx = 0;                 // IRFunc 索引
+        uint32_t classIdx = UINT32_MAX;     // ClassDef → IRClass 索引
+        std::string name;
+        int line = 0;
+    };
+
+    // ---------- 代码生成状态 ----------
+    struct LoopCtx {
+        std::vector<size_t> breakJumps;
+        std::vector<size_t> continueJumps;
+        size_t continueTarget = 0;
+    };
+
+    struct Gen {
+        FnCtx* ctx = nullptr;
+        Scope* scope = nullptr;
+        std::vector<uint8_t> code;
+        std::vector<std::pair<size_t, size_t>> patches;  // 操作数位置 -> 目标位置
+        std::vector<LoopCtx*> loops;
+        int nTemps = 0;                       // 隐藏临时 slot 计数
+        int lastLine = 0;                     // 行号表记录
+        std::vector<std::pair<uint32_t, uint32_t>> lineTable;
+    };
+
+    // ---------- 成员 ----------
+    CompileOptions opts;
+    IRProgram prog;
+    std::string curFile;                      // 当前编译文件（import 相对路径）
+    FnCtx* rootCtx = nullptr;
+
+    // 构建
+    FnCtx* buildCtxTree(ast::Module* mod);
+    void collectScopes(ast::AST* node, FnCtx* ctx);
+    void resolveScope(FnCtx* ctx);
+    void resolveInScope(Scope* s);
+
+    // 代码生成
+    void assignIRIndices(FnCtx* ctx);
+    void genFunction(FnCtx* ctx);
+    void genStmt(ast::AST* node, Gen& g);
+    void genExpr(ast::AST* node, Gen& g, bool needValue);
+    void genIndexValue(ast::AST* index, Gen& g);   // 下标/切片值（Slice → BUILD_SLICE）
+    // 模式匹配：subject 通过 loader 压栈；fails 收集失败跳转的操作数位置
+    using SubjectLoader = std::function<void(Gen&)>;
+    void genPatternTest(ast::AST* pattern, Gen& g, std::vector<size_t>& fails, const SubjectLoader& load);
+    void genPatternBind(ast::AST* pattern, Gen& g, const SubjectLoader& load);
+    bool constFoldExpr(ast::AST* node, ast::FieldValue& out);
+
+    // 工具
+    FnCtx* findCtxFor(FnCtx* from, ast::AST* node);
+    void emit(Gen& g, uint8_t op);
+    void emitU8(Gen& g, uint8_t v);
+    void emitU16(Gen& g, uint16_t v);
+    void emitU32(Gen& g, uint32_t v);
+    void emitI32(Gen& g, int32_t v);
+    size_t emitJump(Gen& g, uint8_t op);      // 返回操作数位置
+    void patchTo(Gen& g, size_t operandPos, size_t target);
+    void emitConst(Gen& g, const ast::FieldValue& v);
+    void emitLoadName(Gen& g, const std::string& name, int line);
+    void emitStoreName(Gen& g, const std::string& name, int line);
+    void bindTargetStore(ast::AST* target, Gen& g);
+    void storeNameInScope(Scope* s, const std::string& name, Gen& g, int line);
+    VarInfo lookupName(Scope* s, const std::string& name, int line, bool forStore);
+
+    uint32_t addStrConst(const std::string& s);
+    uint32_t registerModule(const std::string& modName, const std::string& fromFile);
+    uint32_t compileModuleSource(const std::string& src, const std::string& name);
+    void optimize();
+    IRFunc& funcAt(uint32_t idx) { return prog.funcs[idx]; }
+    // import 预处理结果（AST 节点 → 模块表索引），代码生成期间使用
+    std::unordered_map<ast::AST*, uint32_t> importMapStorage;
+    std::unordered_map<ast::AST*, uint32_t>* pendingImportMap = nullptr;
+
+    [[noreturn]] void err(const std::string& msg, int line = 0) {
+        throw XError(strfmt(curFile, line > 0 ? strfmt(":", line) : std::string(""), ": ", msg),
+                     curFile, line, 0);
+    }
+
+    friend class ScopeBuilder;
+};
+
+// 类型注解 → 可读字符串（如 List[int]）
+std::string typeReprStr(ast::AST* n);
+
+} // namespace lax

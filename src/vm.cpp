@@ -1,0 +1,1130 @@
+// vm.cpp - x-lang 虚拟机实现（栈式解释器）
+#include "vm.h"
+#include "compiler.h"
+#include <cmath>
+
+namespace lax {
+
+// builtins.cpp 提供
+void registerBuiltins(VM& vm);
+ModuleObj* createBuiltinModule(VM& vm, const std::string& name);
+
+// YIELD 返回的值（跨 execute 边界传递）
+thread_local Value g_yieldedValue;
+
+VM::VM() {
+    registerBuiltins(*this);
+    jit = std::make_unique<JitEngine>();
+}
+VM::~VM() {
+    for (auto* r : jitRegions) {
+        // 由 JIT 模块释放（munmap）
+        (void)r;
+    }
+}
+
+void VM::registerBuiltin(const std::string& name, NativeFunction fn) {
+    auto* f = new FuncObj();
+    f->name = name;
+    f->native = std::move(fn);
+    builtins[name] = Value(f);
+}
+Value VM::makeNative(const std::string& name, NativeFunction fn) {
+    auto* f = new FuncObj();
+    f->name = name;
+    f->native = std::move(fn);
+    return Value(f);
+}
+void VM::registerBuiltinInModule(ModuleObj* m, const std::string& name, NativeFunction fn) {
+    m->attrs[name] = makeNative(name, std::move(fn));
+}
+bool VM::findBuiltin(const std::string& name, Value& out) {
+    auto it = builtins.find(name);
+    if (it == builtins.end()) return false;
+    out = it->second;
+    return true;
+}
+
+// ---------------------------------------------------------------- 错误
+void VM::runtimeError(const std::string& msg) {
+    throw RuntimeError(msg);
+}
+
+std::string VM::backtrace() {
+    std::string out;
+    for (auto it = callStack.rbegin(); it != callStack.rend(); ++it) {
+        Frame* f = *it;
+        if (!f || !f->fn) continue;
+        std::string fnName = f->fn->name.empty() ? "<module>" : f->fn->name;
+        // 用行号表定位当前指令行
+        int lineNo = f->fn->line;
+        if (!f->fn->lineTable.empty()) {
+            uint32_t best = 0;
+            for (auto& [off, ln] : f->fn->lineTable) {
+                if (off < f->ip) best = ln;
+                else break;
+            }
+            if (best) lineNo = (int)best;
+        }
+        out += strfmt("  File \"", prog ? prog->source_name : "?",
+                      "\", line ", std::to_string(lineNo),
+                      ", in ", fnName, "\n");
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- 闭包 cells 收集
+static std::vector<Value> collectCells(Frame& frame, const std::vector<uint32_t>& freeNames,
+                                       const IRProgram& prog) {
+    std::vector<Value> cells;
+    for (uint32_t nameIdx : freeNames) {
+        const std::string& name = prog.names[nameIdx];
+        bool found = false;
+        // 当前函数定义的 cell
+        const auto& fn = *frame.fn;
+        for (size_t i = 0; i < fn.cell_names.size(); i++) {
+            if (prog.names[fn.cell_names[i]] == name) {
+                cells.push_back(frame.cells[i]);
+                found = true;
+                break;
+            }
+        }
+        if (found) continue;
+        // 继承的自由变量
+        for (size_t i = 0; i < fn.free_names.size(); i++) {
+            if (prog.names[fn.free_names[i]] == name) {
+                cells.push_back(frame.derefs[i]);
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            throw RuntimeError(strfmt("闭包变量 '", name, "' 绑定失败"));
+    }
+    return cells;
+}
+
+// ---------------------------------------------------------------- 主循环
+Value VM::execute(Frame& frame) {
+    const IRFunc& fn = *frame.fn;
+    const auto& code = fn.code;
+    const auto& consts = prog->consts;
+    const auto& names = prog->names;
+    auto& stack = frame.stack;
+    callStack.push_back(&frame);
+
+    auto pop = [&]() -> Value {
+        if (stack.empty()) throw RuntimeError("内部错误：栈下溢");
+        Value v = std::move(stack.back());
+        stack.pop_back();
+        return v;
+    };
+    auto push = [&](const Value& v) { stack.push_back(v); };
+
+    try {
+        while (true) {
+            if (frame.ip >= code.size()) {
+                // 隐式返回 None
+                callStack.pop_back();
+                return Value();
+            }
+            uint8_t op = code[frame.ip++];
+            switch (op) {
+                case OP_NOP: break;
+                case OP_POP: {
+                    if (stack.empty()) throw RuntimeError("内部错误：栈下溢");
+                    stack.pop_back();
+                    break;
+                }
+                case OP_DUP: {
+                    if (stack.empty()) throw RuntimeError("内部错误：栈下溢");
+                    stack.push_back(stack.back());
+                    break;
+                }
+                case OP_DUP2: {
+                    if (stack.size() < 2) throw RuntimeError("内部错误：栈下溢");
+                    stack.push_back(stack[stack.size() - 2]);
+                    stack.push_back(stack[stack.size() - 2]);
+                    break;
+                }
+                case OP_PUSH_CONST: {
+                    uint32_t idx = frame.rdU32();
+                    const auto& c = consts[idx];
+                    switch (c.type) {
+                        case KC_NONE: push(Value()); break;
+                        case KC_BOOL: push(Value(c.b)); break;
+                        case KC_INT: push(Value(c.i)); break;
+                        case KC_FLOAT: push(Value(c.d)); break;
+                        case KC_STR: push(Value(new StrObj(c.s))); break;
+                    }
+                    break;
+                }
+                case OP_LOAD_LOCAL: {
+                    uint16_t i = frame.rdU16();
+                    if (i >= frame.locals.size()) frame.locals.resize(i + 1);
+                    push(frame.locals[i]);
+                    break;
+                }
+                case OP_STORE_LOCAL: {
+                    uint16_t i = frame.rdU16();
+                    if (i >= frame.locals.size()) frame.locals.resize(i + 1);
+                    frame.locals[i] = pop();
+                    break;
+                }
+                case OP_LOAD_CELL: {
+                    uint16_t i = frame.rdU16();
+                    if (i >= frame.cells.size()) throw RuntimeError("内部错误：cell 越界");
+                    push(frame.cells[i].isObj() ? frame.cells[i].as<CellObj>()->v : frame.cells[i]);
+                    break;
+                }
+                case OP_STORE_CELL: {
+                    uint16_t i = frame.rdU16();
+                    if (i >= frame.cells.size()) throw RuntimeError("内部错误：cell 越界");
+                    if (frame.cells[i].isObj() && frame.cells[i].u.obj->type == ObjType::Cell)
+                        frame.cells[i].as<CellObj>()->v = pop();
+                    else
+                        frame.cells[i] = pop();
+                    break;
+                }
+                case OP_LOAD_DEREF: {
+                    uint16_t i = frame.rdU16();
+                    if (i >= frame.derefs.size()) throw RuntimeError("内部错误：自由变量越界");
+                    push(frame.derefs[i].isObj() && frame.derefs[i].u.obj->type == ObjType::Cell
+                             ? frame.derefs[i].as<CellObj>()->v
+                             : frame.derefs[i]);
+                    break;
+                }
+                case OP_STORE_DEREF: {
+                    uint16_t i = frame.rdU16();
+                    if (i >= frame.derefs.size()) throw RuntimeError("内部错误：自由变量越界");
+                    if (frame.derefs[i].isObj() && frame.derefs[i].u.obj->type == ObjType::Cell)
+                        frame.derefs[i].as<CellObj>()->v = pop();
+                    else
+                        frame.derefs[i] = pop();
+                    break;
+                }
+                case OP_LOAD_GLOBAL: {
+                    uint32_t ni = frame.rdU32();
+                    const std::string& name = names[ni];
+                    Value out;
+                    if (frame.module) {
+                        auto it = frame.module->attrs.find(name);
+                        if (it != frame.module->attrs.end()) { out = it->second; push(out); break; }
+                    }
+                    if (findBuiltin(name, out)) { push(out); break; }
+                    throw RuntimeError(strfmt("NameError: 名 '", name, "' 未定义"));
+                }
+                case OP_STORE_GLOBAL: {
+                    uint32_t ni = frame.rdU32();
+                    if (!frame.module) throw RuntimeError("内部错误：无模块上下文");
+                    frame.module->attrs[names[ni]] = pop();
+                    break;
+                }
+                case OP_LOAD_ATTR: {
+                    uint32_t ni = frame.rdU32();
+                    Value obj = pop();
+                    Value out;
+                    if (!loadAttr(*this, obj, names[ni], out)) {
+                        // __getattr__ fallback：实例的自定义类可定义 __getattr__
+                        if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
+                            auto* inst = obj.as<InstanceObj>();
+                            if (inst->cls) {
+                                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                                    auto it = c->methods.find("__getattr__");
+                                    if (it != c->methods.end()) {
+                                        BoundMethodObj* bm = new BoundMethodObj();
+                                        bm->self = obj;
+                                        bm->func = it->second;
+                                        Value bmv(bm);
+                                        CallArgs ca;
+                                        ca.pos.push_back(Value(makeStr(names[ni])));
+                                        out = callValue(bmv, ca);
+                                        return true;
+                                    }
+                                    for (auto* b : c->bases) if (find(b)) return true;
+                                    return false;
+                                };
+                                if (inst->cls && find(inst->cls)) { push(out); break; }
+                            }
+                        }
+                        throw RuntimeError(strfmt("AttributeError: '", typeNameOf(obj),
+                                                  "' 没有属性 '", names[ni], "'"));
+                    }
+                    push(out);
+                    break;
+                }
+                case OP_STORE_ATTR: {
+                    uint32_t ni = frame.rdU32();
+                    Value v = pop();
+                    Value obj = pop();
+                    storeAttr(*this, obj, names[ni], v);
+                    break;
+                }
+                case OP_LOAD_METHOD: {
+                    uint32_t ni = frame.rdU32();
+                    Value obj = pop();
+                    Value out;
+                    if (loadAttr(*this, obj, names[ni], out)) {
+                        if (out.isObj() && out.u.obj->type == ObjType::BoundMethod) {
+                            auto* bm = out.as<BoundMethodObj>();
+                            push(bm->func);
+                            push(bm->self);
+                        } else if (out.isObj() && out.u.obj->type == ObjType::Func &&
+                                   out.as<FuncObj>()->fn == nullptr) {
+                            // native 方法（self 已闭包捕获）→ 标记无 self
+                            push(out);
+                            push(Value());
+                        } else {
+                            // 普通属性值
+                            push(out);
+                            push(Value());
+                        }
+                    } else {
+                        throw RuntimeError(strfmt("AttributeError: '", typeNameOf(obj),
+                                                  "' 没有属性 '", names[ni], "'"));
+                    }
+                    break;
+                }
+                case OP_LOAD_INDEX: {
+                    Value idx = pop();
+                    Value container = pop();
+                    Value out;
+                    getIndex(*this, container, idx, out);
+                    push(out);
+                    break;
+                }
+                case OP_STORE_INDEX: {
+                    Value v = pop();
+                    Value idx = pop();
+                    Value container = pop();
+                    setIndex(*this, container, idx, v);
+                    break;
+                }
+                case OP_CALL: case OP_CALL_METHOD: case OP_CALL_EXPAND: {
+                    uint16_t npos = frame.rdU16();
+                    uint16_t nkw = frame.rdU16();
+                    std::vector<uint32_t> kwIdx(nkw);
+                    for (uint16_t i = 0; i < nkw; i++) kwIdx[i] = frame.rdU32();
+
+                    // CALL:        [func, pos..., kw...]
+                    // CALL_METHOD: [func, self, pos..., kw...]
+                    // CALL_EXPAND: [func, fixed..., iterable, kw...]
+                    size_t n = stack.size();
+                    size_t extra = (op == OP_CALL_METHOD) ? 2 : ((op == OP_CALL_EXPAND) ? 2 : 1);
+                    size_t need = (size_t)npos + nkw + extra;
+                    if (n < need) throw RuntimeError("内部错误：栈下溢");
+                    size_t funcIdx = n - need;
+                    Value callable = std::move(stack[funcIdx]);
+                    Value selfMarker;
+                    if (op == OP_CALL_METHOD) selfMarker = std::move(stack[funcIdx + 1]);
+                    size_t posBase = funcIdx + ((op == OP_CALL_METHOD) ? 2 : 1);
+                    CallArgs args;
+                    for (uint16_t i = 0; i < npos; i++)
+                        args.pos.push_back(std::move(stack[posBase + i]));
+                    if (op == OP_CALL_EXPAND) {
+                        // 展开 iterable 为位置参数
+                        Value iterable = std::move(stack[posBase + npos]);
+                        Value it = makeIterator(*this, iterable);
+                        Value item;
+                        bool has = false;
+                        while (iterNext(*this, it, item, has)) args.pos.push_back(item);
+                    }
+                    for (uint16_t i = 0; i < nkw; i++)
+                        args.kw.emplace_back(names[kwIdx[i]], std::move(stack[n - nkw + i]));
+                    stack.resize(funcIdx);
+                    if (op == OP_CALL_METHOD && !selfMarker.isNone())
+                        args.pos.insert(args.pos.begin(), selfMarker);
+                    Value result = callValue(callable, args);
+                    push(result);
+                    break;
+                }
+                case OP_MAKE_FUNCTION: {
+                    uint32_t fidx = frame.rdU32();
+                    uint16_t nDefaults = frame.rdU16();
+                    uint16_t nFree = frame.rdU16();
+                    std::vector<uint32_t> freeIdx(nFree);
+                    for (uint16_t i = 0; i < nFree; i++) freeIdx[i] = frame.rdU32();
+
+                    auto* f = new FuncObj();
+                    f->fn = &prog->funcs[fidx];
+                    f->name = f->fn->name;
+                    f->module = frame.module;
+                    // 默认值（栈上，最后一个在顶）
+                    std::vector<Value> defs(nDefaults);
+                    for (int i = nDefaults - 1; i >= 0; i--) defs[i] = pop();
+                    f->defaults = std::move(defs);
+                    f->cells = collectCells(frame, freeIdx, *prog);
+                    // 反射元数据
+                    for (size_t i = 0; i < f->fn->local_names.size() && i < f->fn->n_params; i++) {
+                        uint32_t ni = f->fn->local_names[i];
+                        f->paramNames.push_back(ni == UINT32_MAX ? "" : names[ni]);
+                        uint32_t ai = i < f->fn->param_anno_idx.size() ? f->fn->param_anno_idx[i]
+                                                                        : UINT32_MAX;
+                        f->paramAnnos.push_back(ai == UINT32_MAX ? "" : consts[ai].s);
+                    }
+                    if (f->fn->return_anno_idx != UINT32_MAX)
+                        f->returnAnno = consts[f->fn->return_anno_idx].s;
+                    if (f->fn->doc_idx != UINT32_MAX)
+                        f->doc = consts[f->fn->doc_idx].s;
+                    f->typeParams = f->fn->type_params;
+                    push(Value(f));
+                    break;
+                }
+                case OP_MAKE_CLASS: case OP_MAKE_INTERFACE: {
+                    uint32_t cidx = frame.rdU32();
+                    uint16_t nBases = 0, nFree = 0;
+                    if (op == OP_MAKE_CLASS) {
+                        nBases = frame.rdU16();
+                        nFree = frame.rdU16();
+                    } else {
+                        nFree = frame.rdU16();
+                    }
+                    std::vector<uint32_t> freeIdx(nFree);
+                    for (uint16_t i = 0; i < nFree; i++) freeIdx[i] = frame.rdU32();
+
+                    const auto& ic = prog->classes[cidx];
+                    std::vector<Value> bases(nBases);
+                    for (int i = nBases - 1; i >= 0; i--) bases[i] = pop();
+
+                    auto* cls = new ClassObj();
+                    cls->name = ic.name;
+                    cls->isInterface = (ic.flags & CF_INTERFACE) != 0;
+                    cls->isEnum = (ic.flags & CF_ENUM) != 0;
+                    if (ic.doc_idx != UINT32_MAX) cls->doc = consts[ic.doc_idx].s;
+                    for (auto& in : ic.varAnnots) {
+                        cls->varAnnotsKeys.push_back(names[in.first]);
+                        cls->varAnnotsVals.push_back(consts[in.second].s);
+                    }
+                    std::vector<Value> cells = collectCells(frame, freeIdx, *prog);
+
+                    // 执行类体函数，收集命名空间
+                    const IRFunc& bodyFn = prog->funcs[ic.body_func];
+                    Frame bodyFrame;
+                    bodyFrame.fn = &bodyFn;
+                    bodyFrame.module = frame.module;
+                    bodyFrame.locals.resize(bodyFn.n_locals);
+                    bodyFrame.cells.resize(bodyFn.n_cells);
+                    for (size_t i = 0; i < bodyFn.n_cells; i++) bodyFrame.cells[i] = Value(new CellObj());
+                    bodyFrame.derefs = cells;
+                    execute(bodyFrame);
+                    // slot → 名字 → 类成员
+                    for (size_t i = 0; i < bodyFrame.locals.size(); i++) {
+                        uint32_t ni = i < bodyFn.local_names.size() ? bodyFn.local_names[i]
+                                                                    : UINT32_MAX;
+                        if (ni == UINT32_MAX) continue;
+                        const std::string& nm = names[ni];
+                        Value v = bodyFrame.locals[i];
+                        if (v.isObj() && v.u.obj->type == ObjType::Func)
+                            cls->methods[nm] = v;
+                        else
+                            cls->attrs[nm] = v;
+                    }
+                    // 基类
+                    for (auto& b : bases) {
+                        if (b.isObj() && b.u.obj->type == ObjType::Class) {
+                            auto* bc = b.as<ClassObj>();
+                            cls->bases.push_back(bc);
+                            if (bc->isInterface) cls->interfaces.push_back(bc->name);
+                        }
+                    }
+                    push(Value(cls));
+                    break;
+                }
+                case OP_BUILD_LIST: {
+                    uint16_t n = frame.rdU16();
+                    auto* l = new ListObj();
+                    l->items.resize(n);
+                    for (int i = n - 1; i >= 0; i--) l->items[i] = pop();
+                    push(Value(l));
+                    break;
+                }
+                case OP_BUILD_TUPLE: {
+                    uint16_t n = frame.rdU16();
+                    auto* t = new TupleObj();
+                    t->items.resize(n);
+                    for (int i = n - 1; i >= 0; i--) t->items[i] = pop();
+                    push(Value(t));
+                    break;
+                }
+                case OP_BUILD_SET: {
+                    uint16_t n = frame.rdU16();
+                    auto* s = new SetObj();
+                    std::vector<Value> tmp(n);
+                    for (int i = n - 1; i >= 0; i--) tmp[i] = pop();
+                    for (auto& v : tmp) s->add(v);
+                    push(Value(s));
+                    break;
+                }
+                case OP_BUILD_DICT: {
+                    uint16_t n = frame.rdU16();
+                    auto* d = new DictObj();
+                    std::vector<Value> tmp(n * 2);
+                    for (int i = n * 2 - 1; i >= 0; i--) tmp[i] = pop();
+                    for (uint16_t i = 0; i < n; i++) d->set(tmp[i * 2], tmp[i * 2 + 1]);
+                    push(Value(d));
+                    break;
+                }
+                case OP_BUILD_OBJECT: {
+                    uint16_t n = frame.rdU16();
+                    std::vector<uint32_t> nameIdx(n);
+                    for (uint16_t i = 0; i < n; i++) nameIdx[i] = frame.rdU32();
+                    auto* inst = new InstanceObj();
+                    std::vector<Value> vals(n);
+                    for (int i = n - 1; i >= 0; i--) vals[i] = pop();
+                    for (uint16_t i = 0; i < n; i++)
+                        inst->attrs[names[nameIdx[i]]] = vals[i];
+                    push(Value(inst));
+                    break;
+                }
+                case OP_BUILD_SLICE: {
+                    uint8_t flags = frame.rdU8();
+                    Value step = pop(), upper = pop(), lower = pop();
+                    auto* sl = new SliceObj();
+                    sl->lower = (flags & 1) ? lower : Value();
+                    sl->upper = (flags & 2) ? upper : Value();
+                    sl->step = (flags & 4) ? step : Value();
+                    push(Value(sl));
+                    break;
+                }
+                case OP_UNPACK_SEQUENCE: {
+                    uint16_t n = frame.rdU16();
+                    Value seq = pop();
+                    std::vector<Value> items;
+                    if (seq.isObj() && seq.u.obj->type == ObjType::List)
+                        items = seq.as<ListObj>()->items;
+                    else if (seq.isObj() && seq.u.obj->type == ObjType::Tuple)
+                        items = seq.as<TupleObj>()->items;
+                    else if (seq.isObj() && seq.u.obj->type == ObjType::Str) {
+                        for (char c : seq.as<StrObj>()->s)
+                            items.push_back(Value(new StrObj(std::string(1, c))));
+                    } else if (seq.isObj() && seq.u.obj->type == ObjType::Set) {
+                        items = seq.as<SetObj>()->items;
+                    } else {
+                        // 通用迭代
+                        Value it = makeIterator(*this, seq);
+                        Value item;
+                        bool has = false;
+                        while (iterNext(*this, it, item, has)) items.push_back(item);
+                    }
+                    if (items.size() != n)
+                        throw RuntimeError(strfmt("解包错误：期望 ", n, " 个值，得到 ", items.size()));
+                    // 最左在栈顶
+                    for (int i = (int)n - 1; i >= 0; i--) push(items[i]);
+                    break;
+                }
+                case OP_JUMP: {
+                    int32_t rel = frame.rdI32();
+                    frame.ip = (size_t)((int64_t)frame.ip + rel);
+                    break;
+                }
+                case OP_JUMP_IF_FALSE: {
+                    int32_t rel = frame.rdI32();
+                    Value v = pop();
+                    if (!truthy(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
+                    break;
+                }
+                case OP_JUMP_IF_TRUE: {
+                    int32_t rel = frame.rdI32();
+                    Value v = pop();
+                    if (truthy(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
+                    break;
+                }
+                case OP_JUMP_IF_FALSE_OR_POP: {
+                    int32_t rel = frame.rdI32();
+                    Value& v = stack.back();
+                    if (!truthy(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
+                    else stack.pop_back();
+                    break;
+                }
+                case OP_JUMP_IF_TRUE_OR_POP: {
+                    int32_t rel = frame.rdI32();
+                    Value& v = stack.back();
+                    if (truthy(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
+                    else stack.pop_back();
+                    break;
+                }
+                case OP_BINARY_ADD: case OP_BINARY_SUB: case OP_BINARY_MUL:
+                case OP_BINARY_DIV: case OP_BINARY_MOD: case OP_BINARY_POW:
+                case OP_BINARY_FLOORDIV: case OP_BINARY_LSHIFT: case OP_BINARY_RSHIFT:
+                case OP_BINARY_BAND: case OP_BINARY_BOR: case OP_BINARY_BXOR: {
+                    Value b = pop(), a = pop(), out;
+                    binaryOpValues(op, a, b, out, *this);
+                    push(out);
+                    break;
+                }
+                case OP_UNARY_NEG: case OP_UNARY_POS: case OP_UNARY_NOT:
+                case OP_UNARY_INVERT: {
+                    Value a = pop(), out;
+                    if (op == OP_UNARY_NOT) {
+                        out = Value(!truthy(a));
+                    } else if (op == OP_UNARY_POS) {
+                        if (a.isNum()) out = a;
+                        else throw RuntimeError(strfmt("不支持一元 +: ", typeNameOf(a)));
+                    } else if (op == OP_UNARY_NEG) {
+                        if (a.isInt()) out = Value(-a.u.i);
+                        else if (a.isFloat()) out = Value(-a.u.d);
+                        else throw RuntimeError(strfmt("不支持一元 -: ", typeNameOf(a)));
+                    } else {
+                        if (a.isInt()) out = Value(~a.u.i);
+                        else throw RuntimeError(strfmt("不支持 ~: ", typeNameOf(a)));
+                    }
+                    push(out);
+                    break;
+                }
+                case OP_COMPARE_EQ: case OP_COMPARE_NE: case OP_COMPARE_LT:
+                case OP_COMPARE_LE: case OP_COMPARE_GT: case OP_COMPARE_GE:
+                case OP_COMPARE_IS: case OP_COMPARE_IS_NOT:
+                case OP_COMPARE_IN: case OP_COMPARE_NOT_IN: {
+                    Value b = pop(), a = pop(), out;
+                    compareOpValues(op, a, b, out, *this);
+                    push(out);
+                    break;
+                }
+                case OP_GET_ITER: {
+                    Value v = pop();
+                    push(makeIterator(*this, v));
+                    break;
+                }
+                case OP_FOR_ITER: {
+                    int32_t rel = frame.rdI32();
+                    Value& itv = stack.back();
+                    Value item;
+                    bool has = false;
+                    bool more = iterNext(*this, itv, item, has);
+                    if (more) {
+                        push(item);
+                    } else {
+                        stack.pop_back();
+                        frame.ip = (size_t)((int64_t)frame.ip + rel);
+                    }
+                    break;
+                }
+                case OP_RETURN: {
+                    Value v = pop();
+                    callStack.pop_back();
+                    return v;
+                }
+                case OP_YIELD: {
+                    Value yielded = pop();
+                    if (!frame.gen) throw RuntimeError("yield 出现在非生成器上下文");
+                    GeneratorObj* g = frame.gen;
+                    // yield 表达式的结果（恢复后供 POP/赋值使用；不支持 send → None）
+                    push(Value());
+                    g->locals = std::move(frame.locals);
+                    g->cells = std::move(frame.cells);
+                    g->derefs = std::move(frame.derefs);
+                    g->stack = std::move(frame.stack);
+                    g->ip = frame.ip;
+                    g->module = frame.module;
+                    g->started = true;
+                    callStack.pop_back();
+                    g_yieldedValue = yielded;
+                    return yieldMark();
+                }
+                case OP_ASSERT: {
+                    uint8_t hasMsg = frame.rdU8();
+                    Value msg;
+                    if (hasMsg) msg = pop();
+                    Value test = pop();
+                    if (!truthy(test)) {
+                        std::string m = hasMsg ? strValue(msg) : std::string("断言失败");
+                        throw RuntimeError(strfmt("AssertionError: ", m));
+                    }
+                    break;
+                }
+                case OP_IMPORT_MODULE: {
+                    uint32_t mi = frame.rdU32();
+                    push(Value(loadModule(mi)));
+                    break;
+                }
+                case OP_IMPORT_ATTR: {
+                    uint32_t ni = frame.rdU32();
+                    Value mod = pop();
+                    Value out;
+                    if (!loadAttr(*this, mod, names[ni], out))
+                        throw RuntimeError(strfmt("ImportError: 模块没有属性 '", names[ni], "'"));
+                    push(out);
+                    break;
+                }
+                case OP_LOAD_LOCALS: {
+                    if (frame.module && (frame.fn->flags & FF_MODULE)) {
+                        auto* d = new DictObj();
+                        for (auto& [k, v] : frame.module->attrs) d->set(Value(new StrObj(k)), v);
+                        push(Value(d));
+                    } else {
+                        auto* d = new DictObj();
+                        for (size_t i = 0; i < frame.locals.size(); i++) {
+                            uint32_t ni = i < fn.local_names.size() ? fn.local_names[i] : UINT32_MAX;
+                            if (ni == UINT32_MAX) continue;
+                            d->set(Value(new StrObj(names[ni])), frame.locals[i]);
+                        }
+                        push(Value(d));
+                    }
+                    break;
+                }
+                case OP_HALT: {
+                    callStack.pop_back();
+                    return Value();
+                }
+                default:
+                    callStack.pop_back();
+                    throw RuntimeError(strfmt("未知指令: ", (int)op));
+            }
+        }
+    } catch (...) {
+        if (lastBacktrace.empty()) lastBacktrace = backtrace();
+        callStack.pop_back();
+        throw;
+    }
+}
+
+// ---------------------------------------------------------------- 调用
+Value VM::callValue(const Value& callable, CallArgs& args) {
+    if (!callable.isObj())
+        throw RuntimeError(strfmt("TypeError: '", typeNameOf(callable), "' 不可调用"));
+    Obj* o = callable.u.obj;
+    switch (o->type) {
+        case ObjType::Func: {
+            auto* f = static_cast<FuncObj*>(o);
+            if (f->native) return f->native(*this, args);
+            return callFunction(f, args);
+        }
+        case ObjType::BoundMethod: {
+            auto* bm = static_cast<BoundMethodObj*>(o);
+            if (bm->func.isObj() && bm->func.u.obj->type == ObjType::Func) {
+                auto* f = bm->func.as<FuncObj>();
+                if (f->native) {
+                    // native 方法 self 已闭包捕获
+                    return f->native(*this, args);
+                }
+                // bytecode 方法：self 作为第一个参数
+                CallArgs a2;
+                a2.pos.push_back(bm->self);
+                for (auto& x : args.pos) a2.pos.push_back(x);
+                a2.kw = args.kw;
+                return callFunction(f, a2);
+            }
+            throw RuntimeError("无效的方法对象");
+        }
+        case ObjType::Class: {
+            auto* cls = static_cast<ClassObj*>(o);
+            if (cls->isBuiltin) {
+                // 类型转换
+                const std::string& n = cls->name;
+                Value arg = args.pos.empty() ? Value() : args.pos[0];
+                if (n == "int") {
+                    if (arg.isInt()) return arg;
+                    if (arg.isFloat()) return Value((int64_t)arg.u.d);
+                    if (arg.isBool()) return Value((int64_t)(arg.u.b ? 1 : 0));
+                    if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
+                        auto& s = arg.as<StrObj>()->s;
+                        int base = 10;
+                        if (args.pos.size() >= 2 && args.pos[1].isInt())
+                            base = (int)args.pos[1].u.i;
+                        try {
+                            size_t pos = 0;
+                            long long v = stoll(s, &pos, base);
+                            if (pos != s.size())
+                                throw std::invalid_argument("");
+                            return Value((int64_t)v);
+                        } catch (...) {
+                            throw RuntimeError(strfmt("无效的字面量: '", s, "'"));
+                        }
+                    }
+                    throw RuntimeError(strfmt("无法转换为 int: ", typeNameOf(arg)));
+                }
+                if (n == "float") {
+                    if (arg.isFloat()) return arg;
+                    if (arg.isInt()) return Value((double)arg.u.i);
+                    if (arg.isBool()) return Value(arg.u.b ? 1.0 : 0.0);
+                    if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
+                        auto& s = arg.as<StrObj>()->s;
+                        try {
+                            size_t pos = 0;
+                            double v = stod(s, &pos);
+                            if (pos != s.size()) throw std::invalid_argument("");
+                            return Value(v);
+                        } catch (...) {
+                            throw RuntimeError(strfmt("无法转换为 float: '", s, "'"));
+                        }
+                    }
+                    throw RuntimeError(strfmt("无法转换为 float: ", typeNameOf(arg)));
+                }
+                if (n == "str") {
+                    if (arg.isObj() && arg.u.obj->type == ObjType::Str) return arg;
+                    return Value(new StrObj(strValue(arg)));
+                }
+                if (n == "bool") return Value(truthy(arg));
+                if (n == "list") {
+                    auto* l = new ListObj();
+                    if (arg.isNone()) return Value(l);
+                    Value it = makeIterator(*this, arg);
+                    Value item;
+                    bool has = false;
+                    while (iterNext(*this, it, item, has)) l->items.push_back(item);
+                    return Value(l);
+                }
+                if (n == "tuple") {
+                    auto* t = new TupleObj();
+                    if (arg.isNone()) return Value(t);
+                    Value it = makeIterator(*this, arg);
+                    Value item;
+                    bool has = false;
+                    while (iterNext(*this, it, item, has)) t->items.push_back(item);
+                    return Value(t);
+                }
+                if (n == "set") {
+                    auto* s = new SetObj();
+                    if (arg.isNone()) return Value(s);
+                    Value it = makeIterator(*this, arg);
+                    Value item;
+                    bool has = false;
+                    while (iterNext(*this, it, item, has)) s->add(item);
+                    return Value(s);
+                }
+                if (n == "dict") {
+                    auto* d = new DictObj();
+                    if (!arg.isNone()) {
+                        if (arg.isObj() && arg.u.obj->type == ObjType::Dict) {
+                            for (auto& e : arg.as<DictObj>()->entries) d->set(e.first, e.second);
+                        } else {
+                            Value it = makeIterator(*this, arg);
+                            Value item;
+                            bool has = false;
+                            while (iterNext(*this, it, item, has)) {
+                                if (item.isObj() && item.u.obj->type == ObjType::Tuple &&
+                                    item.as<TupleObj>()->items.size() == 2)
+                                    d->set(item.as<TupleObj>()->items[0],
+                                           item.as<TupleObj>()->items[1]);
+                                else
+                                    throw RuntimeError("dict() 的元素必须是键值对");
+                            }
+                        }
+                    }
+                    return Value(d);
+                }
+                if (n == "range") {
+                    auto* r = new RangeObj();
+                    if (args.pos.size() == 1) { r->start = 0; r->stop = args.pos[0].u.i; r->step = 1; }
+                    else if (args.pos.size() >= 2) { r->start = args.pos[0].u.i; r->stop = args.pos[1].u.i;
+                        r->step = args.pos.size() >= 3 ? args.pos[2].u.i : 1; }
+                    else throw RuntimeError("range() 需要参数");
+                    if (r->step == 0) throw RuntimeError("range() 步长不能为 0");
+                    return Value(r);
+                }
+                throw RuntimeError(strfmt("无法构造 ", n));
+            }
+            // 用户类：创建实例 + __init__
+            {
+                auto* inst = new InstanceObj();
+                inst->cls = cls;
+                Value self(inst);
+                // 查找 __init__
+                std::function<bool(ClassObj*)> findInit = [&](ClassObj* c) -> bool {
+                    auto it = c->methods.find("__init__");
+                    if (it != c->methods.end()) {
+                        CallArgs a2;
+                        a2.pos.push_back(self);
+                        for (auto& x : args.pos) a2.pos.push_back(x);
+                        a2.kw = args.kw;
+                        callValue(it->second, a2);
+                        return true;
+                    }
+                    for (auto* b : c->bases) if (findInit(b)) return true;
+                    return false;
+                };
+                if (cls->methods.count("__init__") || !cls->bases.empty()) findInit(cls);
+                return self;
+            }
+        }
+        case ObjType::Instance: {
+            auto* inst = static_cast<InstanceObj*>(o);
+            // __call__
+            Value out;
+            if (inst->cls) {
+                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                    auto it = c->methods.find("__call__");
+                    if (it != c->methods.end()) {
+                        BoundMethodObj* bm = new BoundMethodObj();
+                        bm->self = callable;
+                        bm->func = it->second;
+                        Value bmv(bm);
+                        out = callValue(bmv, args);
+                        return true;
+                    }
+                    for (auto* b : c->bases) if (find(b)) return true;
+                    return false;
+                };
+                if (inst->cls && find(inst->cls)) return out;
+            }
+            throw RuntimeError(strfmt("TypeError: '", typeNameOf(callable), "' 实例不可调用"));
+        }
+        default:
+            throw RuntimeError(strfmt("TypeError: '", typeNameOf(callable), "' 不可调用"));
+    }
+}
+
+// 参数中被闭包捕获（cell 化）的变量 → 同步到 cells
+static void syncCellParams(std::vector<Value>& locals, std::vector<Value>& cells,
+                           const IRFunc& irf) {
+    for (size_t i = 0; i < irf.n_params && i < irf.local_names.size(); i++) {
+        uint32_t ni = irf.local_names[i];
+        if (ni == UINT32_MAX) continue;
+        for (size_t j = 0; j < irf.cell_names.size(); j++) {
+            if (irf.cell_names[j] == ni && j < cells.size() &&
+                cells[j].isObj() && cells[j].u.obj->type == ObjType::Cell) {
+                cells[j].as<CellObj>()->v = locals[i];
+            }
+        }
+    }
+}
+
+Value VM::callFunction(FuncObj* fn, CallArgs& args) {
+    if (!fn->fn) throw RuntimeError("无效的函数对象");
+    const IRFunc& irf = *fn->fn;
+    if (irf.flags & FF_GENERATOR) {
+        // 创建生成器对象（参数立即绑定）
+        auto* g = new GeneratorObj();
+        g->fn = fn;
+        g->module = fn->module;
+        g->locals.resize(irf.n_locals);
+        for (size_t i = 0; i < irf.n_cells; i++) g->cells.push_back(Value(new CellObj()));
+        g->derefs = fn->cells;   // 闭包自由变量
+        bindArgs(g->locals, irf, fn->defaults, args, names());
+        syncCellParams(g->locals, g->cells, irf);
+        return Value(g);
+    }
+    Frame frame;
+    frame.fn = &irf;
+    frame.module = fn->module;
+    frame.locals.resize(irf.n_locals);
+    for (size_t i = 0; i < irf.n_cells; i++) frame.cells.push_back(Value(new CellObj()));
+    frame.derefs = fn->cells;
+    bindArgs(frame.locals, irf, fn->defaults, args, names());
+    syncCellParams(frame.locals, frame.cells, irf);
+    // ---- JIT：热点函数编译执行 ----
+    if (jit && jit->enabled && !(irf.flags & FF_GENERATOR) &&
+        !jit->disabled.count(&irf)) {
+        JitFn jf = jit->lookup(&irf);
+        if (!jf) {
+            jit->recordCall(&irf);
+            jf = jit->lookup(&irf);
+        }
+        if (jf) {
+            Value jret;
+            if (getenv("LAX_JIT_TRACE")) {
+                fprintf(stderr, "[jit-call] args:");
+                for (size_t i = 0; i < args.pos.size(); i++)
+                    fprintf(stderr, " %s", reprValue(args.pos[i]).c_str());
+                fprintf(stderr, "\n");
+            }
+            int r = jf(this, &frame, &jret);
+            if (getenv("LAX_JIT_TRACE"))
+                fprintf(stderr, "[jit-call] ret=%s (r=%d)\n", reprValue(jret).c_str(), r);
+            if (r == 0) return jret;
+            if (r == 1) throw RuntimeError(jitLastError());
+            // r == 2 → 回退解释执行
+        }
+    }
+    return execute(frame);
+}
+
+void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
+                  const std::vector<Value>& defaults, CallArgs& args,
+                  const std::vector<std::string>& nameStrs) {
+    size_t np = irf.n_params;
+    bool vararg = (irf.flags & FF_VARARG) != 0;
+    size_t fixed = vararg ? np - 1 : np;
+    std::vector<bool> filled(np, false);
+    if (!vararg && args.pos.size() > np)
+        throw RuntimeError(strfmt("TypeError: 期望最多 ", np, " 个参数，得到 ",
+                                  args.pos.size()));
+    // 位置参数
+    size_t nPosDirect = std::min(args.pos.size(), fixed);
+    for (size_t i = 0; i < nPosDirect; i++) {
+        locals[i] = args.pos[i];
+        filled[i] = true;
+    }
+    // *args 打包
+    if (vararg && args.pos.size() > fixed) {
+        auto* t = new TupleObj();
+        for (size_t i = fixed; i < args.pos.size(); i++)
+            t->items.push_back(args.pos[i]);
+        locals[fixed] = Value(t);
+        filled[fixed] = true;
+    }
+    for (auto& [k, v] : args.kw) {
+        size_t idx = (size_t)-1;
+        for (size_t i = 0; i < fixed; i++) {
+            std::string pn = i < irf.local_names.size() && irf.local_names[i] != UINT32_MAX
+                                 ? nameStrs[irf.local_names[i]] : "";
+            if (pn == k) { idx = i; break; }
+        }
+        if (idx == (size_t)-1) {
+            if (vararg) continue;   // 忽略未知 kw（宽松）
+            throw RuntimeError(strfmt("TypeError: 关键字参数 '", k, "' 无效"));
+        }
+        if (filled[idx])
+            throw RuntimeError(strfmt("TypeError: 参数 '", k, "' 重复"));
+        locals[idx] = v;
+        filled[idx] = true;
+    }
+    size_t nDefaults = defaults.size();
+    for (size_t i = 0; i < fixed; i++) {
+        if (filled[i]) continue;
+        if (i >= fixed - nDefaults) {
+            locals[i] = defaults[i - (fixed - nDefaults)];
+        } else {
+            std::string pn = i < irf.local_names.size() && irf.local_names[i] != UINT32_MAX
+                                 ? nameStrs[irf.local_names[i]] : "?";
+            throw RuntimeError(strfmt("TypeError: 缺少参数 '", pn, "'"));
+        }
+    }
+}
+
+const std::vector<std::string>& VM::names() const { return prog->names; }
+
+// ---------------------------------------------------------------- 生成器
+Value VM::generatorNext(GeneratorObj* g) {
+    if (g->done) throw RuntimeError("StopIteration");
+    const IRFunc& irf = *g->fn->fn;
+    Frame frame;
+    frame.fn = &irf;
+    frame.module = g->module;
+    frame.gen = g;
+    if (!g->started) {
+        // 首次：locals 已在 callFunction 中初始化（参数）
+        frame.locals = std::move(g->locals);
+        frame.cells = std::move(g->cells);
+        frame.derefs = g->derefs;
+        frame.ip = 0;
+        g->started = true;
+    } else {
+        frame.locals = std::move(g->locals);
+        frame.cells = std::move(g->cells);
+        frame.derefs = std::move(g->derefs);
+        frame.stack = std::move(g->stack);
+        frame.ip = g->ip;
+        frame.module = g->module;
+    }
+    Value result = execute(frame);
+    if (isYieldMark(result)) {
+        // 帧状态已由 YIELD 保存回 g
+        return g_yieldedValue;
+    }
+    g->done = true;
+    throw RuntimeError("StopIteration");
+}
+
+// ---------------------------------------------------------------- 模块
+ModuleObj* VM::loadModule(uint32_t idx) {
+    if (idx >= prog->modules.size()) throw RuntimeError("内部错误：模块索引越界");
+    const auto& m = prog->modules[idx];
+    if (m.kind == IRMOD_BUILTIN) return builtinModule(m.name);
+    // 文件模块（按 idx 缓存，Value 持有引用）
+    if (loadedModules.size() <= idx) loadedModules.resize(idx + 1);
+    if (loadedModules[idx].isObj()) {
+        loadedModules[idx].u.obj->incref();   // 调用方持有独立引用
+        return loadedModules[idx].as<ModuleObj>();
+    }
+    auto* mod = new ModuleObj(m.name);
+    loadedModules[idx] = Value(mod);   // 缓存持有 refcount=1
+    // 执行模块函数
+    Frame frame;
+    frame.fn = &prog->funcs[m.func_idx];
+    frame.module = mod;
+    frame.locals.resize(frame.fn->n_locals);
+    for (size_t i = 0; i < frame.fn->n_cells; i++) frame.cells.push_back(Value(new CellObj()));
+    execute(frame);
+    mod->incref();   // 调用方持有独立引用
+    return mod;
+}
+
+ModuleObj* VM::builtinModule(const std::string& name) {
+    auto it = builtinModules.find(name);
+    if (it != builtinModules.end()) {
+        it->second.u.obj->incref();   // 调用方持有独立引用
+        return it->second.as<ModuleObj>();
+    }
+    ModuleObj* mod = createBuiltinModule(*this, name);
+    if (!mod) throw RuntimeError(strfmt("ImportError: 未知内置模块 '", name, "'"));
+    builtinModules[name] = Value(mod);   // 缓存持有 refcount=1
+    mod->incref();                       // 调用方持有独立引用
+    return mod;
+}
+
+// ---------------------------------------------------------------- 全局变量
+Value VM::getGlobal(const std::string& name, Frame* frame) {
+    if (frame && frame->module) {
+        auto it = frame->module->attrs.find(name);
+        if (it != frame->module->attrs.end()) return it->second;
+    }
+    Value out;
+    if (findBuiltin(name, out)) return out;
+    throw RuntimeError(strfmt("NameError: 名 '", name, "' 未定义"));
+}
+void VM::setGlobal(const std::string& name, const Value& v, Frame* frame) {
+    if (frame && frame->module) frame->module->attrs[name] = v;
+}
+
+// ---------------------------------------------------------------- 运行时编译
+Value VM::doCompile(const std::string& src, const std::string& filename,
+                    const std::string& mode) {
+    Compiler c;
+    auto progPtr = std::make_shared<IRProgram>(c.compileSource(src, filename));
+    auto* code = new CodeObj();
+    code->prog = progPtr;
+    code->funcIdx = progPtr->main_func;
+    code->filename = filename;
+    code->mode = mode;
+    return Value(code);
+}
+
+Value VM::doExec(const Value& codeV, ModuleObj* globals) {
+    if (!codeV.isObj() || codeV.u.obj->type != ObjType::Code)
+        throw RuntimeError("exec() 需要代码对象");
+    auto* code = codeV.as<CodeObj>();
+    const IRProgram* savedProg = prog;
+    prog = code->prog.get();
+    // globals 未指定 → 共享当前执行帧的模块命名空间
+    ModuleObj* mod = globals;
+    if (!mod && !callStack.empty() && callStack.back() && callStack.back()->module)
+        mod = callStack.back()->module;
+    Value result;
+    try {
+        Frame frame;
+        frame.fn = &prog->funcs[code->funcIdx];
+        frame.module = mod;
+        frame.locals.resize(frame.fn->n_locals);
+        for (size_t i = 0; i < frame.fn->n_cells; i++)
+            frame.cells.push_back(Value(new CellObj()));
+        result = execute(frame);
+    } catch (...) {
+        prog = savedProg;
+        throw;
+    }
+    prog = savedProg;
+    return result;
+}
+
+Value VM::doEval(const Value& expr, ModuleObj* globals) {
+    if (!expr.isObj() || expr.u.obj->type != ObjType::Code)
+        throw RuntimeError("eval() 需要代码对象");
+    return doExec(expr, globals);
+}
+
+// ---------------------------------------------------------------- 程序入口
+void VM::run(const IRProgram& program) {
+    prog = &program;
+    if (jit) jit->consts = &program.consts;
+    auto* mainMod = new ModuleObj(program.source_name);
+    Frame frame;
+    frame.fn = &program.funcs[program.main_func];
+    frame.module = mainMod;
+    frame.locals.resize(frame.fn->n_locals);
+    for (size_t i = 0; i < frame.fn->n_cells; i++)
+        frame.cells.push_back(Value(new CellObj()));
+    execute(frame);
+}
+
+} // namespace lax
