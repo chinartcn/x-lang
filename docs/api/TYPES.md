@@ -1,0 +1,186 @@
+# 内建类型方法
+
+本文档列出各内建类型实例可调用的方法与协议。函数式接口见 [内置函数](BUILTINS.md)。
+
+## 1. 字符串 `str`
+
+### 大小写与空白
+
+| 方法 | 说明 |
+|------|------|
+| `upper()` / `lower()` | 转大写/小写 |
+| `title()` / `capitalize()` | 标题化/首字母大写 |
+| `strip([chars])` / `lstrip([chars])` / `rstrip([chars])` | 去除两端/左/右空白或指定字符 |
+| `center(width[, fill])` / `zfill(width)` | 居中填充/左补零 |
+| `expandtabs([tabsize])` | 展开制表符，默认 8 |
+
+### 查找与判断
+
+| 方法 | 说明 |
+|------|------|
+| `find(sub)` / `rfind(sub)` | 子串位置，未找到返回 -1 |
+| `index(sub)` | 子串位置，未找到报错 |
+| `count(sub)` | 出现次数 |
+| `startswith(s)` / `endswith(s)` | 前缀/后缀判断 |
+| `isalpha()` / `isdigit()` / `isalnum()` | 字符类别判断 |
+| `isspace()` / `isupper()` / `islower()` | 空白/大小写判断 |
+
+### 分割与替换
+
+| 方法 | 说明 |
+|------|------|
+| `split([sep])` / `rsplit([sep])` | 分割为列表 |
+| `splitlines()` | 按行分割 |
+| `join(iterable)` | 用字符串连接可迭代对象 |
+| `replace(old, new[, count])` | 替换 |
+| `partition(sep)` | 分割为 `(before, sep, after)` |
+| `format(*args, **kwargs)` | 格式化 |
+
+```python
+"  Hello  ".strip().lower()      # "hello"
+"a,b,c".split(",")               # ["a", "b", "c"]
+"-".join(["a", "b"])             # "a-b"
+"abc".replace("b", "X")          # "aXc"
+"a=1".partition("=")             # ["a", "=", "1"]
+```
+
+## 2. 列表 `list`
+
+| 方法 | 说明 |
+|------|------|
+| `append(x)` | 追加元素 |
+| `extend(iterable)` | 追加可迭代对象全部元素 |
+| `insert(i, x)` | 在位置 i 插入 |
+| `remove(x)` | 删除首个匹配值 |
+| `pop([i])` | 弹出并返回元素，默认末尾 |
+| `clear()` | 清空 |
+| `copy()` | 浅拷贝 |
+| `count(x)` / `index(x[, start])` | 计数/定位 |
+| `sort([key][, reverse])` | 原地排序 |
+| `reverse()` | 原地反转 |
+| `__len__()` | 长度 |
+
+```python
+xs = [3, 1, 2]
+xs.sort()
+xs.append(4)
+xs.pop()          # 4
+```
+
+## 3. 元组 `tuple`
+
+| 方法 | 说明 |
+|------|------|
+| `count(x)` / `index(x[, start])` | 计数/定位 |
+| `__len__()` | 长度 |
+
+## 4. 字典 `dict`
+
+| 方法 | 说明 |
+|------|------|
+| `get(key[, default])` | 取值，不存在返回默认值 |
+| `keys()` / `values()` / `items()` | 键/值/键值对视图 |
+| `pop(key[, default])` / `popitem()` | 删除并返回 |
+| `update(other)` | 批量更新 |
+| `setdefault(key[, default])` | 不存在时设置默认值 |
+| `clear()` / `copy()` | 清空/浅拷贝 |
+| `__len__()` | 键值对数 |
+
+字典保持插入顺序。
+
+```python
+d = {"a": 1}
+d.get("b", 0)     # 0
+d.setdefault("b", 2)
+list(d.items())   # [("a", 1), ("b", 2)]
+```
+
+## 5. 集合 `set`
+
+| 方法 | 说明 |
+|------|------|
+| `add(x)` / `remove(x)` / `discard(x)` / `pop()` | 增删元素 |
+| `clear()` / `copy()` | 清空/拷贝 |
+| `union(...)` / `intersection(...)` / `difference(...)` | 集合运算 |
+| `issubset(other)` | 子集判断 |
+| `update(other)` | 并集更新 |
+| `__len__()` | 元素数 |
+
+## 6. 数值
+
+| 类型 | 方法 | 说明 |
+|------|------|------|
+| `int` | `bit_length()` | 二进制位数 |
+| `int` | `to_bytes(length[, byteorder])` | 转字节序列 |
+| `float` | `is_integer()` | 是否为整数值 |
+
+## 7. 通道 `chan`
+
+由 `make(chan T[, cap])` 创建。
+
+| 方法 | 说明 |
+|------|------|
+| `send(v)` / `v <- ch` 的发送侧 | 阻塞发送 |
+| `recv()` / `<-ch` | 阻塞接收 |
+| `try_send(v) -> bool` | 非阻塞发送，成功返回 True |
+| `try_recv() -> value` | 非阻塞接收，空时返回 `False` |
+| `close()` | 关闭通道 |
+| `__len__()` | 当前排队元素数 |
+| `__iter__()` | 迭代接收 |
+
+```python
+ch = make(chan int, 2)
+ch.send(1)
+ch.try_send(2)
+ch.recv()
+```
+
+## 8. 文件对象
+
+由 `open(path[, mode])` 创建。
+
+| 方法 | 说明 |
+|------|------|
+| `read([size])` | 读取内容（可选字节数） |
+| `readline()` / `readlines()` | 读一行/全部行 |
+| `write(s)` | 写入字符串 |
+| `close()` / `flush()` | 关闭/刷新缓冲 |
+| `tell()` / `seek(offset[, whence])` | 位置查询/设置 |
+| `__iter__()` | 按行迭代 |
+
+## 9. 正则匹配对象
+
+由 `re.match/search/fullmatch` 返回。
+
+| 方法 | 说明 |
+|------|------|
+| `group([n])` | 第 n 个捕获组（默认 0 为整体） |
+| `groups()` | 全部捕获组 |
+| `start([n])` / `end([n])` | 第 n 组的起止位置 |
+| `__len__()` | 捕获组数量 |
+
+## 10. 参数命名空间
+
+由 `argparse` 的 `parse_args()` 返回。
+
+| 方法 | 说明 |
+|------|------|
+| `get(key[, default])` / `set(key, value)` | 读写选项 |
+| `keys()` | 选项名列表 |
+
+```python
+args = p.parse_args()
+args.name          # 属性访问
+args.get("name")
+```
+
+## 11. 生成器与迭代器
+
+- 生成器由含 `yield` 的函数调用产生，可通过 `for` 迭代或由 `await` 驱动到完成。
+- 迭代器由 `iter()`、`map()`、`filter()`、`zip()`、`enumerate()`、`reversed()` 及部分容器方法返回，用 `next(it)` 取下一项，耗尽时抛 `StopIteration`。
+
+## 12. 用户定义类型
+
+实例可通过 `class` 定义属性与方法；`__init__` 在构造时调用；`__add__`、`__eq__` 等特殊方法用于运算符重载；`__len__` 供 `len()` 调用。
+
+方法表的注册方式见 [对象模型实现](../Achieve/OBJECTS.md)。

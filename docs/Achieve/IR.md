@@ -1,0 +1,217 @@
+# IR 与序列化实现
+
+对应源码：`src/ir.h`、`src/ir.cpp`。
+
+## 1. 指令集
+
+`enum Op : uint8_t` 定义全部字节码。按用途分组：
+
+### 1.1 栈与常量
+
+| 指令 | 操作数 | 说明 |
+|------|--------|------|
+| `OP_NOP` | — | 空操作 |
+| `OP_POP` / `OP_DUP` / `OP_DUP2` | — | 弹栈/复制栈顶/复制次顶与栈顶 |
+| `OP_PUSH_CONST` | u32 const_idx | 压入常量 |
+
+### 1.2 变量
+
+| 指令 | 操作数 |
+|------|--------|
+| `OP_LOAD_LOCAL` / `OP_STORE_LOCAL` | u16 slot |
+| `OP_LOAD_CELL` / `OP_STORE_CELL` | u16 idx |
+| `OP_LOAD_DEREF` / `OP_STORE_DEREF` | u16 idx |
+| `OP_LOAD_GLOBAL` / `OP_STORE_GLOBAL` | u32 name_idx |
+
+### 1.3 属性与下标
+
+`OP_LOAD_ATTR`、`OP_STORE_ATTR`、`OP_LOAD_METHOD`（u32 name_idx）、`OP_LOAD_INDEX`、`OP_STORE_INDEX`。
+
+### 1.4 调用与构造
+
+| 指令 | 操作数 |
+|------|--------|
+| `OP_CALL` | u16 npos, u16 nkw, nkw*u32 kw_name_idx |
+| `OP_CALL_METHOD` | 同上，栈上多一个 self |
+| `OP_CALL_EXPAND` | u16 n_fixed, u16 nkw, nkw*u32（展开可迭代对象） |
+| `OP_MAKE_FUNCTION` | u32 func_idx, u16 n_defaults, u16 n_free, n_free*u32 name_idx |
+| `OP_MAKE_CLASS` | u32 class_idx, u16 n_bases, u16 n_free, n_free*u32 |
+| `OP_MAKE_INTERFACE` | u32 class_idx, u16 n_free, n_free*u32 |
+
+### 1.5 容器构建
+
+`OP_BUILD_LIST/TUPLE/SET/DICT`（u16 n）、`OP_BUILD_OBJECT`（u16 n + n*u32 name_idx）、`OP_BUILD_SLICE`（u8 flags：bit0 lower / bit1 upper / bit2 step）、`OP_UNPACK_SEQUENCE`（u16 n）。
+
+### 1.6 控制流
+
+`OP_JUMP`、`OP_JUMP_IF_FALSE`、`OP_JUMP_IF_TRUE`、`OP_JUMP_IF_FALSE_OR_POP`、`OP_JUMP_IF_TRUE_OR_POP`（i32 相对偏移）。
+
+### 1.7 运算与比较
+
+- 二元：`OP_BINARY_ADD/SUB/MUL/DIV/MOD/POW/FLOORDIV`、`OP_BINARY_LSHIFT/RSHIFT`、`OP_BINARY_BAND/BOR/BXOR`；
+- 一元：`OP_UNARY_NEG/POS/NOT/INVERT`；
+- 比较：`OP_COMPARE_EQ/NE/LT/LE/GT/GE/IS/IS_NOT/IN/NOT_IN`。
+
+### 1.8 迭代、返回、其他
+
+`OP_GET_ITER`、`OP_FOR_ITER`（i32 rel）、`OP_RETURN`、`OP_YIELD`、`OP_ASSERT`（u8 has_msg）、`OP_IMPORT_MODULE`（u32 module_idx）、`OP_IMPORT_ATTR`（u32 name_idx）、`OP_LOAD_LOCALS`、`OP_HALT`。
+
+### 1.9 新特性指令
+
+| 指令 | 操作数 | 说明 |
+|------|--------|------|
+| `OP_TYPE_CHECK` | u32 desc_idx, u8 mode | mode 0=`as`，1=`satisfies`，2=`instanceof` |
+| `OP_NON_NULL` | — | `x!` |
+| `OP_TYPEOF` | — | 类型名字符串 |
+| `OP_CHAN_SEND` / `OP_CHAN_RECV` | — | 阻塞收发 |
+| `OP_CHAN_TRY_RECV` / `OP_CHAN_TRY_SEND` | — | 非阻塞，select 用 |
+| `OP_GO` / `OP_DEFER` | u8 isMethod, u16 npos, u16 nkw, nkw*u32 | 新线程/延迟调用 |
+
+## 2. 操作数编码与解码
+
+`OpInfo { name, fmt }` 描述每条指令的操作数格式（`"none"`、`"u16"`、`"u32"`、`"i32"`、`"u32,u16,u16,var-u32"` 等），由 `opInfo(op)` 返回。
+
+`DecodedInsn` 统一承载解码结果：
+
+```cpp
+struct DecodedInsn {
+    uint8_t op;
+    size_t length;          // 指令总字节数（含操作数）
+    uint32_t u32a = 0, u32b = 0;
+    uint16_t u16a = 0, u16b = 0;
+    int32_t i32a = 0;
+    uint8_t u8a = 0;
+    vector<uint32_t> varU32;
+};
+```
+
+`decodeInsn(code, size, ip)` 按 `fmt` 读取操作数并计算长度。VM 主循环直接用 `Frame::rdU8/rdU16/rdU32/rdI32` 顺序读取，而 JIT 支持性检查与反汇编用 `decodeInsn`，三者共享同一编码定义。
+
+## 3. IR 数据结构
+
+### 3.1 IRConst
+
+```cpp
+enum IRConstType : uint8_t { KC_NONE, KC_BOOL, KC_INT, KC_FLOAT, KC_STR };
+struct IRConst { uint8_t type; union { bool b; int64_t i; double d; }; string s; };
+```
+
+### 3.2 IRFunc
+
+```cpp
+struct IRFunc {
+    string name;
+    uint32_t name_idx;
+    uint8_t flags;            // FF_GENERATOR / FF_METHOD / FF_LAMBDA /
+                              // FF_MODULE / FF_CLASSBODY / FF_VARARG
+    uint16_t n_params, n_locals, n_cells, n_free;
+    vector<uint32_t> free_names, cell_names, local_names;
+    vector<uint8_t> code;
+    vector<uint32_t> param_anno_idx;
+    uint32_t return_anno_idx, doc_idx;
+    vector<string> type_params;
+    vector<pair<uint32_t, uint32_t>> lineTable;
+};
+```
+
+`n_locals` 即帧大小；`local_names` 中 `UINT32_MAX` 表示隐藏临时槽。
+
+### 3.3 IRClass
+
+```cpp
+struct IRClass {
+    string name;
+    uint32_t name_idx, body_func;
+    uint8_t flags;            // CF_INTERFACE / CF_ENUM
+    vector<string> interfaces;
+    vector<pair<uint32_t, uint32_t>> varAnnots;
+    uint32_t doc_idx;
+};
+```
+
+### 3.4 IRProgram
+
+见 [架构文档](../ARCHITECTURE.md#3-ir-设计)：常量池、名字池、函数表、类表、模块表、扩展表、概念表、`main_func` 等。
+
+`addConst()` / `addName()` / `addFunc()` 负责去重与索引分配。
+
+## 4. 二进制序列化
+
+### 4.1 格式
+
+```
+magic(6)  "LAXIR\0"
+u16       version（当前为 1）
+u32       flags
+str       source_name
+u32       main_func
+
+u32       consts.size()
+  per const: u8 type + 按类型写入（KC_NONE 无载荷 / u8 bool / i64 / f64 / str）
+
+u32       names.size()          per: str
+u32       funcs.size()          per: 见下
+u32       classes.size()        per: 见下
+u32       moduleVarAnnots.size() per: u32,u32
+u32       extensions.size()     per: str name + bytes
+u32       concepts.size()       per: str name + str methods
+u32       modules.size()        per: u8 kind + u32 func_idx + str name
+```
+
+`str` 编码为 `u32 长度 + 字节`；`bytes` 同理。
+
+### 4.2 函数表条目
+
+```
+u32 name_idx
+u8  flags
+u16 n_params, n_locals, n_cells, n_free
+u32 free_names.size()   + n*u32
+u32 cell_names.size()   + n*u32
+u32 local_names.size()  + n*u32
+u32 line
+u32 code.size()         + bytes
+u32 param_anno_idx.size() + n*u32
+u32 return_anno_idx
+u32 doc_idx
+u32 type_params.size()  + n*str
+u32 lineTable.size()    + n*(u32,u32)
+```
+
+### 4.3 类表条目
+
+```
+u32 name_idx
+u8  flags
+u32 body_func
+u32 line
+u32 interfaces.size()   + n*str
+u32 varAnnots.size()    + n*(u32,u32)
+u32 doc_idx
+```
+
+### 4.4 实现要点
+
+- `W` / `R` 辅助类封装 `u8/u16/u32/i64/f64/str/bytes` 的读写与边界检查（`R::need()`）；
+- `serializeIR()` 顺序写入各表；`deserializeIR()` 按相同顺序读取并校验魔数；
+- 版本字段目前为 1，格式变更时应递增。
+
+此格式同时用于 `lax build` 的独立程序与嵌入模式加载，见 [打包与扩展实现](PACKAGING.md)。
+
+## 5. 反汇编
+
+`disassemble(prog)` 输出：
+
+```
+; lax IR disassembly — <source_name>
+; constants: N, names: N, funcs: N, classes: N
+
+func[0] <module> (params=0, locals=0, cells=0, free=0, module)
+     0: MAKE_FUNCTION func=1 defaults=0 free=0
+     9: STORE_GLOBAL fib (0)
+    ...
+```
+
+实现遍历每个函数，用 `decodeInsn()` 逐条解码，先输出固定字段（opcode 名与数字操作数），再按 `OpInfo::fmt` 解析变长操作数（如 `var-u32`）与 name/const 引用（附注释显示值）。跳转目标由相对偏移计算后以 `-> target` 形式显示。
+
+`lax ast --disasm` 调用此函数。

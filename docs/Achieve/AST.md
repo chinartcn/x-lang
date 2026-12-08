@@ -1,0 +1,150 @@
+# AST 实现
+
+对应源码：`src/ast.h`、`src/ast.cpp`。
+
+## 1. 设计目标
+
+AST 层承担三项职责：
+
+1. 为 Parser 提供带位置信息的语法节点；
+2. 为 Compiler 提供稳定的遍历与访问接口；
+3. 提供类 Python `ast` 模块的反射能力（`_fields`、`_field_types`、Visitor、`dump()`），供 `lax ast` 与 `ast` 标准库模块使用。
+
+## 2. AST 基类
+
+```cpp
+class AST {
+public:
+    int line = 0, col = 0;
+    virtual const char* clsName() const = 0;
+    virtual void accept(Visitor& v) = 0;
+    virtual std::vector<std::string> fields() const = 0;
+    virtual std::vector<std::string> fieldTypes() const = 0;
+    virtual std::vector<AST*> children() const = 0;
+    virtual bool getField(const std::string& name, FieldValue& out) const = 0;
+    virtual bool setField(const std::string& name, const FieldValue& v) = 0;
+    std::string dump(int indent = 0) const;
+    std::string repr() const;
+    std::vector<const AST*> walk() const;
+};
+```
+
+- `clsName()`：节点类名（如 `"FunctionDef"`）；
+- `fields()` / `fieldTypes()`：类似 Python 的 `_fields` / `_field_types`；
+- `children()`：子节点列表，供遍历；
+- `getField/setField`：按名字读写字段，统一通过 `FieldValue` 类型擦除；
+- `dump()`：JSON 输出，`lax ast` 使用；
+- `walk()`：深度优先收集所有节点。
+
+## 3. FieldValue 与反射
+
+```cpp
+using FieldValue = std::variant<
+    std::nullptr_t, AST*, std::vector<AST*>, std::string,
+    int64_t, double, bool, std::vector<std::string>, std::vector<int64_t>>;
+```
+
+`toFieldValue()` / `assignField()` 重载负责在 C++ 类型与 `FieldValue` 之间转换：
+
+- 指针、容器直接匹配 variant 类型；
+- `const char*` 转 `std::string`；
+- `int` 转 `int64_t`；
+- `assignField` 模板用 `std::get_if` 按目标类型取回值，并用 `if constexpr` 处理可赋值/可转换类型。
+
+反射接口让 `ast` 模块与 `dump()` 无需为每个节点写特化逻辑。
+
+## 4. 节点清单（X 宏）
+
+`LAX_AST_NODES(X)` 宏集中列出全部节点，避免前向声明、Visitor 方法、访问器注册三处遗漏：
+
+```
+Module, ExprStmt, Assign, AugAssign, AnnAssign, FunctionDef,
+ClassDef, InterfaceDef, EnumDef, Return, Assert, For, While, If,
+Match, MatchCase, Import, ImportFrom, Global, Nonlocal, Pass, Break, Continue,
+Constant, Name, BinOp, UnaryOp, BoolOp, Compare, Call, Attribute, Subscript,
+Slice, Lambda, List, Tuple, Set, Dict, ObjectLit, Yield, arguments, arg, Alias,
+MatchValue, MatchSingleton, MatchSequence, MatchMapping, MatchAs, MatchOr,
+TypeAlias, TypeAssert, TypeNonNull, TypeQuery, Await, Go, Defer, Select,
+SelectCase, ChanType, Switch, SwitchCase, Labeled, ListComp, DictComp, SetComp,
+Comprehension, Instanceof, ConceptDef, ConstexprDecl,
+TypeName, TypeLiteral, TypeOptional, TypeUnion, TypeIntersect, TypeKeyof,
+TypeConditional, TypeMapped, TypeInfer, TypeTemplate, ChanRecv, ChanSend
+```
+
+通过不同的宏参数展开：
+
+- `LAX_FWD(T)` → `class T;`（前向声明）；
+- `LAX_VISIT_DEFAULT(T)` → `virtual void visitT(T& n);`（Visitor 方法声明）；
+- 节点类自身用 `LAX_ACCEPT(ClassName)` 实现 `accept()`。
+
+## 5. 节点定义模式
+
+每个节点类按统一模式定义，例如：
+
+```cpp
+class Assign : public AST {
+public:
+    std::vector<AST*> targets;
+    AST* value = nullptr;
+    const char* clsName() const override { return "Assign"; }
+    LAX_ACCEPT(Assign)
+    std::vector<std::string> fields() const override { return {"targets", "value"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr*", "expr"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c = targets; c.push_back(value); return c;
+    }
+    LAX_GETFIELD_BEGIN
+        LAX_GETFIELD("targets", targets)
+        LAX_GETFIELD("value", value)
+    LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN
+        LAX_SETFIELD("targets", targets)
+        LAX_SETFIELD("value", value)
+    LAX_SETFIELD_END
+};
+```
+
+宏 `LAX_GETFIELD_BEGIN/END` 与 `LAX_SETFIELD_BEGIN/END` 生成函数框架，中间的 `LAX_GETFIELD/LAX_SETFIELD` 列出字段。
+
+## 6. 操作符枚举
+
+```cpp
+enum BinOpType : int64_t { Add, Sub, Mult, Div, FloorDiv, Mod, Pow,
+                           LShift, RShift, BitOr, BitXor, BitAnd };
+enum UnaryOpType : int64_t { UAdd, USub, Not, Invert };
+enum CmpOpType : int64_t { Eq, NotEq, Lt, LtE, Gt, GtE, Is, IsNot, In, NotIn };
+enum BoolOpType : int64_t { And, Or };
+```
+
+以 `int64_t` 存储，便于与常量值统一；`binOpName()` 等函数提供名称映射，用于 `dump()` 与反汇编。
+
+## 7. Visitor
+
+`Visitor` 为每个节点提供默认实现 `visitXxx(T&)`（定义在 `ast.cpp`，需完整类型）。节点通过 `accept()` 双分发：
+
+```cpp
+void Assign::accept(Visitor& v) override { v.visitAssign(*this); }
+```
+
+`Visitor::visit(AST*)` 与 `visit(const vector<AST*>&)` 提供便捷入口。
+
+## 8. JSON dump
+
+`AST::dump()` 递归输出 JSON：
+
+```json
+{
+  "node": "FunctionDef",
+  "line": 1,
+  "name": "greet",
+  "args": { "node": "arguments", ... },
+  "body": [ ... ]
+}
+```
+
+- 字符串用 `jsonEscape()` 转义；
+- `AST*` 字段递归 `dump()`；
+- `vector<AST*>` 输出数组；
+- 标量按类型输出。
+
+`repr()` 提供 Python 风格的紧凑表示。`lax ast <file>` 直接打印 `mod->dump()`。

@@ -1,0 +1,37 @@
+# API 实现文档总览
+
+本目录描述 x-lang 各模块的**具体实现**：数据结构、算法、代码生成策略与工程取舍。对外接口行为请见 [API 文档](../api/README.md)。
+
+## 实现层次
+
+```
+前端          lexer → parser → ast
+                              ↓
+中端          compiler（作用域/闭包/代码生成/优化）
+                              ↓
+IR            ir（指令集/程序结构/序列化）
+                       ↓              ↓
+后端          vm（解释执行）      jit（本地代码生成）
+                       ↘              ↙
+运行时支撑    obj（对象模型） / builtins / ext_api
+```
+
+## 文档索引
+
+| 文档 | 对应源码 | 内容 |
+|------|----------|------|
+| [词法与语法分析](LEXER_PARSER.md) | `lexer.{h,cpp}`、`parser.{h,cpp}` | Token 结构、缩进栈、关键字、递归下降、运算符优先级、f-string 分段 |
+| [AST 实现](AST.md) | `ast.{h,cpp}` | 节点基类、X 宏节点清单、Visitor 双分发、反射字段、JSON dump |
+| [编译器实现](COMPILER.md) | `compiler.{h,cpp}` | 函数上下文树、作用域解析、闭包 cell/free、代码生成、import、推导式、模式匹配、优化 |
+| [IR 与序列化](IR.md) | `ir.{h,cpp}` | Op 指令集、操作数编码、IRProgram 结构、二进制序列化、反汇编 |
+| [VM 实现](VM.md) | `vm.{h,cpp}` | Frame 布局、execute 主循环、调用约定、参数绑定、生成器、模块加载、回溯 |
+| [JIT 实现](JIT.md) | `jit.{h,cpp}`、`jit_backends*.cpp` | 热点探测、可编译子集、编译流程、慢速路径、Assembler 抽象、四平台后端 |
+| [对象模型实现](OBJECTS.md) | `value.h`、`obj.{h,cpp}`、`builtins.cpp` | Value tagged union、引用计数、ObjType、方法表、内建类型方法、内置模块注册 |
+| [并发实现](CONCURRENCY.md) | `compiler.cpp`、`vm.cpp`、`obj.h/.cpp` | go/chan/select/await/defer 的编译与运行时实现、线程安全 |
+| [打包与扩展实现](PACKAGING.md) | `main.cpp`、`ext_api.cpp`、`abi.h`、`ir.cpp` | IR 序列化落盘、自拼接打包、嵌入模式启动、dlopen 与内嵌扩展 |
+
+## 阅读建议
+
+1. 先读 [架构文档](../ARCHITECTURE.md) 建立全局视图；
+2. 按「前端 → 中端 → IR → 后端 → 运行时支撑」顺序阅读；
+3. 结合源码中的注释交叉验证，实现文档描述设计意图，源码是最终事实来源。

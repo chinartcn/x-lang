@@ -1,0 +1,414 @@
+# 语言参考
+
+本文档描述 x-lang 程序的语法与语义。仅描述语言层面，不含实现细节。
+
+## 1. 词法
+
+### 1.1 注释与缩进
+
+```python
+# 单行注释，直到行尾
+
+if True:
+    print("缩进用一个 tab 或若干空格表示")
+    if True:
+        print("同一代码块内的缩进必须一致")
+```
+
+块由缩进划分，进入块产生 `INDENT`，离开块产生 `DEDENT`。
+
+### 1.2 标识符与关键字
+
+标识符由字母、下划线开头，可包含数字与下划线。
+
+关键字：
+
+```text
+import from def class interface enum
+if elif else for while in is not and or
+pass break continue return yield lambda match case
+global nonlocal assert True False None Object as
+async await go defer select chan implements
+satisfies instanceof switch concept constexpr
+```
+
+### 1.3 数字
+
+```python
+42          # 十进制
+1_000       # 下划线分隔
+0xFF        # 十六进制
+0o17        # 八进制
+0b1010      # 二进制
+3.14        # 浮点
+.5          # 浮点
+1e10        # 科学计数
+```
+
+### 1.4 字符串
+
+```python
+a = "双引号"
+b = '单引号'
+c = """三引号
+多行字符串"""
+d = r"\d+"                      # 原始串，不转义
+e = f"Hello, {name}! {1+2}"     # 插值串，{} 内为表达式
+```
+
+支持常见转义：`\n`、`\t`、`\r`、`\\`、`\"`、`\'` 等。
+
+### 1.5 字面量容器
+
+```python
+lst = [1, 2, 3]
+tup = (1, 2)
+one = (1,)          # 单元素元组
+st = {1, 2, 3}
+d = {"a": 1, "b": 2}
+obj = Object { name: "test", nested: [1, 2] }
+```
+
+## 2. 数据类型
+
+| 类型 | 说明 | 示例 |
+|------|------|------|
+| `int` | 64 位有符号整数 | `42`、`-7` |
+| `float` | 双精度浮点 | `3.14` |
+| `bool` | 布尔 | `True`、`False` |
+| `NoneType` | 空值 | `None` |
+| `str` | 字符串 | `"abc"` |
+| `list` | 列表（可变） | `[1, 2]` |
+| `tuple` | 元组（不可变） | `(1, 2)` |
+| `set` | 集合 | `{1, 2}` |
+| `dict` | 字典（保序） | `{"a": 1}` |
+| `range` | 整数序列 | `range(5)`、`range(1, 10, 2)` |
+
+用 `type(x)` 获取类型对象，`isinstance(x, T)` 判断类型。
+
+## 3. 运算符与优先级
+
+从高到低：
+
+| 优先级 | 运算符 |
+|--------|--------|
+| 后缀 | `a[i]`、`a[i:j]`、`a.attr`、`f(...)` |
+| 幂 | `**`（右结合） |
+| 一元 | `+x` `-x` `~x` `not x` |
+| 乘除 | `*` `/` `//` `%` |
+| 加减 | `+` `-` |
+| 移位 | `<<` `>>` |
+| 位与 | `&` |
+| 位异或 | `^` |
+| 位或 | `\|` |
+| 比较 | `==` `!=` `<` `<=` `>` `>=` `is` `is not` `in` `not in` |
+| 布尔与 | `and` |
+| 布尔或 | `or` |
+| 条件/λ | `x if cond else y`、`lambda ...: ...` |
+
+增强赋值：`+=`、`-=`、`*=`、`/=`、`//=`、`%=`、`**=`、`<<=`、`>>=`、`&=`、`^=`、`|=`。
+
+**切片**：`a[lower:upper:step]`，各部分可省略；`a[::-1]` 反转，`a[1:]` 取尾部。
+
+## 4. 语句
+
+### 4.1 赋值
+
+```python
+x = 1
+a, b = 1, 2              # 序列解包
+x: int = 42              # 带注解
+x += 1
+lst[0] = 9
+obj.field = "value"
+```
+
+### 4.2 条件与循环
+
+```python
+if x > 10:
+    print("big")
+elif x > 5:
+    print("medium")
+else:
+    print("small")
+
+for i in range(10):
+    if i == 3: continue
+    if i == 8: break
+    print(i)
+
+while n > 0:
+    n -= 1
+```
+
+**标签 break**：
+
+```python
+outer:
+    for i in range(10):
+        for j in range(10):
+            if i * j == 6:
+                break outer    # 跳出外层循环
+```
+
+### 4.3 模式匹配
+
+```python
+match value:
+    case 1:
+        print("one")
+    case [a, b]:
+        print(a, b)
+    case {"key": k}:
+        print(k)
+    case Point(x=0, y=y):
+        print(y)
+    case [1, 2] | [3, 4]:
+        print("or")
+    case other:
+        print(other)
+```
+
+支持值模式、单例模式、序列模式、映射模式、类模式、`as` 绑定、`|` 或模式、通配符 `_`。
+
+### 4.4 switch
+
+```python
+switch x:
+    case 1:
+        return "one"
+    case 2, 3:
+        return "two or three"
+    case "str":
+        return "string"
+    default:
+        return "other"
+```
+
+### 4.5 断言与作用域
+
+```python
+assert x >= 0, "x must be non-negative"
+
+g = 0
+def f():
+    global g
+    g = 1
+
+def outer():
+    c = 0
+    def inner():
+        nonlocal c
+        c += 1
+    return inner
+```
+
+## 5. 函数
+
+### 5.1 定义与调用
+
+```python
+def greet(name: str = "world", n: int = 3) -> str:
+    """返回问候语"""
+    return f"Hello, {name}!" * n
+
+greet()
+greet("Alice")
+greet(name="Bob", n=2)
+```
+
+```python
+def f(*args, **kwargs):   # 可变位置/关键字参数
+    ...
+```
+
+### 5.2 lambda 与闭包
+
+```python
+f = lambda a, b=2: a + b
+
+def counter():
+    n = 0
+    def inc():
+        nonlocal n
+        n += 1
+        return n
+    return inc
+```
+
+### 5.3 生成器
+
+```python
+def gen():
+    yield 1
+    yield 2
+    yield 3
+
+for v in gen():
+    print(v)
+```
+
+### 5.4 装饰器
+
+```python
+@decorator
+@decorator2(arg=1)
+def f():
+    ...
+```
+
+装饰器在定义时应用于函数，参数形式与调用一致。
+
+### 5.5 推导式
+
+```python
+squares = [x*x for x in range(5)]
+evens   = [x for x in range(10) if x % 2 == 0]
+uniq    = {x for x in [1, 1, 2]}
+mapping = {k: k*2 for k in [1, 2, 3]}
+```
+
+## 6. 面向对象
+
+### 6.1 类与继承
+
+```python
+class Animal:
+    species = "unknown"
+
+    def __init__(self, name: str, legs: int = 4):
+        self.name = name
+        self.legs = legs
+
+    def speak(self) -> str:
+        return f"{self.name} speaks"
+
+class Dog(Animal):
+    def speak(self):
+        return "woof"
+```
+
+### 6.2 接口与实现检查
+
+```python
+interface Shape:
+    def area(self) -> float:
+        pass
+
+class Circle(Shape):
+    def area(self):
+        return 3.14
+```
+
+`class C(Interface):` 会在编译期检查接口方法是否齐全，缺失则报编译错误。
+
+### 6.3 枚举
+
+```python
+enum Color:
+    RED = 1
+    GREEN
+    BLUE = 3
+```
+
+### 6.4 运算符重载
+
+```python
+class Vec:
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+    def __add__(self, other):
+        return Vec(self.x + other.x, self.y + other.y)
+    def __eq__(self, other):
+        return self.x == other.x and self.y == other.y
+```
+
+### 6.5 参数属性
+
+```python
+class PBox:
+    def __init__(self, private id: int, public name: str):
+        pass        # id、name 自动赋值为 self.id、self.name
+```
+
+## 7. 类型系统
+
+```python
+x: int = 42
+z: int | string = 1              # 联合类型
+
+def identity<T>(value: T) -> T:  # 泛型
+    return value
+
+s = 42 as string                 # 转换
+t = 42 satisfies int             # 运行时满足检查
+b = obj instanceof MyClass       # 类型判断
+u = typeof 42                    # 类型查询 → "int"
+n = value!                       # 非空断言
+
+type MyInt = int                 # 类型别名
+constexpr LIMIT = 10 * 10        # 编译期常量
+
+concept Numeric:
+    def check(x) -> bool:
+        pass
+def f<T: Numeric>(x: T) -> T:
+    return x
+```
+
+类型注解、`concept`、泛型参数作为元数据保留，可用于反射；`as`、`satisfies`、`instanceof`、`typeof`、`!` 在运行时求值。
+
+## 8. 模块与导入
+
+```python
+import os
+import math as m
+from sys import argv
+from os import getcwd, listdir
+
+print(os.getcwd(), argv, m.sqrt(4))
+```
+
+- 内置模块：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`
+- 文件模块：`import mymodule` 会在当前目录（及编译搜索目录）查找 `mymodule.x`
+
+## 9. 并发
+
+```python
+async def compute(x):
+    return x * 2
+r = await compute(21)          # 驱动协程到完成
+
+def work(n):
+    print(n)
+
+go work(1)                     # 新线程执行
+
+ch = make(chan int, 4)         # 缓冲大小为 4 的通道
+ch <- 10                       # 发送
+v = <-ch                       # 接收
+ch.try_send(20)                # 非阻塞发送
+ok, val = ch.try_recv()        # 非阻塞接收（示意）
+
+def cleanup():
+    print("bye")
+
+def run():
+    defer cleanup()            # 返回前执行（LIFO）
+    return 1
+```
+
+`select` 语法见 [特性总览](../FEATURES.md)；通道方法见 [内建类型方法](TYPES.md)。
+
+## 10. 异常与回溯
+
+运行时错误（如未定义名称、类型错误、断言失败）会终止程序并打印：
+
+```text
+运行时错误: NameError: 名 'foo' 未定义
+回溯 (最近调用在上):
+  File "app.x", line 10, in <module>
+```
+
+错误信息含文件名、行号与列号。

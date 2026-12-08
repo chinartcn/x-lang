@@ -1,0 +1,129 @@
+# 特性总览
+
+本文档列出 x-lang 语言与运行时的全部能力。语法与接口细节见 [API 文档](api/README.md)，实现原理见 [实现文档](Achieve/README.md)。
+
+## 1. 语言基础
+
+### 1.1 词法与字面量
+
+| 能力 | 说明 |
+|------|------|
+| 缩进块 | Python 风格，`INDENT` / `DEDENT` 由缩进栈产生 |
+| 注释 | `#` 到行尾 |
+| 整数 | 十进制、`0x` 十六进制、`0o` 八进制、`0b` 二进制，支持 `_` 分隔（如 `1_000`） |
+| 浮点 | `3.14`、`.5`、`1e10` |
+| 字符串 | 单引号/双引号、三引号多行串、`r"..."` 原始串、`f"..."` 插值串 |
+| 常量 | `None`、`True`、`False` |
+
+### 1.2 运算符
+
+| 类别 | 运算符 |
+|------|--------|
+| 算术 | `+` `-` `*` `/` `//` `%` `**` |
+| 位运算 | `<<` `>>` `&` `\|` `^` `~` |
+| 比较 | `==` `!=` `<` `<=` `>` `>=` `is` `is not` `in` `not in` |
+| 布尔 | `and` `or` `not` |
+| 增强赋值 | `+=` `-=` `*=` `/=` `//=` `%=` `**=` `<<=` `>>=` `&=` `\|=` `^=` |
+| 下标/切片 | `a[i]`、`a[1:]`、`a[::2]`、`a[1:5:2]` |
+
+### 1.3 数据结构
+
+- 标量：`int`（64 位）、`float`（double）、`bool`、`None`
+- 容器：`str`、`list`、`tuple`、`set`、`dict`（保序）、`range`
+- 对象字面量：`Object { name: "test", nested: [1, 2] }`
+- 切片对象：由 `low:high:step` 构造，作为下标传给容器
+
+## 2. 控制流
+
+| 特性 | 示例 |
+|------|------|
+| 条件 | `if x > 10: ... elif x > 5: ... else: ...` |
+| 循环 | `for i in items: ...`、`while x > 0: ...` |
+| 中断 | `break`、`continue`、标签 break（`outer:` + `break outer`） |
+| 模式匹配 | `match x:` + `case 1:` / `case [a, b]:` / `case {"key": k}:` / `case _:` |
+| 多分支 | `switch x:` + `case 1, 2:` / `default:` |
+| 断言 | `assert cond, "message"` |
+| 其他 | `pass`、`return`、`yield` |
+
+## 3. 函数与作用域
+
+- `def` 定义函数，支持默认参数、关键字参数、`*args`、类型注解、返回注解
+- `lambda` 匿名函数
+- 闭包：内层函数捕获外层变量，由编译器 `cell` / `free` 机制实现
+- `global` / `nonlocal` 声明
+- 生成器：`yield` 产出值，函数标记为生成器后惰性执行
+- 装饰器：`@decorator`、`@decorator2(arg=1)`
+- 文档字符串：函数/类首条字符串表达式作为 `doc` 元数据
+- 推导式：`[x*x for x in range(5)]`、`{k: k*2 for k in keys}`、`{x for x in xs if ...}`
+
+## 4. 面向对象
+
+- `class` 定义类，支持继承、实例属性、方法、`self`
+- `interface` 定义接口；`class C(I):` 的 `implements` 由编译器在编译期检查接口方法是否存在
+- `enum` 定义枚举，成员自动/显式赋值
+- 特殊方法：`__init__`、`__add__`、`__eq__` 等运算符重载
+- 参数属性：构造方法参数可标注 `private` / `public` / `readonly`，自动赋值给 `self`
+- 类变量注解与反射信息（`__annotations__` 风格）
+
+## 5. 类型系统
+
+| 特性 | 示例 |
+|------|------|
+| 类型注解 | `x: int = 42`、`def f(a: str) -> int:` |
+| 泛型 | `def identity<T>(value: T) -> T:` |
+| 类型转换 | `s = n as string` |
+| 运行时检查 | `n satisfies int`、`obj instanceof Class` |
+| 类型查询 | `typeof n` |
+| 非空断言 | `u = n!` |
+| 联合/可选类型 | `z: int \| string = 1`、`T?` |
+| 类型别名 | `type MyInt = int` |
+| 高级类型 | `keyof`、`infer`、条件类型、映射类型、类型模板（AST/反射层） |
+| 概念约束 | `concept Numeric:` + `def f<T: Numeric>(x: T)` |
+| 常量 | `constexpr LIMIT = 10 * 10`、`constexpr def ...` |
+
+**实现层级说明**：注解、泛型参数、`concept`、接口列表以元数据形式保存在 IR 中，供反射使用；`as` / `satisfies` / `instanceof` / `typeof` / `!` 有对应字节码指令并在运行时求值。
+
+## 6. 并发
+
+| 特性 | 示例 |
+|------|------|
+| 协程 | `async def f(): ...` + `await f()` |
+| goroutine | `go f(args)` — 新线程异步执行 |
+| 通道 | `ch = make(chan int, 4)`、`ch <- v`、`<-ch` |
+| 非阻塞收发 | `ch.try_send(v)`、`ch.try_recv()` |
+| 多路选择 | `select` + `case ch <- v:` / `case v <- ch:` |
+| 延迟执行 | `defer f()` — 函数返回前按 LIFO 执行 |
+
+## 7. 模块与 I/O
+
+- `import os`、`from sys import argv`
+- 内置模块：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`
+- 文件：`open()` 返回文件对象，支持 `read` / `readline` / `readlines` / `write` / `close` / `flush` / `tell` / `seek`
+- 标准输入输出：`print`、`input`
+
+## 8. 内置函数与反射
+
+- 类型转换：`int`、`float`、`str`、`bool`、`list`、`tuple`、`set`、`dict`、`range`、`object`
+- 数学：`abs`、`round`、`pow`、`min`、`max`、`sum`
+- 序列：`sorted`、`reversed`、`enumerate`、`zip`、`map`、`filter`、`iter`、`next`、`all`、`any`
+- 反射：`type`、`isinstance`、`issubclass`、`hasattr`、`getattr`、`setattr`、`delattr`、`dir`、`callable`、`len`、`hash`、`repr`、`id`
+- 字符串：`chr`、`ord`、`hex`、`oct`、`bin`、`format`
+- 元编程：`compile`、`exec`、`eval`、`locals`、`globals`、`ast.parse/dump/walk`、`tokenize.tokenize`
+- 其他：`open`、`input`、`make`、`sleep1ms`
+
+完整签名见 [内置函数](api/BUILTINS.md)、[标准库](api/STDLIB.md)、[内建类型方法](api/TYPES.md)。
+
+## 9. 执行引擎与工程能力
+
+| 能力 | 说明 |
+|------|------|
+| 字节码 IR | 每条指令有固定/变长编码，可 `lax ast --disasm` 查看 |
+| 栈式 VM | 每帧含局部变量槽、cell、栈、指令指针、defer 列表 |
+| JIT | 热点阈值 20 次调用；x86-64 / x86-32 / arm64 / arm32 后端 |
+| IR 序列化 | 二进制格式 `LAXIR\0` + 版本 + 常量池/名字池/函数表等 |
+| 独立打包 | `lax build` 将自身可执行文件 + IR + `LAXTRAIL` trailer 拼接 |
+| 扩展 ABI | `dlopen` 加载 `.so`，可在打包时把 `.so` 字节内嵌进产物 |
+| 错误诊断 | 带文件/行/列的 `XError`，运行时错误附调用回溯 |
+| 调试 | `--trace` 执行跟踪、`LAX_JIT_TRACE` JIT 跟踪 |
+
+详见 [架构文档](ARCHITECTURE.md)。

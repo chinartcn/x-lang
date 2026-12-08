@@ -1,0 +1,211 @@
+# 编译器实现
+
+对应源码：`src/compiler.h`、`src/compiler.cpp`。
+
+## 1. 职责与入口
+
+`Compiler` 把 AST 编译为 `IRProgram`。对外入口：
+
+- `compileSource(src, sourceName)`：编译源码字符串；
+- `compileFile(path)`：通过 `CompileOptions::readFile` 读取文件后调用前者。
+
+`CompileOptions` 提供：
+
+| 字段 | 用途 |
+|------|------|
+| `searchDirs` | import 文件模块查找目录 |
+| `optimize` / `foldConstants` | 优化开关 |
+| `readFile` | 可注入的文件读取回调 |
+| `moduleCache` / `moduleNameCache` | 模块缓存，防止循环 import |
+
+## 2. 编译流程
+
+```
+compileSource
+  ├─ Lexer::tokenize() → Parser::parseModule() → AST
+  ├─ buildCtxTree(mod)       构建函数上下文树
+  ├─ collectScopes(node, ctx) 收集作用域
+  ├─ resolveScope(ctx)        解析变量归属（Local/Cell/Free/Global/Builtin）
+  ├─ assignIRIndices(ctx)     分配函数/类 IR 索引
+  ├─ genFunction(ctx)         逐函数生成字节码
+  └─ optimize()               跳转链合并
+```
+
+## 3. 函数上下文树
+
+`FnCtx` 表示 AST 嵌套与作用域的对应关系：
+
+```cpp
+struct FnCtx {
+    ast::AST* node;          // Module / FunctionDef / Lambda / ClassDef
+    Scope* scope;
+    FnCtx* parent;
+    FnCtx* parentScopeCtx;   // 作用域级父（方法跳过类体）
+    bool isModule, isClassBody, isGenerator;
+    std::vector<FnCtx*> children;
+    uint32_t irIdx;          // IRFunc 索引
+    uint32_t classIdx;       // ClassDef → IRClass 索引
+};
+```
+
+`buildCtxTree()` 遍历 AST 建立这棵树；`findCtxFor()` 从给定上下文查找某个 AST 节点对应的上下文。
+
+**方法跳过类体**：`parentScopeCtx` 与 `scope->parent` 在方法场景中跳过类作用域，直接指向外层函数/模块作用域，符合 Python 作用域语义。
+
+## 4. 作用域与闭包分析
+
+### 4.1 Scope
+
+```cpp
+enum class VarKind { Local, Cell, Free, Global, Builtin };
+struct Scope {
+    enum class Kind { Module, Function, Class } kind;
+    Scope* parent;
+    unordered_map<string, VarInfo> vars;
+    unordered_set<string> reads, globalDecl, nonlocalDecl;
+    vector<string> cellvars, freevars, params;
+    int n_slots = 0;   // 局部变量槽计数（含参数）
+};
+```
+
+`allocSlot()` 分配局部变量槽。
+
+### 4.2 解析过程
+
+`collectScopes()` 遍历 AST：
+
+- 函数/模块/类体各建一个 `Scope`；
+- 记录参数、赋值目标为 Local；
+- 记录 `global` / `nonlocal` 声明；
+- 记录所有名字读取到 `reads`。
+
+`resolveScope(ctx)` 递归解析：
+
+1. `resolveInScope(s)` 对当前作用域：
+   - 在 `reads` 中但不在本地定义、也不在 `globalDecl` 的名字 → 向上查找；
+   - 若在外层作用域被定义为 Local 且被内层读取 → 外层标记为 **Cell**，内层标记为 **Free**；
+   - `globalDecl` → Global；`nonlocalDecl` → 继承外层 Free/Cell；
+   - 找不到 → 假定运行时从 Builtin/Global 查找。
+2. 递归处理子上下文。
+
+结果写入 `VarInfo { kind, index }`，`index` 对 Local/Cell/Free 是槽索引。
+
+### 4.3 代码生成中的变量访问
+
+- Local → `OP_LOAD_LOCAL` / `OP_STORE_LOCAL`（u16 slot）；
+- Cell（本函数定义的捕获变量）→ `OP_LOAD_CELL` / `OP_STORE_CELL`；
+- Free（继承的捕获变量）→ `OP_LOAD_DEREF` / `OP_STORE_DEREF`；
+- Global → `OP_LOAD_GLOBAL` / `OP_STORE_GLOBAL`（u32 name_idx）。
+
+`FuncObj` 构造时，闭包通过 `OP_MAKE_FUNCTION` 的 `n_free` 与名字索引表绑定 cell。
+
+## 5. 代码生成
+
+### 5.1 Gen 结构
+
+```cpp
+struct Gen {
+    FnCtx* ctx;
+    Scope* scope;
+    vector<uint8_t> code;
+    vector<pair<size_t, size_t>> patches;   // 操作数位置 → 目标位置
+    vector<LoopCtx*> loops;
+    int nTemps;                              // 隐藏临时槽计数
+    int lastLine;
+    vector<pair<uint32_t, uint32_t>> lineTable;
+    int compContainerSlot;                   // 推导式容器槽
+    string pendingLabel;                     // 标签 break 用
+};
+```
+
+`emit/emitU8/emitU16/emitU32/emitI32` 写指令与操作数；`emitJump()` 返回操作数位置，`patchTo()` 回填；`emitConst()` / `addStrConst()` 维护常量池（去重）。
+
+### 5.2 语句生成
+
+`genStmt()` 用 `dynamic_cast` 分派各节点：
+
+- 赋值/增强赋值/注解赋值：先生成右侧值，再按目标类型（`Name`、`Attribute`、`Subscript`、解包）调用 `bindTargetStore()`；
+- `if/elif/else`、`while`、`for`：生成条件/迭代代码与跳转，`LoopCtx` 记录 `breakJumps` / `continueJumps`；
+- 标签 break：`pendingLabel` 与 `LoopCtx::label` 配合，`break outer` 回填到外层循环的跳转列表；
+- `match`：调用 `genPatternTest()` 与 `genPatternBind()`，失败跳转收集到 `fails` 并回填；
+- `switch`：编译为等值比较链；
+- `return`：生成值 + `OP_RETURN`；`OP_RETURN` 前由 VM 执行 defer；
+- `yield`：要求函数是生成器，生成 `OP_YIELD`；
+- `global/nonlocal/import` 等按作用域与模块表生成对应操作。
+
+函数末尾若无 `return`，自动补 `PUSH_CONST None; RETURN`。
+
+### 5.3 表达式生成
+
+`genExpr(node, g, needValue)`：
+
+- 常量 → `OP_PUSH_CONST`；
+- 名字 → `emitLoadName()`；
+- 二元/一元/比较 → 生成操作数 + 对应运算指令；
+- 调用 → `OP_CALL` / `OP_CALL_METHOD` / `OP_CALL_EXPAND`，`u16 npos, u16 nkw` 后跟 `nkw*u32` 关键字名索引；
+- 容器字面量 → `OP_BUILD_LIST/TUPLE/SET/DICT/OBJECT`；
+- 下标/切片 → `genIndexValue()`，切片生成 `OP_BUILD_SLICE`（flags 位标记 lower/upper/step 是否存在）；
+- lambda → `OP_MAKE_FUNCTION`，标记 `FF_LAMBDA`；
+- 生成器函数 → 标记 `FF_GENERATOR`；
+- `as` / `satisfies` → `OP_TYPE_CHECK`（mode 0/1）；`instanceof` → mode 2；`!` → `OP_NON_NULL`；`typeof` → `OP_TYPEOF`；
+- `await` → `OP_AWAIT`；`go` / `defer` → `OP_GO` / `OP_DEFER`（含 `isMethod`、`npos`、`nkw`）；
+- 通道发送/接收 → `OP_CHAN_SEND` / `OP_CHAN_RECV` / `OP_CHAN_TRY_RECV` / `OP_CHAN_TRY_SEND`。
+
+### 5.4 import 处理
+
+`isBuiltinModuleName()` 判断内置模块；文件模块按 `searchDirs` 查找并调用 `compileModuleSource()`，结果缓存于 `moduleCache`（path → func idx）与 `moduleNameCache`（name → func idx）。编译期把 AST 节点映射到模块表索引，生成 `OP_IMPORT_MODULE`（u32 module_idx）与 `OP_IMPORT_ATTR`（u32 name_idx）。
+
+### 5.5 推导式
+
+`genListComp/genSetComp/genDictComp` 共用 `genCompLevel()`。单层结构：
+
+```
+BUILD_LIST 0 → slot C
+<iter> GET_ITER → slot I
+loop:
+  LOAD I; FOR_ITER end; STORE target
+  <ifs 失败 → JUMP loop>
+  LOAD C; LOAD_METHOD append; <elt>; CALL_METHOD 1; POP
+  JUMP loop
+end:
+  LOAD C
+```
+
+多层通过递归 `genCompLevel()` 实现，字典推导式额外生成 key 表达式。
+
+### 5.6 类与接口
+
+- `class` 生成 `OP_MAKE_CLASS`（u32 class_idx, u16 n_bases, u16 n_free + 名字索引）；
+- `interface` 生成 `OP_MAKE_INTERFACE`，`IRClass.flags` 带 `CF_INTERFACE`；
+- `enum` 带 `CF_ENUM`；
+- `implements` 检查：编译期预收集 `interfaceMethods`（接口名 → 方法名列表），类定义处逐一验证方法存在；接口名同时写入 `IRClass.interfaces` 作反射元数据。
+
+### 5.7 参数属性
+
+若方法参数带 `private` / `public` / `readonly` 修饰，且所在函数为类方法，则在函数体开头生成：
+
+```
+LOAD_LOCAL 0        # self
+LOAD_LOCAL i        # 参数
+STORE_ATTR name
+```
+
+## 6. 常量折叠与优化
+
+- `constFoldExpr()` / `constFoldExprWithArgs()` 对二元/一元运算的字面量表达式做编译期求值；
+- `constexpr` 常量与函数注册到 `typeAliases` / `constexprFuncs` 等表，调用时尝试折叠；
+- `optimize()` 做**跳转链合并**：对 `OP_JUMP`、`OP_JUMP_IF_*`、`OP_FOR_ITER`，若跳转目标是纯 `OP_JUMP`，递归跟随（最多 64 步）到链尾并回填相对偏移；
+- 常量池与名字池在 `IRProgram::addConst/addName` 时去重；
+- 明确**不做指令删除类优化**，以免破坏相对跳转偏移。
+
+## 7. 反射元数据
+
+`IRFunc` 保存：
+
+- `param_anno_idx`：参数注解常量索引；
+- `return_anno_idx`：返回注解；
+- `doc_idx`：文档字符串；
+- `type_params`：泛型参数名；
+- `lineTable`：`(code_offset, line)` 行号表，仅行号变化时记录。
+
+`IRClass` 保存接口名、类级变量注解与文档字符串。这些数据供运行时反射（`__doc__`、`__annotations__` 等）使用。
