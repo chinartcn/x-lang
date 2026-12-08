@@ -333,7 +333,7 @@ JitFn JitEngine::compileWithConsts(const IRFunc& fn, const std::vector<IRConst>&
                 if (c.type == KC_INT) a->pushConstInt(c.i);
                 else if (c.type == KC_FLOAT) a->pushConstFloat(c.d);
                 else if (c.type == KC_BOOL) a->pushConstInt(c.b ? 1 : 0);
-                else if (c.type == KC_NONE) a->pushConstInt(0);   // None 用 tag 分支处理？
+                else if (c.type == KC_NONE) a->pushConstNone();   // 真正的 None（tag=NONE）
                 else { ok = false; }
                 break;
             }
@@ -423,25 +423,33 @@ JitFn JitEngine::compileWithConsts(const IRFunc& fn, const std::vector<IRConst>&
 
 // ---------------------------------------------------------------- 引擎
 JitFn JitEngine::lookup(const IRFunc* fn) {
+    std::lock_guard<std::mutex> lk(mu);
     auto it = cache.find(fn);
     return it != cache.end() ? it->second : nullptr;
 }
 
 void JitEngine::recordCall(const IRFunc* fn) {
-    if (!enabled || cache.count(fn)) return;
-    uint32_t& c = counts[fn];
-    if (++c >= THRESHOLD) {
-        // 尝试编译（需要常量池 → 通过全局当前程序访问）
-        // 常量池由 VM 设置：JitEngine::consts
-        if (consts) {
-            JitFn f = compileWithConsts(*fn, *consts);
-            if (f) cache[fn] = f;
-            else {
-                // 标记为不可编译（避免反复尝试）
-                counts[fn] = 0;
-                disabled.insert(fn);
-            }
-        }
+    // 先在锁内判断是否已缓存/已禁用并递增计数；编译放在锁外，
+    // 避免长时间持锁阻塞其他线程（编译本身不访问引擎的可变状态）。
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!enabled || cache.count(fn) || disabled.count(fn)) return;
+        uint32_t& c = counts[fn];
+        if (++c < THRESHOLD) return;
+    }
+    // 达到阈值：编译（consts 由 VM 在执行前设置，运行期不变）
+    const std::vector<IRConst>* cp = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        cp = consts;
+    }
+    if (!cp) return;
+    JitFn f = compileWithConsts(*fn, *cp);
+    std::lock_guard<std::mutex> lk(mu);
+    if (f) cache[fn] = f;
+    else {
+        counts[fn] = 0;
+        disabled.insert(fn);
     }
 }
 
@@ -454,11 +462,13 @@ void* JitEngine::allocExec(const std::vector<uint8_t>& codeBuf) {
     if (p == MAP_FAILED) return nullptr;
     memcpy(p, codeBuf.data(), codeBuf.size());
     __builtin___clear_cache((char*)p, (char*)p + codeBuf.size());
+    std::lock_guard<std::mutex> lk(mu);
     regions.push_back(p);
     return p;
 }
 
 JitEngine::~JitEngine() {
+    std::lock_guard<std::mutex> lk(mu);
     for (auto* p : regions) munmap(p, 4096);
 }
 

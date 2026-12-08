@@ -109,6 +109,9 @@ void registerBuiltins(VM& vm) {
         if (!clsV.isObj() || clsV.u.obj->type != ObjType::Class)
             vm2.runtimeError("isinstance() 的第二个参数必须是类型");
         auto* target = clsV.as<ClassObj>();
+        // 概念（结构化类型）：对象具备 concept 声明的方法集即视为其实例
+        if (target->isConcept)
+            return Value(typeCheckDesc(vm2, target->name, obj));
         if (target->isBuiltin) {
             switch (target->builtinType) {
                 case (int)ObjType::Int: return Value(obj.isInt() && !obj.isBool());
@@ -597,6 +600,11 @@ void registerBuiltins(VM& vm) {
     vm.builtins["set"] = builtinTypeClass(ObjType::Set);
     vm.builtins["dict"] = builtinTypeClass(ObjType::Dict);
     vm.builtins["range"] = builtinTypeClass(ObjType::Range);
+
+    // 同步原语：Lock() 返回互斥锁对象，配合 acquire/release 保护共享状态
+    vm.registerBuiltin("Lock", [](VM&, CallArgs&) -> Value {
+        return Value(new LockObj());
+    });
     (void)vm;
 }
 

@@ -1110,6 +1110,7 @@ void Compiler::genStmt(AST* node, Gen& g) {
         emitU16(g, (uint16_t)call->args.size());
         emitU16(g, (uint16_t)call->kw_names.size());
         for (auto& k : call->kw_names) emitU32(g, prog.addName(k));
+        emit(g, OP_POP);   // 语句位置：OP_GO 压入的 Task 句柄未使用，丢弃（任务仍后台运行）
         return;
     }
 
@@ -1728,6 +1729,29 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
         return;
     }
 
+    // go 作为表达式：生成 OP_GO（压入 Task 句柄），供 t = go f() 使用
+    if (auto* goNode = dynamic_cast<Go*>(node)) {
+        auto* call = dynamic_cast<Call*>(goNode->call);
+        if (!call) err("go 需要调用表达式", goNode->line);
+        bool isMethod = dynamic_cast<Attribute*>(call->func) != nullptr;
+        if (isMethod) {
+            auto* attr = dynamic_cast<Attribute*>(call->func);
+            genExpr(attr->value, g, true);
+            emit(g, OP_LOAD_METHOD); emitU32(g, prog.addName(attr->attr));
+        } else {
+            genExpr(call->func, g, true);
+        }
+        for (auto* a : call->args) genExpr(a, g, true);
+        for (auto* k : call->kw_values) genExpr(k, g, true);
+        emit(g, OP_GO);
+        emitU8(g, isMethod ? 1 : 0);
+        emitU16(g, (uint16_t)call->args.size());
+        emitU16(g, (uint16_t)call->kw_names.size());
+        for (auto& k : call->kw_names) emitU32(g, prog.addName(k));
+        if (!needValue) emit(g, OP_POP);   // 语句位置丢弃句柄（任务仍后台运行）
+        return;
+    }
+
     err(strfmt("未实现的表达式: ", node->clsName()), node->line);
 }
 
@@ -2202,11 +2226,10 @@ void Compiler::genCompLevel(Gen& g, const std::vector<AST*>& gens, size_t level,
 
     genExpr(gen->iter, g, true);
     emit(g, OP_GET_ITER);
-    int iterSlot = g.scope->allocSlot();
-    emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)iterSlot);
-
+    // 迭代器直接留在求值栈上（与普通 for 循环一致）：FOR_ITER 成功时保留
+    // 迭代器并压入 item，失败时弹出迭代器。绝不能每轮 LOAD_LOCAL 重复压入，
+    // 否则迭代器在栈上不断累积，污染外层 CALL 的栈布局。
     size_t loopStart = g.code.size();
-    emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)iterSlot);   // 迭代器副本入栈（FOR_ITER 需要栈顶）
     size_t exitJmp = emitJump(g, OP_FOR_ITER);
     // 绑定 target
     if (auto* nm = dynamic_cast<Name*>(gen->target)) emitStoreName(g, nm->id, nm->line);

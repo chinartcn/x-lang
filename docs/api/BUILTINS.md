@@ -149,12 +149,17 @@ exec(compile("x = 5", "<str>", "exec"))
 | 函数 | 说明 |
 |------|------|
 | `make(chan T[, cap]) -> chan` | 创建通道；`T` 为类型描述（如 `int`），`cap` 为缓冲容量，默认 0 |
+| `Lock() -> lock` | 创建可重入互斥锁，用于保护 goroutine 间的共享可变状态 |
 | `sleep1ms(ms) -> None` | 睡眠指定毫秒数 |
 
 ```python
 ch = make(chan int, 4)
 ch <- 1
 v = <-ch
+
+lock = Lock()
+lock.acquire()
+lock.release()
 ```
 
 ## 10. 装箱示例

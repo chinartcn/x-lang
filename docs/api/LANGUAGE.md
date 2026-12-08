@@ -357,7 +357,9 @@ def f<T: Numeric>(x: T) -> T:
     return x
 ```
 
-类型注解、`concept`、泛型参数作为元数据保留，可用于反射；`as`、`satisfies`、`instanceof`、`typeof`、`!` 在运行时求值。
+类型注解、泛型参数、接口列表作为元数据保留，可用于反射。`concept` 同时在运行时创建概念类型对象，`isinstance(x, C)` 会按概念声明的方法集做结构化检查。带约束的泛型函数 `def f<T: C>(x: T)` 在调用时校验实参：内置标量/容器类型宽松通过，自定义类型须具备概念要求的方法，否则抛 `TypeError`。`as`、`satisfies`、`instanceof`、`typeof`、`!` 在运行时求值。
+
+x-lang 是动态语言，类型系统的定位是**运行时约束检查**而非静态类型推导。
 
 ## 8. 模块与导入
 
@@ -383,7 +385,19 @@ r = await compute(21)          # 驱动协程到完成
 def work(n):
     print(n)
 
-go work(1)                     # 新线程执行
+t = go work(1)                 # 新线程执行，返回 Task 句柄
+t.join()                       # 等待完成（子线程异常在此重抛）
+t.done()                       # 查询是否完成
+
+# 共享可变状态用 Lock 保护
+class Counter:
+    def __init__(self):
+        self.n = 0
+        self.lock = Lock()
+    def bump(self):
+        self.lock.acquire()
+        self.n = self.n + 1
+        self.lock.release()
 
 ch = make(chan int, 4)         # 缓冲大小为 4 的通道
 ch <- 10                       # 发送

@@ -16,7 +16,7 @@ x-lang 的 JIT 是**函数级、热点触发、部分指令集**的本地代码�
 ```cpp
 class JitEngine {
 public:
-    static constexpr uint32_t THRESHOLD = 20;   // 热点阈值
+    static constexpr uint32_t THRESHOLD = 8;    // 热点阈值（实测折中值）
     JitFn lookup(const IRFunc* fn);             // 查缓存
     void recordCall(const IRFunc* fn);          // 计数 + 触发编译
     JitFn compile(const IRFunc& fn);
@@ -38,7 +38,7 @@ private:
 1. `VM::callFunction()` 每次调用函数时，若 JIT 启用且非 goroutine、非生成器、未被禁用：
    - `lookup(fn)` 查缓存；
    - 未命中则 `recordCall(fn)`；
-2. `recordCall()` 递增 `counts[fn]`；达到 `THRESHOLD = 20` 后：
+2. `recordCall()` 递增 `counts[fn]`；达到 `THRESHOLD = 8` 后：
    - 调用 `compileWithConsts(*fn, *consts)`；
    - 成功 → 写入 `cache`；
    - 失败 → 计数清零并加入 `disabled`，避免反复尝试；
@@ -179,7 +179,7 @@ void* JitEngine::allocExec(const vector<uint8_t>& codeBuf) {
 
 | 场景 | 原因 |
 |------|------|
-| goroutine 内（`inGoroutine`） | 避免并发 JIT 编译/执行的线程安全问题 |
+| goroutine 内（`thread_local inGoroutine`） | 避免并发 JIT 编译/执行的线程安全问题 |
 | 生成器函数（`FF_GENERATOR`） | 生成器帧可被挂起/恢复，本地栈假设不成立 |
 | 编译失败的函数 | 加入 `disabled` 集合，永久回退解释执行 |
 | `--no-jit` | 命令行强制关闭 |
@@ -187,3 +187,15 @@ void* JitEngine::allocExec(const vector<uint8_t>& codeBuf) {
 ## 9. 调试
 
 `LAX_JIT_TRACE=1` 时，JIT 命中会打印调用参数（见 `VM::callFunction()`），用于确认热点函数是否被编译。
+
+
+## 10. 正确性要点（回归修复）
+
+JIT 跑通与解释器一致的语义是硬性要求。以下为实测发现并修复的问题：
+
+1. **None 常量**：`KC_NONE` 曾被错误地编译为 `pushConstInt(0)`（tag=INT），导致 `return None` 在 JIT 下变成整数 0。现由 `Assembler::pushConstNone()` 生成 `tag=NONE, payload=0`。
+2. **取模/整除等运算**：`binaryIntOp` 只内联实现 ADD/SUB/MUL，但 `jitSupports` 曾允许 MOD/DIV/FLOORDIV/位运算走同一快路径，导致这些运算原样返回左操作数（如 `29 % 7` 得到 29）。现在 `binaryDispatch` 对非 `inlineArith` 运算强制走 helper。
+3. **一元负号/取反的 tag 偏移**：栈顶 Value 位于 `sp-16`（tag 在 -16，payload 在 -8）。`unaryNegDispatch` 与 `unaryNot` 曾从 `-8` 读取 tag（实为 payload），导致 int 被误判为对象、一元运算失败。现已改为从 `-16` 读取 tag，helper 参数指针也指向 Value 起点。
+4. **引擎线程安全**：`JitEngine` 的 `counts`/`cache`/`disabled`/`regions`/`consts` 由互斥锁保护，`recordCall` 在锁外执行编译以避免长时间持锁。
+
+`make test` 中的 JIT 一致性测试会对同一脚本在 JIT 开/关两种模式下运行并比对输出。

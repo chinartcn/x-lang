@@ -1,0 +1,19 @@
+# 编译产物
+build/
+*.o
+*.d
+*.so
+lax
+
+# 打包产物
+*.laxpkg
+
+# 运行时生成
+__pycache__/
+*.pyc
+.cache/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp

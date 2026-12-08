@@ -103,7 +103,7 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 
 `JitEngine` 采用调用计数触发：
 
-- `recordCall(fn)` 统计调用次数，达到 `THRESHOLD = 20` 后尝试编译；
+- `recordCall(fn)` 统计调用次数，达到 `THRESHOLD = 8` 后尝试编译；
 - `jitSupports(fn)` 检查函数字节码是否落在可编译子集；
 - `compileWithConsts()` 由平台 `Assembler` 生成机器码，`allocExec()` 用 `mmap(PROT_READ|WRITE|EXEC)` 分配可执行内存；
 - 生成的 `JitFn` 签名为 `int (*)(VM*, Frame*, Value*)`，返回 0 正常、1 错误、2 不支持（回退解释执行）；
@@ -116,13 +116,13 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 
 | 特性 | 实现要点 |
 |------|----------|
-| `go` | `OP_GO` 在 `std::thread` 中调用目标函数并 `detach`；异常打印到 stderr |
+| `go` | `OP_GO` 在新线程调用目标函数，返回可 `join()` 的 Task 句柄（结构化并发） |
 | `chan` | `ChanObj` 带缓冲队列与互斥量/条件变量，支持阻塞 `send/recv` 与非阻塞 `try_send/try_recv` |
 | `select` | 编译为对多个通道的 `try_recv/try_send` 轮询 |
 | `await` | `OP_AWAIT` 驱动生成器执行到完成，取最后一个 `yield` 值；非生成器直接返回 |
 | `defer` | 调用与参数压入当前帧的 `defers`，`OP_RETURN` 时逆序执行 |
 
-线程安全方面：`callStack` 为 `thread_local`，每个 goroutine 有独立回溯栈；模块加载使用 `modMutex`；goroutine 内禁用 JIT。
+线程安全方面（经 TSAN 验证无 data race）：对象引用计数为原子操作；`callStack` 与 `inGoroutine` 为 `thread_local`；`ModuleObj.attrs` 与 `JitEngine` 状态均加锁保护；模块加载使用 `modMutex`；用户级共享可变状态通过 `Lock()` 同步原语显式保护。
 
 ## 6. 模块与扩展
 

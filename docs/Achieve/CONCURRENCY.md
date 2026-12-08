@@ -2,7 +2,13 @@
 
 对应源码：`compiler.cpp`（代码生成）、`vm.cpp`（运行时）、`obj.h/.cpp`（通道对象）。
 
-x-lang 的并发由五个特性组成：`go`、`chan`、`select`、`await`、`defer`。它们共享一套指令扩展，但实现机制各不相同。
+x-lang 的并发由五个特性组成：`go`、`chan`、`select`、`await`、`defer`，另有同步原语 `Lock`。它们共享一套指令扩展，但实现机制各不相同。
+
+**线程安全基线**（改造后，经 TSAN 验证无 data race）：
+- `Obj::refcount` 为 `std::atomic<uint32_t>`，`incref/decref` 用 `fetch_add/fetch_sub(acq_rel)`；
+- `ModuleObj::attrs` 由 `std::mutex` 保护，全局读写走 `getGlobal/setGlobal`；
+- `VM::callStack` 与 `VM::inGoroutine` 均为 `thread_local`；
+- `JitEngine` 状态由互斥锁保护，goroutine 内禁用 JIT。
 
 ## 1. `go` — goroutine
 
@@ -12,19 +18,30 @@ x-lang 的并发由五个特性组成：`go`、`chan`、`select`、`await`、`de
 
 ### 1.2 运行时
 
+`go` 现在是**结构化并发**：`OP_GO` 压入一个可 `join()` 的 `TaskObj` 句柄。语句形式 `go f()` 会丢弃该句柄（任务仍后台运行），表达式形式 `t = go f()` 保留句柄。
+
 `VM::execute()` 的 `OP_GO` 分支：
 
 ```cpp
-std::thread([this, callable, args]() mutable {
-    try { callValue(callable, args); }
-    catch (XError& e) { fprintf(stderr, "goroutine 错误: %s\n", e.what()); }
-}).detach();
+auto state = std::make_shared<TaskState>();   // 共享状态：mutex/cv/done/result/error
+auto* task = new TaskObj(state);
+task->thread = std::thread([this, callable, args, state]() mutable {
+    inGoroutine = true;                       // thread_local：子线程禁用 JIT
+    Value result; std::string error;
+    try { result = callValue(callable, args); }
+    catch (XError& e) { error = e.what(); }
+    catch (std::exception& e) { error = e.what(); }
+    { std::lock_guard<std::mutex> lk(state->mu);
+      state->result = std::move(result); state->error = std::move(error); state->done = true; }
+    state->cv.notify_all();
+});
+push(Value(task));                            // 句柄压栈供表达式使用
 ```
 
-- 新线程调用 `callValue()`，线程 `detach`；
-- 异常只打印到 stderr，不影响主线程；
-- `VM::inGoroutine` 标志在 goroutine 内禁用 JIT，避免并发编译问题；
-- `callStack` 为 `thread_local`，每个 goroutine 有独立回溯栈。
+- `TaskObj::join()` 等待 `done` 并返回结果；若子线程有错误，在**调用线程重新抛出** `RuntimeError`；
+- `TaskObj::done()` 查询完成状态；
+- `TaskObj` 析构时若线程仍 joinable 则 `detach`，共享状态由 `shared_ptr` 维持，避免 `std::terminate`；
+- `callStack` 与 `inGoroutine` 均为 `thread_local`，每个 goroutine 有独立回溯栈与 JIT 标志。
 
 ## 2. `chan` — 通道
 
@@ -110,23 +127,44 @@ for (auto it = frame.defers.rbegin(); it != frame.defers.rend(); ++it) {
 frame.defers.clear();
 ```
 
-## 6. 线程安全
+## 6. `Lock` — 同步原语
+
+`Lock()` 创建基于 `std::recursive_mutex` 的锁对象，方法：`acquire()`、`release()`、`try_acquire()`。用户用它保护 goroutine 间的共享可变状态：
+
+```python
+class Counter:
+    def __init__(self):
+        self.n = 0
+        self.lock = Lock()
+    def bump(self, k):
+        for i in range(k):
+            self.lock.acquire()
+            self.n = self.n + 1
+            self.lock.release()
+```
+
+## 7. 线程安全
 
 | 机制 | 说明 |
 |------|------|
 | `thread_local callStack` | 每个线程独立回溯栈，避免并发执行时帧指针串扰 |
-| `modMutex` | 模块加载/创建加锁（`loadModule`），避免 goroutine 并发导入重复创建 |
-| `inGoroutine` | goroutine 内禁用 JIT，规避 JIT 引擎缓存与代码生成的竞态 |
+| `thread_local inGoroutine` | 子线程独立标志，禁用 JIT；避免普通成员跨线程读写竞态 |
+| `std::atomic refcount` | 对象引用计数原子化，`incref/decref` 用 `fetch_add/fetch_sub(acq_rel)` |
+| `ModuleObj::mu` | 全局命名空间 `attrs` 加锁，`getGlobal/setGlobal` 线程安全 |
+| `JitEngine::mu` | JIT 引擎 `counts/cache/disabled/regions` 加锁 |
+| `modMutex` | 模块加载/创建加锁，避免重复创建 |
 | `ChanObj` 内部锁 | 通道队列用互斥量 + 条件变量保护，支持多生产者/消费者 |
-| 对象引用计数 | 非原子 `refcount`；共享对象跨线程传递时需使用者注意（现阶段约定：goroutine 参数按值复制 `Value`，对象由 VM 管理） |
+| `TaskState` 锁 | 任务完成状态与结果由互斥量 + 条件变量保护 |
 
-## 7. 与解释器的集成
+以上机制经 TSAN（`make test-san`）验证：`tests/regression.x` 中的多 goroutine + Lock 场景无 data race。
+
+## 8. 与解释器的集成
 
 所有并发指令都直接嵌入 `VM::execute()` 的主 `switch`，与其他指令共用求值栈与帧结构。`go` 创建新线程但复用 `callValue()`，因此 goroutine 可以调用任意函数（包括用户函数、内建函数、类构造）。
 
-## 8. 限制
+## 9. 限制
 
-- `go` 无返回值、无 join 机制，需通过 `chan` 通信；
-- `await` 是“驱动到完成”的协程，不是可挂起的多任务调度；
+- `go` 的返回值为 Task 句柄，可通过 `join()` 取回结果；不 join 则任务在后台运行（句柄丢弃时线程 detach）；
+- `await` 是"驱动到完成"的协程，不是可挂起的多任务调度；
 - `select` 为轮询实现，公平性与实时性不作保证；
-- 引用计数非原子，跨线程共享可变对象需谨慎。
+- 用户级共享可变对象需通过 `Lock` 显式同步——VM 保证自身数据结构线程安全，但不替用户同步语言级对象属性。

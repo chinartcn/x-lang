@@ -95,8 +95,10 @@ public:
     std::vector<std::string> argv;        // 命令行参数（sys.argv）
     // 活动帧（回溯）——thread_local：goroutine 线程各自独立
     static thread_local std::vector<Frame*> callStack;
+    // goroutine 标志必须是 thread_local：若为普通成员，跨线程读写本身即数据竞争，
+    // 且主线程的值会被子线程误读，导致子线程错误地启用 JIT 并写入共享引擎。
+    static thread_local bool inGoroutine;   // goroutine 内禁用 JIT
     std::mutex modMutex;                    // 模块加载锁（goroutine 安全）
-    bool inGoroutine = false;               // goroutine 内禁用 JIT
     // 概念注册表（名 → 逗号分隔方法名）——ConceptDef 编译期注册
     std::unordered_map<std::string, std::string> conceptMethods;
     std::unordered_map<std::string, Value> builtins;

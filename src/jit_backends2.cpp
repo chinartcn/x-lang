@@ -8,6 +8,11 @@ namespace lax {
 constexpr size_t OFF_LOCALS_START_32 = 4;   // x86-32 下 Frame::locals 偏移（32位指针）
 constexpr uint64_t T_NONE = 0, T_BOOL = 1, T_INT = 2, T_FLOAT = 3, T_OBJ = 4;
 
+// 只有内联真正实现的运算才能走 int/float 快路径；其余必须走 helper。
+static bool inlineArith(int op) {
+    return op == OP_BINARY_ADD || op == OP_BINARY_SUB || op == OP_BINARY_MUL;
+}
+
 // ===========================================================================
 // x86-32 后端（cdecl；SSE2 浮点）
 // 角色: ebx=stackBase, esi=sp, edi=Value* ret；vm/frame 存于 [ebp-4]/[ebp-8]
@@ -134,6 +139,13 @@ public:
         emit(0xC7); addrStack(0); disp32(12); emit32((uint32_t)((uint64_t)v >> 32));
         emit(0x83); modrm(3, 0, 6); emit(0x10);    // add esi, 16
     }
+    void pushConstNone() override {
+        emit(0xC7); addrStack(0); disp32(0); emit32((uint32_t)T_NONE);        // tag = NONE
+        emit(0xC7); addrStack(0); disp32(4); emit32(0);
+        emit(0xC7); addrStack(0); disp32(8); emit32(0);                        // payload 低32
+        emit(0xC7); addrStack(0); disp32(12); emit32(0);                       // payload 高32
+        emit(0x83); modrm(3, 0, 6); emit(0x10);    // add esi, 16
+    }
     void pushConstFloat(double v) override {
         uint64_t bits; memcpy(&bits, &v, 8);
         emit(0xC7); addrStack(0); disp32(0); emit32((uint32_t)T_FLOAT);
@@ -222,7 +234,8 @@ public:
         emit(0x83); modrm(3, 0, 6); emit(0x10);
     }
 
-    void binaryDispatch(int, size_t intL, size_t floatL, size_t helperL) override {
+    void binaryDispatch(int op, size_t intL, size_t floatL, size_t helperL) override {
+        if (!inlineArith(op)) { jmpTo(helperL); return; }
         size_t aInt = newLabel();
         loadSlotEax(-32);
         emit(0x3D); emit32((uint32_t)T_INT);
@@ -671,6 +684,11 @@ public:
         movImm64(0, (uint64_t)v); str64(0, 8);
         addSp16();                // add x22, x22, #16
     }
+    void pushConstNone() override {
+        movImm64(0, T_NONE); str64(0, 0);
+        movImm64(0, 0); str64(0, 8);
+        addSp16();
+    }
     void pushConstFloat(double v) override {
         uint64_t bits; memcpy(&bits, &v, 8);
         movImm64(0, T_FLOAT); str64(0, 0);
@@ -739,7 +757,8 @@ public:
         addSp16();
     }
 
-    void binaryDispatch(int, size_t intL, size_t floatL, size_t helperL) override {
+    void binaryDispatch(int op, size_t intL, size_t floatL, size_t helperL) override {
+        if (!inlineArith(op)) { jmpTo(helperL); return; }
         size_t aInt = newLabel();
         ldr64(0, -32);                       // a.tag
         movImm64(1, T_INT);
@@ -1094,6 +1113,13 @@ public:
         movImm32(0, (uint32_t)(v >> 32)); str32(0, 12);
         emit32(0xE2877010);                              // add r7, #16
     }
+    void pushConstNone() override {
+        movImm32(0, (uint32_t)T_NONE); str32(0, 0);
+        emit32(0xE3A01000); str32(1, 4);                 // tag 高32=0
+        emit32(0xE3A00000); str32(0, 8);                 // payload 低32=0
+        emit32(0xE3A00000); str32(0, 12);                // payload 高32=0
+        emit32(0xE2877010);                              // add r7, #16
+    }
     void pushConstFloat(double v) override {
         uint64_t bits; memcpy(&bits, &v, 8);
         movImm32(0, (uint32_t)T_FLOAT); str32(0, 0);
@@ -1186,7 +1212,8 @@ public:
         emit32(0xE2877010);
     }
 
-    void binaryDispatch(int, size_t intL, size_t floatL, size_t helperL) override {
+    void binaryDispatch(int op, size_t intL, size_t floatL, size_t helperL) override {
+        if (!inlineArith(op)) { jmpTo(helperL); return; }
         size_t aInt = newLabel();
         emit32(0xE0889007); emit32(0xE5990000 | ((uint32_t)(-32) & 0xFFF));   // a.tag（负偏移：ldr r0,[r9,#-32] 编码）
         // ldr r0, [r9, #-32]：0xE5190020

@@ -29,6 +29,7 @@ IR            ir（指令集/程序结构/序列化）
 | [对象模型实现](OBJECTS.md) | `value.h`、`obj.{h,cpp}`、`builtins.cpp` | Value tagged union、引用计数、ObjType、方法表、内建类型方法、内置模块注册 |
 | [并发实现](CONCURRENCY.md) | `compiler.cpp`、`vm.cpp`、`obj.h/.cpp` | go/chan/select/await/defer 的编译与运行时实现、线程安全 |
 | [打包与扩展实现](PACKAGING.md) | `main.cpp`、`ext_api.cpp`、`abi.h`、`ir.cpp` | IR 序列化落盘、自拼接打包、嵌入模式启动、dlopen 与内嵌扩展 |
+| [可靠性改造记录](RELIABILITY.md) | 跨模块 | 并发安全/类型语义/JIT 正确性/测试体系的改造动机与做法 |
 
 ## 阅读建议
 

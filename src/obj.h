@@ -87,7 +87,22 @@ struct ModuleObj : Obj {
     static const ObjType TYPE = ObjType::Module;
     std::string name;
     std::unordered_map<std::string, Value> attrs;
+    // 全局命名空间可被 goroutine 并发读写（OP_LOAD_GLOBAL / OP_STORE_GLOBAL），
+    // 用锁保护 attrs，避免 map rehash 与 find 的数据竞争。
+    mutable std::mutex mu;
     ModuleObj(std::string n) : Obj(ObjType::Module), name(std::move(n)) {}
+    // 线程安全的全局读写
+    bool getGlobal(const std::string& k, Value& out) const {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = attrs.find(k);
+        if (it == attrs.end()) return false;
+        out = it->second;   // 拷贝（incref）在锁内完成
+        return true;
+    }
+    void setGlobal(const std::string& k, const Value& v) {
+        std::lock_guard<std::mutex> lk(mu);
+        attrs[k] = v;       // 赋值（decref/incref）在锁内完成
+    }
 };
 
 struct CellObj : Obj {
@@ -122,6 +137,8 @@ struct ClassObj : Obj {
     std::unordered_map<std::string, Value> attrs;     // 类属性
     bool isInterface = false;
     bool isEnum = false;
+    bool isConcept = false;       // 概念（结构化类型）：满足方法集即视为实例
+    std::string conceptMethods;   // 逗号分隔的方法名（isConcept 时有效）
     bool isBuiltin = false;       // 内建类型类对象（int/str/...）
     int builtinType = -1;         // ObjType（isBuiltin 时有效）
     std::vector<std::string> interfaces;              // 声明实现的接口
@@ -277,6 +294,43 @@ struct ChanObj : Obj {
     bool recv(VM& vm, Value& out);           // false = 已关闭且空
     bool trySend(const Value& v);            // 非阻塞
     bool tryRecv(Value& out);                // 非阻塞
+};
+
+// 同步原语：互斥锁，供 goroutine 保护共享可变状态。
+// 使用 recursive_mutex 允许同一线程重入（例如嵌套的临界区）。
+struct LockObj : Obj {
+    static const ObjType TYPE = ObjType::Lock;
+    std::recursive_mutex mu;
+    LockObj() : Obj(ObjType::Lock) {}
+};
+
+// 结构化并发任务：go 返回的可 join 句柄
+// 共享状态用 shared_ptr 持有，这样即使用户丢弃句柄，线程仍可安全完成，
+// 不会出现 thread 对象析构时仍 joinable 导致的 std::terminate。
+struct TaskState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    Value result;                 // 任务返回值
+    std::string error;            // 任务异常文本（空 = 无错误）
+};
+
+struct TaskObj : Obj {
+    static const ObjType TYPE = ObjType::Task;
+    std::shared_ptr<TaskState> state;
+    std::thread thread;
+    explicit TaskObj(std::shared_ptr<TaskState> s)
+        : Obj(ObjType::Task), state(std::move(s)) {}
+    ~TaskObj() override {
+        // 句柄被丢弃时分离线程；共享状态由 shared_ptr 维持，线程完成仍安全
+        if (thread.joinable()) thread.detach();
+    }
+    bool done() const {
+        std::lock_guard<std::mutex> lk(state->mu);
+        return state->done;
+    }
+    // 等待完成并返回结果；子线程的错误在调用线程重新抛出
+    Value join();
 };
 
 // compile() 产生的代码对象

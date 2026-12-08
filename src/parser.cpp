@@ -1077,6 +1077,10 @@ AST* Parser::parseFString(const Token& tok) {
 AST* Parser::parseAtom() {
     const Token& t = cur();
 
+    // go 作为表达式：t = go f() 返回可 join 的任务句柄。
+    // 语句位置的 go 仍由 parseStatement 处理（语义一致，仅解析入口不同）。
+    if (checkName("go")) return parseGo();
+
     // 字面量
     if (t.type == TokType::NUMBER) {
         Constant* n = make<Constant>();

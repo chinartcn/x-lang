@@ -14,6 +14,8 @@ thread_local Value g_yieldedValue;
 
 // 活动帧（每线程独立——goroutine 支持）
 thread_local std::vector<Frame*> VM::callStack;
+// goroutine 标志（每线程独立）；主线程初值 false，子线程在入口置 true
+thread_local bool VM::inGoroutine = false;
 
 VM::VM() {
     registerBuiltins(*this);
@@ -210,17 +212,15 @@ Value VM::execute(Frame& frame) {
                     uint32_t ni = frame.rdU32();
                     const std::string& name = names[ni];
                     Value out;
-                    if (frame.module) {
-                        auto it = frame.module->attrs.find(name);
-                        if (it != frame.module->attrs.end()) { out = it->second; push(out); break; }
-                    }
+                    if (frame.module && frame.module->getGlobal(name, out)) { push(out); break; }
                     if (findBuiltin(name, out)) { push(out); break; }
                     throw RuntimeError(strfmt("NameError: 名 '", name, "' 未定义"));
                 }
                 case OP_STORE_GLOBAL: {
                     uint32_t ni = frame.rdU32();
                     if (!frame.module) throw RuntimeError("内部错误：无模块上下文");
-                    frame.module->attrs[names[ni]] = pop();
+                    Value v = pop();
+                    frame.module->setGlobal(names[ni], v);
                     break;
                 }
                 case OP_LOAD_ATTR: {
@@ -803,14 +803,31 @@ Value VM::execute(Frame& frame) {
                     if (isMethod && !selfMarker.isNone())
                         args.pos.insert(args.pos.begin(), selfMarker);
                     if (op == OP_GO) {
-                        // 新线程执行（goroutine）
-                        std::thread([this, callable, args]() mutable {
+                        // 结构化并发：创建带共享状态的任务，go 返回可 join 的句柄。
+                        // 共享状态由 shared_ptr 持有，句柄丢弃也不影响任务完成。
+                        auto state = std::make_shared<TaskState>();
+                        auto* task = new TaskObj(state);
+                        task->thread = std::thread([this, callable, args, state]() mutable {
+                            // 每线程独立标志：子线程禁用 JIT，避免并发写 JIT 引擎
+                            inGoroutine = true;
+                            Value result;
+                            std::string error;
                             try {
-                                callValue(callable, args);
+                                result = callValue(callable, args);
                             } catch (XError& e) {
-                                fprintf(stderr, "goroutine 错误: %s\n", e.what());
+                                error = e.what();
+                            } catch (std::exception& e) {
+                                error = e.what();
                             }
-                        }).detach();
+                            {
+                                std::lock_guard<std::mutex> lk(state->mu);
+                                state->result = std::move(result);
+                                state->error = std::move(error);
+                                state->done = true;
+                            }
+                            state->cv.notify_all();
+                        });
+                        push(Value(task));   // 接管引用
                     } else {
                         frame.defers.emplace_back(std::move(callable), std::move(args));
                     }
@@ -1075,9 +1092,54 @@ static void syncCellParams(std::vector<Value>& locals, std::vector<Value>& cells
     }
 }
 
+// 运行时泛型约束校验：
+// 函数 type_params 中形如 "T:Num" 的条目表示类型参数 T 受 concept Num 约束；
+// 若某参数的注解恰为 "T"，则要求实参满足该 concept（方法集）。
+// 这是动态语言下的结构化约束检查——不做静态类型推导。
+static void checkGenericConstraints(VM& vm, const IRFunc& irf, CallArgs& args) {
+    if (irf.type_params.empty() || !vm.prog) return;
+    // 解析 T -> 约束描述
+    std::unordered_map<std::string, std::string> bounds;
+    for (auto& tp : irf.type_params) {
+        auto colon = tp.find(':');
+        if (colon == std::string::npos) continue;
+        std::string name = tp.substr(0, colon);
+        std::string bound = tp.substr(colon + 1);
+        // 去掉可能的空格
+        name.erase(std::remove(name.begin(), name.end(), ' '), name.end());
+        bound.erase(std::remove(bound.begin(), bound.end(), ' '), bound.end());
+        bounds[name] = bound;
+    }
+    if (bounds.empty()) return;
+    // 检查位置参数：注解为 T 的参数须满足其约束
+    const auto& consts = vm.prog->consts;
+    size_t n = std::min(irf.param_anno_idx.size(), args.pos.size());
+    for (size_t i = 0; i < n; i++) {
+        uint32_t ai = irf.param_anno_idx[i];
+        if (ai == UINT32_MAX || ai >= consts.size()) continue;
+        const std::string& anno = consts[ai].s;
+        auto it = bounds.find(anno);
+        if (it == bounds.end()) continue;
+        // 联合约束 "A|B" 任一满足即可
+        bool ok = false;
+        auto desc = it->second;
+        size_t start = 0;
+        while (true) {
+            size_t bar = desc.find('|', start);
+            std::string one = desc.substr(start, bar == std::string::npos ? std::string::npos : bar - start);
+            if (typeCheckDesc(vm, one, args.pos[i])) { ok = true; break; }
+            if (bar == std::string::npos) break;
+            start = bar + 1;
+        }
+        if (!ok)
+            throw RuntimeError(strfmt("TypeError: 参数 ", i + 1, " 的值不满足泛型约束 '", it->second, "'"));
+    }
+}
+
 Value VM::callFunction(FuncObj* fn, CallArgs& args) {
     if (!fn->fn) throw RuntimeError("无效的函数对象");
     const IRFunc& irf = *fn->fn;
+    checkGenericConstraints(*this, irf, args);
     if (irf.flags & FF_GENERATOR) {
         // 创建生成器对象（参数立即绑定）
         auto* g = new GeneratorObj();
@@ -1252,15 +1314,15 @@ ModuleObj* VM::builtinModule(const std::string& name) {
 // ---------------------------------------------------------------- 全局变量
 Value VM::getGlobal(const std::string& name, Frame* frame) {
     if (frame && frame->module) {
-        auto it = frame->module->attrs.find(name);
-        if (it != frame->module->attrs.end()) return it->second;
+        Value out;
+        if (frame->module->getGlobal(name, out)) return out;
     }
     Value out;
     if (findBuiltin(name, out)) return out;
     throw RuntimeError(strfmt("NameError: 名 '", name, "' 未定义"));
 }
 void VM::setGlobal(const std::string& name, const Value& v, Frame* frame) {
-    if (frame && frame->module) frame->module->attrs[name] = v;
+    if (frame && frame->module) frame->module->setGlobal(name, v);
 }
 
 // ---------------------------------------------------------------- 运行时编译
@@ -1316,6 +1378,15 @@ void VM::run(const IRProgram& program) {
     for (auto& [cname, cmethods] : program.concepts)
         conceptMethods[cname] = cmethods;
     auto* mainMod = new ModuleObj(program.source_name);
+    // 为每个 concept 创建"概念类型对象"并注册为全局名，
+    // 使 isinstance(x, Concept) / 类型注解中的概念名可被解析。
+    for (auto& [cname, cmethods] : program.concepts) {
+        auto* cc = new ClassObj();
+        cc->name = cname;
+        cc->isConcept = true;
+        cc->conceptMethods = cmethods;
+        mainMod->setGlobal(cname, Value(cc));
+    }
     Frame frame;
     frame.fn = &program.funcs[program.main_func];
     frame.module = mainMod;

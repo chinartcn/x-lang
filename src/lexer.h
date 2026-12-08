@@ -55,7 +55,9 @@ public:
     std::vector<Token> tokenize();
 
 private:
-    const std::string& src;
+    // 持有源码副本而非引用：避免调用方传入临时 std::string 时产生悬垂引用
+    // （单元测试与嵌入 API 常以字面量/临时串构造 Lexer）。
+    std::string src;
     std::string filename;
     size_t pos = 0;
     int line = 1, col = 1;

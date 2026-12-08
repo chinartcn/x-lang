@@ -24,13 +24,16 @@ struct Value {
 ```cpp
 struct Obj {
     ObjType type;
-    uint32_t refcount;
-    void incref() { ++refcount; }
-    void decref() { if (--refcount == 0) delete this; }
+    std::atomic<uint32_t> refcount;   // 原子化：goroutine 间共享对象安全
+    void incref() { refcount.fetch_add(1, std::memory_order_relaxed); }
+    void decref() {
+        if (refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+    }
+    uint32_t useCount() const { return refcount.load(std::memory_order_acquire); }
 };
 ```
 
-`Value(Obj*)` 构造**不自动 incref**（注释中多处强调），共享对象时需显式 `incref()`；`Value` 析构/赋值时按语义 `decref()`。JIT 通过 `lax_jit_release()` 调用 `decref()`。
+引用计数改造为原子操作后，TSAN 不再报告 `incref/decref` 的数据竞争。`Value(Obj*)` 构造**不自动 incref**（接管语义），共享对象时需显式 `incref()`；`Value` 析构/赋值时按语义 `decref()`。JIT 通过 `lax_jit_release()` 调用 `decref()`。
 
 ## 3. ObjType
 

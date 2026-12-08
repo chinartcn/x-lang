@@ -106,7 +106,39 @@ list(d.items())   # [("a", 1), ("b", 2)]
 | `update(other)` | 并集更新 |
 | `__len__()` | 元素数 |
 
-## 6. 数值
+## 6. 任务 `task` 与锁 `lock`
+
+### 任务（由 `go f()` 返回）
+
+| 方法 | 说明 |
+|------|------|
+| `join()` | 等待任务完成并返回其结果；子线程抛出的异常在此处重新抛出 |
+| `done() -> bool` | 任务是否已完成 |
+
+```python
+t = go compute(21)
+if not t.done():
+    print(t.join())
+```
+
+### 锁（由 `Lock()` 创建）
+
+| 方法 | 说明 |
+|------|------|
+| `acquire()` | 获取锁（可重入；若已被当前线程持有则递归计数） |
+| `release()` | 释放锁 |
+| `try_acquire() -> bool` | 非阻塞尝试获取，成功返回 True |
+
+```python
+lock = Lock()
+lock.acquire()
+try:
+    shared.n = shared.n + 1
+finally:
+    lock.release()
+```
+
+## 7. 数值
 
 | 类型 | 方法 | 说明 |
 |------|------|------|
@@ -114,7 +146,7 @@ list(d.items())   # [("a", 1), ("b", 2)]
 | `int` | `to_bytes(length[, byteorder])` | 转字节序列 |
 | `float` | `is_integer()` | 是否为整数值 |
 
-## 7. 通道 `chan`
+## 8. 通道 `chan`
 
 由 `make(chan T[, cap])` 创建。
 
@@ -135,7 +167,7 @@ ch.try_send(2)
 ch.recv()
 ```
 
-## 8. 文件对象
+## 9. 文件对象
 
 由 `open(path[, mode])` 创建。
 
@@ -148,7 +180,7 @@ ch.recv()
 | `tell()` / `seek(offset[, whence])` | 位置查询/设置 |
 | `__iter__()` | 按行迭代 |
 
-## 9. 正则匹配对象
+## 10. 正则匹配对象
 
 由 `re.match/search/fullmatch` 返回。
 
@@ -159,7 +191,7 @@ ch.recv()
 | `start([n])` / `end([n])` | 第 n 组的起止位置 |
 | `__len__()` | 捕获组数量 |
 
-## 10. 参数命名空间
+## 11. 参数命名空间
 
 由 `argparse` 的 `parse_args()` 返回。
 
@@ -174,12 +206,12 @@ args.name          # 属性访问
 args.get("name")
 ```
 
-## 11. 生成器与迭代器
+## 12. 生成器与迭代器
 
 - 生成器由含 `yield` 的函数调用产生，可通过 `for` 迭代或由 `await` 驱动到完成。
 - 迭代器由 `iter()`、`map()`、`filter()`、`zip()`、`enumerate()`、`reversed()` 及部分容器方法返回，用 `next(it)` 取下一项，耗尽时抛 `StopIteration`。
 
-## 12. 用户定义类型
+## 13. 用户定义类型
 
 实例可通过 `class` 定义属性与方法；`__init__` 在构造时调用；`__add__`、`__eq__` 等特殊方法用于运算符重载；`__len__` 供 `len()` 调用。
 

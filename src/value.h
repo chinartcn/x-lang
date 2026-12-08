@@ -22,20 +22,27 @@ enum class ObjType : uint8_t {
     Cell, Generator, Iterator, File, Module, Code, Slice,
     Pattern, RegexMatch, ExceptionObj, Token, AstNode, ArgParser, ArgNamespace,
     BoundProperty, EnumItem, Channel, Code2,
+    Task,  // 结构化并发：go 返回的可 join 任务句柄
+    Lock,  // 同步原语：互斥锁（with lock: / acquire / release）
     // 标量类型标记（仅用于内建类型类对象，不用于实际对象）
     Int, Float, Bool, NoneType,
 };
 
-// 所有堆对象基类：侵入式引用计数
+// 所有堆对象基类：侵入式原子引用计数
+// 说明：goroutine 之间可能共享对象（如把同一个 list 传给多个 go），
+// 因此引用计数必须是原子的，否则 TSAN 能稳定复现 incref/decref 数据竞争。
 struct Obj {
     ObjType type;
-    uint32_t refcount;
+    std::atomic<uint32_t> refcount;
     explicit Obj(ObjType t) : type(t), refcount(1) {}
     virtual ~Obj() = default;
-    void incref() { ++refcount; }
+    void incref() { refcount.fetch_add(1, std::memory_order_relaxed); }
     void decref() {
-        if (--refcount == 0) delete this;
+        // acq_rel：确保最后一个持有者看到其它线程对该对象的所有写入
+        if (refcount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            delete this;
     }
+    uint32_t useCount() const { return refcount.load(std::memory_order_acquire); }
 };
 
 // 运行时值：8 字节 tag + 8 字节载荷（JIT 友好）

@@ -140,6 +140,12 @@ public:
         movImm64(0, (uint64_t)v); storeSlot(8, 0);
         addSp(16);
     }
+    void pushConstNone() override {
+        // None 的真实表示：tag=T_NONE(0), payload=0
+        movImm64(0, T_NONE); storeSlot(0, 0);
+        movImm64(0, 0); storeSlot(8, 0);
+        addSp(16);
+    }
     void pushConstFloat(double v) override {
         uint64_t bits; memcpy(&bits, &v, 8);
         movImm64(0, T_FLOAT); storeSlot(0, 0);
@@ -200,7 +206,10 @@ public:
     }
 
     // ---- 二元运算 dispatch（线性布局）----
-    void binaryDispatch(int, size_t intL, size_t floatL, size_t helperL) override {
+    void binaryDispatch(int op, size_t intL, size_t floatL, size_t helperL) override {
+        // 只有内联真正实现的运算才能走 int/float 快路径；
+        // MOD/DIV/FLOORDIV/位运算等必须走 helper，否则 binaryIntOp 会原样返回左值。
+        if (!inlineArith(op)) { jmpTo(helperL); return; }
         size_t aInt = newLabel();
         loadSlot(0, -32);            // a.tag
         cmpImm(0, (int32_t)T_INT);
@@ -340,7 +349,7 @@ public:
     }
 
     void unaryNegDispatch(size_t intL, size_t floatL, size_t helperL) override {
-        loadSlot(0, -8);            // tag
+        loadSlot(0, -16);           // 栈顶 Value 的 tag（栈顶在 sp-16，tag 在前 8 字节）
         cmpImm(0, (int32_t)T_INT);
         jccTo(0x84, intL);
         cmpImm(0, (int32_t)T_FLOAT);
@@ -361,7 +370,7 @@ public:
         emit(0x89); emit(0xCE);
         // lax_jit_unary(vm, op, a, out) → rdi, esi, rdx, rcx
         emit(0x4C); emit(0x89); emit(0xE7);
-        rxx(2); emit(0x8D); addrStack(2); disp32((uint32_t)-8);
+        rxx(2); emit(0x8D); addrStack(2); disp32((uint32_t)-16);   // Value* 指向 tag 起点
         emit(0x48); emit(0x89); emit(0xD1);              // mov rcx, rdx (out=a)
         callAbs((const void*)&lax_jit_unary);
         emit(0x85); emit(0xC0);
@@ -372,14 +381,14 @@ public:
         // 栈顶 → 取反 bool（结果覆盖栈顶）
         size_t boolL = newLabel(), intL = newLabel(), floatL = newLabel();
         size_t objL = newLabel(), done = newLabel();
-        loadSlot(0, -8);
+        loadSlot(0, -16);                                  // 栈顶 Value 的 tag
         cmpImm(0, (int32_t)T_BOOL); jccTo(0x84, boolL);
         cmpImm(0, (int32_t)T_INT);  jccTo(0x84, intL);
         cmpImm(0, (int32_t)T_FLOAT); jccTo(0x84, floatL);
         cmpImm(0, (int32_t)T_NONE); jccTo(0x84, objL);   // None → false → not=true
         // OBJ: call truthy
         emit(0x4C); emit(0x89); emit(0xE7);
-        rxx(6); emit(0x8D); addrStack(6); disp32((uint32_t)-8);   // lea rsi, [top]
+        rxx(6); emit(0x8D); addrStack(6); disp32((uint32_t)-16);   // lea rsi, Value* 起点
         callAbs((const void*)&lax_jit_truthy);
         emit(0x89); emit(0xC0);              // mov eax, eax（零扩展）
         emit(0x48); emit(0xF7); emit(0xD0);  // not rax（1→0, 0→1——仅低32位有效）

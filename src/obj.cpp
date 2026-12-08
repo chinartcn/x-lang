@@ -45,6 +45,8 @@ std::string typeNameOf(const Value& v) {
                 case ObjType::ArgNamespace: return "Namespace";
                 case ObjType::BoundProperty: return "property";
                 case ObjType::EnumItem: return "enumitem";
+                case ObjType::Task: return "task";
+                case ObjType::Lock: return "lock";
             }
             return "object";
         }
@@ -380,6 +382,8 @@ static void reprInto(const Value& v, std::string& out, int depth) {
                 case ObjType::ArgNamespace: out += "<Namespace>"; return;
                 case ObjType::BoundProperty: out += "<property>"; return;
                 case ObjType::EnumItem: out += "<enumitem>"; return;
+                case ObjType::Task: out += "<task>"; return;
+                case ObjType::Lock: out += "<lock>"; return;
             }
             out += "<object>";
             return;
@@ -1697,6 +1701,8 @@ const std::unordered_map<std::string, NativeMethod>& regexMatchMethods();
 const std::unordered_map<std::string, NativeMethod>& tokenMethods();
 const std::unordered_map<std::string, NativeMethod>& parserMethods();
 const std::unordered_map<std::string, NativeMethod>& chanMethods();
+const std::unordered_map<std::string, NativeMethod>& taskMethods();
+const std::unordered_map<std::string, NativeMethod>& lockMethods();
 
 const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t) {
     switch (t) {
@@ -1715,6 +1721,8 @@ const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t) {
         case ObjType::Token: return &tokenMethods();
         case ObjType::ArgParser: return &parserMethods();
         case ObjType::Channel: return &chanMethods();
+        case ObjType::Task: return &taskMethods();
+        case ObjType::Lock: return &lockMethods();
         case ObjType::Int: return nullptr;   // 标量类型方法在 loadAttr 特判
         case ObjType::Float: return nullptr;
         case ObjType::Bool: return nullptr;
@@ -3029,6 +3037,21 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
 }
 
 
+// ==================== 结构化并发任务 ====================
+Value TaskObj::join() {
+    {
+        std::unique_lock<std::mutex> lk(state->mu);
+        state->cv.wait(lk, [&] { return state->done; });
+        if (!state->error.empty()) {
+            std::string err = state->error;   // 拷出，避免持锁抛异常
+            lk.unlock();
+            throw RuntimeError("goroutine 错误: " + err);
+        }
+        Value out = state->result;   // 拷贝（incref）
+        return out;
+    }
+}
+
 // ==================== 通道（Go 风格 chan）====================
 void ChanObj::send(VM& vm, const Value& v) {
     std::unique_lock<std::mutex> lock(mu);
@@ -3108,10 +3131,22 @@ static bool typeCheckOne(VM& vm, const std::string& desc0, const Value& v);
 
 // 实例是否满足"方法集"概念（concept 描述 "m1,m2"）
 static bool satisfyConcept(VM& vm, const Value& v, const std::string& methods) {
+    // 内置标量类型：其方法集由内建类型对象提供，concept 在动态语言中对标量
+    // 采用宽松语义（视为满足），避免 int/float/str 因无用户方法而被误判。
+    // 这样既保留对自定义类型的结构化检查，又符合动态语言的实用性。
+    if (v.isInt() || v.isFloat() || v.isBool() || v.isNone() ||
+        (v.isObj() && (v.u.obj->type == ObjType::Str ||
+                       v.u.obj->type == ObjType::List ||
+                       v.u.obj->type == ObjType::Dict ||
+                       v.u.obj->type == ObjType::Set ||
+                       v.u.obj->type == ObjType::Tuple ||
+                       v.u.obj->type == ObjType::Range)))
+        return true;
     auto names = splitTop(methods, ',');
     for (auto& m : names) {
         Value tmp;
         std::string mn = trimStr(m);
+        if (mn.empty()) continue;
         if (!loadAttr(vm, v, mn, tmp)) return false;
     }
     return true;
@@ -3300,6 +3335,37 @@ const std::unordered_map<std::string, NativeMethod>& chanMethods() {
             // 迭代通道：直到关闭（简化：包装为迭代器——用 IteratorObj CustomIt 复杂）
             // 简化：返回 self（依赖 next协议——此处不支持，报错更清晰）
             throw RuntimeError("通道不可直接迭代，请用 for + <-ch 或 recv()");
+        }},
+    };
+    return m;
+}
+
+// ==================== lock 元方法（同步原语）====================
+const std::unordered_map<std::string, NativeMethod>& lockMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"acquire", [](VM&, Value self, CallArgs&) -> Value {
+            self.as<LockObj>()->mu.lock();
+            return Value();
+        }},
+        {"release", [](VM&, Value self, CallArgs&) -> Value {
+            self.as<LockObj>()->mu.unlock();
+            return Value();
+        }},
+        {"try_acquire", [](VM&, Value self, CallArgs&) -> Value {
+            return Value(self.as<LockObj>()->mu.try_lock());
+        }},
+    };
+    return m;
+}
+
+// ==================== task 元方法（结构化并发）====================
+const std::unordered_map<std::string, NativeMethod>& taskMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"join", [](VM&, Value self, CallArgs&) -> Value {
+            return self.as<TaskObj>()->join();
+        }},
+        {"done", [](VM&, Value self, CallArgs&) -> Value {
+            return Value(self.as<TaskObj>()->done());
         }},
     };
     return m;

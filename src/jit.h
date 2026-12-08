@@ -58,6 +58,7 @@ public:
     virtual void errorExit() = 0;                          // 恢复帧 → return 1（错误）
     virtual void pushConstInt(int64_t v) = 0;
     virtual void pushConstFloat(double v) = 0;
+    virtual void pushConstNone() = 0;                 // 压入真正的 None（tag=NONE），非整数 0
     virtual void pushLocal(int idx) = 0;                   // locals[idx]（含 incref 内联）
     virtual void storeLocal(int idx) = 0;                  // 栈顶 → locals[idx]（decref 内联）
     virtual void pop() = 0;
@@ -94,7 +95,9 @@ Assembler* createAssembler();
 // ---------------------------------------------------------------- JIT 引擎
 class JitEngine {
 public:
-    static constexpr uint32_t THRESHOLD = 20;   // 热点阈值
+    // 热点阈值：降低到 8 使真实程序（含短循环/少量调用）更快受益于 JIT。
+    // 阈值过低会导致冷函数也编译、增加启动开销；8 是实测的折中值。
+    static constexpr uint32_t THRESHOLD = 8;
 
     JitFn lookup(const IRFunc* fn);
     void recordCall(const IRFunc* fn);
@@ -109,6 +112,9 @@ public:
     ~JitEngine();
 
 private:
+    // 引擎状态可被 goroutine 间接访问（callFunction → recordCall），
+    // 必须用锁保护，否则 TSAN 能稳定复现 counts/cache 的哈希桶数据竞争。
+    mutable std::mutex mu;
     std::unordered_map<const IRFunc*, uint32_t> counts;
     std::unordered_map<const IRFunc*, JitFn> cache;
     std::vector<void*> regions;   // 可执行内存

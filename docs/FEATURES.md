@@ -81,18 +81,24 @@
 | 概念约束 | `concept Numeric:` + `def f<T: Numeric>(x: T)` |
 | 常量 | `constexpr LIMIT = 10 * 10`、`constexpr def ...` |
 
-**实现层级说明**：注解、泛型参数、`concept`、接口列表以元数据形式保存在 IR 中，供反射使用；`as` / `satisfies` / `instanceof` / `typeof` / `!` 有对应字节码指令并在运行时求值。
+**实现层级说明**：注解、泛型参数、接口列表以元数据形式保存在 IR 中供反射使用；`concept` 除元数据外，还会在运行时创建"概念类型对象"，使 `isinstance(x, C)` 可执行方法集检查。带约束的泛型函数（如 `def f<T: C>(x: T)`）在**调用时**对实参做运行时约束校验：内置标量/容器类型宽松通过，自定义类型须满足 concept 方法集。`as` / `satisfies` / `instanceof` / `typeof` / `!` 有对应字节码指令并在运行时求值。
+
+> 定位说明：x-lang 是动态语言，类型系统的目标是**运行时结构化约束与方法集检查**，而非静态类型推导。
 
 ## 6. 并发
 
 | 特性 | 示例 |
 |------|------|
 | 协程 | `async def f(): ...` + `await f()` |
-| goroutine | `go f(args)` — 新线程异步执行 |
+| goroutine | `go f(args)` — 新线程异步执行，**返回可 `join()` 的 Task 句柄**（结构化并发） |
+| 任务等待 | `t.join()` 等待完成并取回返回值、`t.done()` 查询状态；子线程异常在 `join()` 处重抛 |
+| 同步原语 | `Lock()` 提供 `acquire()` / `release()` / `try_acquire()`，保护 goroutine 间共享可变状态 |
 | 通道 | `ch = make(chan int, 4)`、`ch <- v`、`<-ch` |
 | 非阻塞收发 | `ch.try_send(v)`、`ch.try_recv()` |
 | 多路选择 | `select` + `case ch <- v:` / `case v <- ch:` |
 | 延迟执行 | `defer f()` — 函数返回前按 LIFO 执行 |
+
+**线程安全**：对象引用计数为原子操作；全局命名空间 `ModuleObj.attrs` 加锁保护；JIT 引擎状态加锁；goroutine 标志为 `thread_local`。共享可变对象由使用者通过 `Lock` 显式同步。
 
 ## 7. 模块与 I/O
 
@@ -119,7 +125,7 @@
 |------|------|
 | 字节码 IR | 每条指令有固定/变长编码，可 `lax ast --disasm` 查看 |
 | 栈式 VM | 每帧含局部变量槽、cell、栈、指令指针、defer 列表 |
-| JIT | 热点阈值 20 次调用；x86-64 / x86-32 / arm64 / arm32 后端 |
+| JIT | 热点阈值 8 次调用；x86-64 / x86-32 / arm64 / arm32 后端；支持整数/浮点标量运算与比较的本地代码生成 |
 | IR 序列化 | 二进制格式 `LAXIR\0` + 版本 + 常量池/名字池/函数表等 |
 | 独立打包 | `lax build` 将自身可执行文件 + IR + `LAXTRAIL` trailer 拼接 |
 | 扩展 ABI | `dlopen` 加载 `.so`，可在打包时把 `.so` 字节内嵌进产物 |
