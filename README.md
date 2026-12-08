@@ -8,7 +8,7 @@
 
 - **语法**：缩进块、`if/elif/else`、`for/while`、`break/continue`（含标签 break）、`match/case` 模式匹配、`switch/case`、列表/字典/集合推导式、`lambda`、闭包、生成器、`global/nonlocal`、装饰器。
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
-- **并发**：`async/await` 协程、`go`  goroutine、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行。
+- **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
 - **标准库**：约 50 个内置函数与类型，10 个内置模块（`os`、`sys`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`）。
 - **执行引擎**：栈式 VM + 热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构。
 - **工程能力**：IR 可序列化为二进制，`lax build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌。
@@ -113,10 +113,35 @@ x-lang/
 ## 测试
 
 ```bash
+make test        # 完整测试：单元测试 + 功能测试 + JIT/解释器一致性
+make test-unit   # 仅 C++ 单元测试
+make test-san    # TSAN 线程安全检测（需重新编译）
+```
+
+单独运行某个 `.x` 脚本：
+
+```bash
 ./build/lax run tests/new_features.x      # 新特性
 ./build/lax run tests/advanced_features.x # 高级特性
 ./build/lax run tests/full_test.x         # 综合测试
+./build/lax run tests/regression.x        # 可靠性回归（并发/类型/JIT）
 ./build/lax run tests/smoke.x             # 全语法冒烟测试（解析用，含未定义名）
 ```
 
 `tests/smoke.x` 用于覆盖语法解析，其中故意保留了未定义标识符，不适合作为运行时通过性测试。
+
+## 并发速览
+
+```python
+t = go worker(10)      # go 返回 Task 句柄，可等待
+t.join()               # 等待完成并取返回值
+
+ch = make(chan int, 4) # 带缓冲通道
+ch <- 42
+v = <-ch
+
+lock = Lock()          # 保护跨线程共享的可变状态
+lock.acquire()
+# ... 修改共享数据 ...
+lock.release()
+```
