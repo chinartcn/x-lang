@@ -116,7 +116,7 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 - 整数/浮点标量运算、比较走 SLJIT 内联快速路径（有符号比较用 `SLJIT_SIG_*`，浮点比较用 `SLJIT_ORDERED_*` 保证 NaN 语义与解释器一致）；
 - 其余类型/对象操作通过 `lax_jit_binary` / `lax_jit_compare` 等 `extern "C"` 助手走慢速路径；
 - 出错时通过 `frame->ip` 查行表生成与解释器一致的回溯；
-- 32 位目标因寄存器预算不足自动禁用 JIT（回退纯解释器）；goroutine 内、生成器函数同样禁用，保证正确性优先。
+- 32 位目标已启用 JIT：寄存器重映射 + 8 字节安全搬运 + 标量运算回退助手；仅含函数调用的函数回退解释器（ABI 交互保守处理）。goroutine 内、生成器函数同样禁用，保证正确性优先。
 
 语义一致性由 `make test` 的「JIT 三模式一致性」保证：同一脚本在强制 JIT（`--jit-threshold 1`）、默认、禁用 JIT 下输出必须逐字节相同。审计细节见 [JIT-AUDIT.md](Achieve/JIT-AUDIT.md)。
 

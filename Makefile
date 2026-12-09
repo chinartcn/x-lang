@@ -134,6 +134,30 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 test-unit: $(BUILD)/unit_tests
 	@$(BUILD)/unit_tests
 
+# 交叉目标 JIT 一致性测试（需要 qemu-user-static 与对应交叉 g++）
+# 用法：make test-cross   验证 arm / arm64 / x86-32 三目标在 JIT 开/关下输出一致。
+test-cross:
+	@for triple in \
+	    "arm arm-linux-gnueabihf qemu-arm-static /usr/arm-linux-gnueabihf" \
+	    "arm64 aarch64-linux-gnu qemu-aarch64-static /usr/aarch64-linux-gnu" \
+	    "x86-32 i686-linux-gnu qemu-i386-static /usr/i686-linux-gnu"; do \
+		set -- $$triple; target=$$1; prefix=$$2; qemu=$$3; sysroot=$$4; \
+		command -v $${prefix}-g++ >/dev/null 2>&1 || { echo "  [SKIP] $$target（缺 $${prefix}-g++）"; continue; }; \
+		command -v $$qemu >/dev/null 2>&1 || { echo "  [SKIP] $$target（缺 $$qemu）"; continue; }; \
+		echo "== 交叉 JIT 一致性 $$target =="; \
+		$(MAKE) $$target >/dev/null || exit 1; \
+		for t in tests/jit_semantics.x tests/smoke.x; do \
+			$$qemu -L $$sysroot build/$$target/lax run --jit-threshold 1 $$t > /tmp/lax_cx_hot.txt 2>&1 || true; \
+			$$qemu -L $$sysroot build/$$target/lax run --no-jit $$t > /tmp/lax_cx_off.txt 2>&1 || true; \
+			if diff -q /tmp/lax_cx_hot.txt /tmp/lax_cx_off.txt >/dev/null; then \
+				echo "  [PASS] $$target JIT 一致 $$t"; \
+			else \
+				echo "  [FAIL] $$target JIT 不一致 $$t"; \
+				diff /tmp/lax_cx_hot.txt /tmp/lax_cx_off.txt | head -20; exit 1; \
+			fi; \
+		done; \
+	done
+
 # 线程安全检测（TSAN）——需重建，结果输出到 stderr
 test-san:
 	$(MAKE) clean

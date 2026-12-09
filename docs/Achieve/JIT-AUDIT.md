@@ -111,9 +111,56 @@ struct Value { uint64_t tag; union { bool b; int64_t i; double d; Obj* obj; } u;
   使用 `aarch64-linux-gnu-g++ -march=armv8-a`，SLJIT 的 ARM64 后端随 `sljitLir.c` 一并编译。
 - 编译时仅有既有的 `-Wswitch` / `-Wparentheses` 警告，无错误。
 - `make arm` 成功：产物为 `ELF 32-bit LSB pie executable, ARM, EABI5`，qemu-arm 下运行
-  `armtest.x` 输出与 native 一致；32 位因寄存器预算不足在 `createAssembler()` 禁用 JIT，
-  回退纯解释器。
+  `armtest.x` 输出与 native 一致（当时 32 位 JIT 尚禁用，见 §7 已重新启用）。
 - `make x86-32` 成功：产物为 `ELF 32-bit LSB pie executable, Intel 80386`，qemu-i386 下运行一致。
 - **交叉编译暴露的移植性 bug**：最初用 `__int128` 修复 POW 溢出，但 32 位 ARM 编译器
   （arm-linux-gnueabihf-g++）不支持 `__int128` → 编译失败。改用 `__builtin_mul_overflow`
   逐次检测乘法溢出，既避免 UB、又兼容 32/64 位全部目标（三平台重编译通过）。
+
+## 6. 32 位目标重新启用 JIT —— 障碍分析（2026-12-09）
+
+### 障碍 A：寄存器预算超出
+- 当前 `prologue`：`scratches=7 (R0..R6) + saveds=6 (S0..S5) = 13`
+- x86-32：`SLJIT_NUMBER_OF_REGISTERS=12, SAVED=7` → 可用 R0..R6 但 S0..S5 时 R 需 ≤6
+- arm32：`SLJIT_NUMBER_OF_REGISTERS=12, SAVED=8` → saveds=6 时 R0..R5 可用
+- 需按架构动态计算：`saveds=6, scratches=SLJIT_NUMBER_OF_REGISTERS-6`（x86-32/arm32 均为 6）
+- 但 `loadImm64` 用了 T5/T6（R5/R6），32 位下需改用其他临时寄存器或改写。
+
+### 障碍 B：64 位值被截断
+- `Value` 的 tag(8B) + payload(8B)；`load64/store64` 用 `SLJIT_MOV`，
+  在 32 位目标（`sljit_sw`=4）只搬 4 字节 → int64/double 载荷被截断。
+- 而 `loadImm64` 已有 32 位拆半逻辑（说明作者已意识到该问题，但访存未配套）。
+- 注意：tag 值恒为 0..4，低 32 位足够，**tag 的 load64/store64 在 32 位安全**；
+  危险的是 payload（偏移 8）的 64 位读写。
+
+### 采用方案：保守快路径
+- 32 位目标：算术/比较/一元快速路径全部回退 C 助手（助手是 64 位编译，语义正确）；
+  JIT 只保留控制流 + Value 整体搬运（tag/payload 按 4 字节逐段拷贝）+ 调用/全局读写助手。
+- 这样既消除解释器指令分派开销，又保证 int64/double 语义与解释器一致。
+
+## 7. 32 位 JIT 重新启用 —— 实现与实测（2026-12-09）
+
+已在 x86-32 与 arm32 上真正启用 JIT（此前完全回退解释器）。关键改造：
+
+1. **寄存器预算与重映射**：32 位目标 scratch=6/saved=6（=12，SLJIT 上限）。
+   x86-32 的 S3..S8 是虚拟寄存器（ebp 相对寻址）**不能作内存基址**，
+   故将 frame/stack/locals 放在 S0/S1/S2（唯一可作 base 的 saved），
+   vm/sp/ret 放 S3/S4/S5，`prologue` 里从入口参数 S0/S1/S2 洗牌。
+   同理 x86-32 的 R3/R4/R5 也不能作 base —— `ret()` 用 R2 作 base。
+2. **8 字节值搬运**：32 位 GPR 只有 4 字节，用两个 32 位寄存器分高低搬运
+   payload；tag 高 4 字节显式清零。int64 常量用 `fset64` 构造位模式再整块写入。
+3. **标量运算回退助手**：32 位下 `translate` 跳过 int/float 快速路径，
+   直接调 `lax_jit_binary/compare/unary`（正常 C++ 编译，int64 语义正确）。
+   `Assembler::supportsNative64()` 驱动该分支。
+4. **含调用的函数回退解释器**：32 位下 JIT 与嵌套帧/全局助手的交互在 ABI 边界
+   尚未完全验证，保守起见 `jitSupports()` 对含 `OP_CALL*` 的函数返回 false；
+   纯算术/循环/比较/一元函数仍可 JIT（主要加速场景）。
+
+实测（qemu-user）：
+- x86-32：`make x86-32` 成功，JIT 生成机器码，`jit_semantics/regression/smoke` 三模式一致；
+  纯算术循环 1.47s（JIT）vs 2.85s（解释器），约 2×（qemu 模拟稀释）。
+- arm32：`make arm` 成功，JIT 生成 1512 字节机器码，全部语义测试一致。
+
+排查过程中确认的 SLJIT 32 位约束（独立程序 t32c/t32e/t32f 验证）：
+- `sljit_emit_fmem` 用 S5 作 base 会触发 `check_sljit_emit_fmem` 断言失败；
+- x86-32 可作内存 base 的寄存器仅 R0/R1/R2 与 S0/S1/S2。

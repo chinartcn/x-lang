@@ -10,7 +10,7 @@
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
 - **标准库**：约 50 个内置函数与类型，10 个内置模块（`os`、`sys`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`）。
-- **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译。
+- **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译。
 - **工程能力**：IR 可序列化为二进制，`lax build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌。
 
 完整清单见 [特性总览](docs/FEATURES.md)。
@@ -146,7 +146,7 @@ make x86-32     # 输出 build/x86-32/lax    （i686-linux-gnu-g++）
 make crosstool  # 用 crosstool-NG 构建上述工具链（默认镜像源）
 ```
 
-交叉工具链可用系统包直接安装，也可由 `make crosstool` 通过 crosstool-NG 构建。详见 [crosstool/README.md](crosstool/README.md)。在 32 位目标上 JIT 自动禁用（寄存器预算不足），回退纯解释器以保证正确性。Windows 平台暂不支持。
+交叉工具链可用系统包直接安装，也可由 `make crosstool` 通过 crosstool-NG 构建。详见 [crosstool/README.md](crosstool/README.md)。32 位目标（arm / x86-32）同样启用 JIT：通过寄存器重映射与 8 字节安全搬运实现，标量运算回退 C 助手；含函数调用的函数回退解释器以保证正确性。Windows 平台暂不支持。
 
 ## 许可
 

@@ -225,7 +225,10 @@ bool jitSupports(const IRFunc& fn) {
                 break;
             // 函数调用。CALL_EXPAND 会按可迭代对象展开参数，实际个数运行期
             // 才确定，栈上界无法静态计算 → 不进入 JIT（留给解释器）。
-            case OP_CALL: case OP_CALL_METHOD:
+            // 32 位目标：JIT 调用助手与嵌套帧的交互在 32 位 ABI 下尚未验证可靠，
+            // 保守起见含调用的函数全部交给解释器（纯算术/循环函数仍可 JIT 加速）。
+            case OP_CALL: case OP_CALL_METHOD: case OP_CALL_EXPAND:
+                if (sizeof(void*) < 8) return false;
                 break;
             case OP_JUMP: case OP_JUMP_IF_FALSE: case OP_JUMP_IF_TRUE:
             case OP_RETURN:
@@ -393,49 +396,66 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             case OP_BINARY_LSHIFT: case OP_BINARY_RSHIFT:
             case OP_BINARY_BAND: case OP_BINARY_BOR: case OP_BINARY_BXOR:
             case OP_BINARY_POW: {
-                size_t intL = a->newLabel(), floatL = a->newLabel();
-                size_t helperL = a->newLabel(), doneL = a->newLabel();
                 a->setIp((uint32_t)(ip + 1));
-                a->binaryDispatch(d.op, intL, floatL, helperL);
-                a->bind(intL); a->binaryIntOp(d.op, helperL); a->jump(doneL);
-                a->bind(floatL); a->binaryFloatOp(d.op, helperL); a->jump(doneL);
-                a->bind(helperL); a->binaryHelper(d.op);
-                a->bind(doneL);
+                if (a->supportsNative64()) {
+                    size_t intL = a->newLabel(), floatL = a->newLabel();
+                    size_t helperL = a->newLabel(), doneL = a->newLabel();
+                    a->binaryDispatch(d.op, intL, floatL, helperL);
+                    a->bind(intL); a->binaryIntOp(d.op, helperL); a->jump(doneL);
+                    a->bind(floatL); a->binaryFloatOp(d.op, helperL); a->jump(doneL);
+                    a->bind(helperL); a->binaryHelper(d.op);
+                    a->bind(doneL);
+                } else {
+                    // 32 位：寄存器无法承载 int64/double，直接走 C 助手
+                    a->binaryHelper(d.op);
+                }
                 break;
             }
             case OP_COMPARE_EQ: case OP_COMPARE_NE:
             case OP_COMPARE_LT: case OP_COMPARE_LE:
             case OP_COMPARE_GT: case OP_COMPARE_GE: {
-                size_t intL = a->newLabel(), floatL = a->newLabel();
-                size_t helperL = a->newLabel(), doneL = a->newLabel();
                 a->setIp((uint32_t)(ip + 1));
-                a->compareDispatch(d.op, intL, floatL, helperL);
-                a->bind(intL); a->compareIntOp(d.op); a->jump(doneL);
-                a->bind(floatL); a->compareFloatOp(d.op); a->jump(doneL);
-                a->bind(helperL); a->compareHelper(d.op);
-                a->bind(doneL);
+                if (a->supportsNative64()) {
+                    size_t intL = a->newLabel(), floatL = a->newLabel();
+                    size_t helperL = a->newLabel(), doneL = a->newLabel();
+                    a->compareDispatch(d.op, intL, floatL, helperL);
+                    a->bind(intL); a->compareIntOp(d.op); a->jump(doneL);
+                    a->bind(floatL); a->compareFloatOp(d.op); a->jump(doneL);
+                    a->bind(helperL); a->compareHelper(d.op);
+                    a->bind(doneL);
+                } else {
+                    a->compareHelper(d.op);
+                }
                 break;
             }
             case OP_UNARY_NEG: {
-                size_t intL = a->newLabel(), floatL = a->newLabel();
-                size_t helperL = a->newLabel(), doneL = a->newLabel();
                 a->setIp((uint32_t)(ip + 1));
-                a->unaryNegDispatch(intL, floatL, helperL);
-                a->bind(intL); a->unaryNegIntOp(); a->jump(doneL);
-                a->bind(floatL); a->unaryNegFloatOp(); a->jump(doneL);
-                a->bind(helperL); a->unaryNegHelper();
-                a->bind(doneL);
+                if (a->supportsNative64()) {
+                    size_t intL = a->newLabel(), floatL = a->newLabel();
+                    size_t helperL = a->newLabel(), doneL = a->newLabel();
+                    a->unaryNegDispatch(intL, floatL, helperL);
+                    a->bind(intL); a->unaryNegIntOp(); a->jump(doneL);
+                    a->bind(floatL); a->unaryNegFloatOp(); a->jump(doneL);
+                    a->bind(helperL); a->unaryNegHelper();
+                    a->bind(doneL);
+                } else {
+                    a->unaryNegHelper();
+                }
                 break;
             }
             case OP_UNARY_POS: {
                 // 解释器只在 isNum() 时通过，否则抛「不支持一元 +」。
                 // 数值路径无需任何操作（值已在栈上）。
-                size_t helperL = a->newLabel(), doneL = a->newLabel();
                 a->setIp((uint32_t)(ip + 1));
-                a->unaryPosDispatch(helperL);
-                a->jump(doneL);
-                a->bind(helperL); a->unaryPosHelper();
-                a->bind(doneL);
+                if (a->supportsNative64()) {
+                    size_t helperL = a->newLabel(), doneL = a->newLabel();
+                    a->unaryPosDispatch(helperL);
+                    a->jump(doneL);
+                    a->bind(helperL); a->unaryPosHelper();
+                    a->bind(doneL);
+                } else {
+                    a->unaryPosHelper();
+                }
                 break;
             }
             case OP_UNARY_NOT: a->unaryNot(); break;

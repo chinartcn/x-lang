@@ -78,16 +78,24 @@ enum {
 
 // ---------------------------------------------------------------- 寄存器分配
 //
-// 入口参数（saved）：S0=vm, S1=frame, S2=ret
-// 常驻状态（saved）：S3=stackBase, S4=sp, S5=localsBase
-// 临时（scratch）：R0..R6
-// 浮点临时：FR0, FR1
-constexpr sljit_s32 R_VM    = SLJIT_S0;
-constexpr sljit_s32 R_FRAME = SLJIT_S1;
-constexpr sljit_s32 R_RET   = SLJIT_S2;
-constexpr sljit_s32 R_STACK = SLJIT_S3;
-constexpr sljit_s32 R_SP    = SLJIT_S4;
-constexpr sljit_s32 R_LOC   = SLJIT_S5;
+// 64 位目标（x86-64 / arm64，13 个通用寄存器）：无内存基址限制。
+//   入口参数（saved）：S0=vm, S1=frame, S2=ret
+//   常驻状态（saved）：S3=stackBase, S4=sp, S5=localsBase
+//
+// 32 位目标（x86-32 / arm32，12 个通用寄存器）：
+//   x86-32 的 S3..S8 是"虚拟寄存器"（用 ebp 相对寻址），**不能作内存基址**
+//   （SLJIT 的 CHECK_IF_VIRTUAL_REGISTER）。因此把需要作 base 的
+//   frame/stack/locals 放在 S0/S1/S2（唯一可 base 的 saved 寄存器），
+//   而 vm/sp/ret 放在虚拟寄存器 S3/S4/S5。prologue 里完成重映射。
+//   入口参数固定落在 S0=vm, S1=frame, S2=ret（SLJIT_ARGS3 约定）。
+constexpr bool NATIVE64 = (sizeof(sljit_sw) >= sizeof(int64_t));
+
+constexpr sljit_s32 R_VM    = NATIVE64 ? SLJIT_S0 : SLJIT_S3;
+constexpr sljit_s32 R_FRAME = NATIVE64 ? SLJIT_S1 : SLJIT_S0;
+constexpr sljit_s32 R_RET   = NATIVE64 ? SLJIT_S2 : SLJIT_S4;
+constexpr sljit_s32 R_STACK = NATIVE64 ? SLJIT_S3 : SLJIT_S1;
+constexpr sljit_s32 R_SP    = NATIVE64 ? SLJIT_S4 : SLJIT_S5;
+constexpr sljit_s32 R_LOC   = NATIVE64 ? SLJIT_S5 : SLJIT_S2;
 
 constexpr sljit_s32 T0 = SLJIT_R0;   // 通用临时
 constexpr sljit_s32 T1 = SLJIT_R1;
@@ -95,7 +103,7 @@ constexpr sljit_s32 T2 = SLJIT_R2;
 constexpr sljit_s32 T3 = SLJIT_R3;
 constexpr sljit_s32 T4 = SLJIT_R4;
 constexpr sljit_s32 T5 = SLJIT_R5;
-constexpr sljit_s32 T6 = SLJIT_R6;
+constexpr sljit_s32 T6 = SLJIT_R6;   // 仅 64 位目标可用
 
 constexpr sljit_s32 F0 = SLJIT_FR0;
 constexpr sljit_s32 F1 = SLJIT_FR1;
@@ -107,12 +115,23 @@ class SljitAssembler : public Assembler {
 public:
     sljit_compiler* c = nullptr;
     bool ok = true;                 // 编译过程中是否出错
+    // 64 位目标：sljit_sw = 8 字节，Value 的 tag/payload 可直接用整数寄存器搬运，
+    // 且 int64 标量运算可内联。32 位目标：sljit_sw = 4 字节，寄存器无法承载
+    // int64/double 载荷，所有标量运算回退 C 助手（助手是正常 C++ 编译，语义正确），
+    // JIT 只保留控制流/常量/局部变量/栈操作/调用，并用浮点寄存器做 8 字节搬运。
+    static constexpr bool native64 = (sizeof(sljit_sw) >= sizeof(int64_t));
+    // 32 位目标只有 12 个通用寄存器：scratch+save 必须 ≤ 12。
+    // saved 固定 6 个（vm/frame/ret/stack/sp/loc），scratch 最多 6 个（R0..R5，不使用 T6）。
+    static constexpr sljit_s32 SCRATCHES = native64 ? 7 : 6;
+    static constexpr sljit_s32 SAVEDS    = 6;
 
     // 标签池：id → sljit_label*（bind 时在当前位置创建）
     std::vector<sljit_label*> slabels;
     // 待回填的跳转
     struct PendingJump { sljit_jump* jump; size_t label; };
     std::vector<PendingJump> pending;
+
+    bool supportsNative64() const override { return native64; }
 
     SljitAssembler() {
         c = sljit_create_compiler(nullptr);
@@ -160,7 +179,9 @@ public:
              sljit_s32 s2, sljit_sw s2w) {
         if (c) sljit_emit_op2(c, o, d, dw, s1, s1w, s2, s2w);
     }
-    // 内存读写
+    // ---- 内存读写 ----
+    // tag 与指针在 32 位下可用整数寄存器（值域在 32 位内）；payload 的
+    // int64/double 必须用下面的 loadPayload/storePayload（8 字节安全）。
     void store64(sljit_s32 addrReg, sljit_sw off, sljit_s32 src) {
         op1(SLJIT_MOV, SLJIT_MEM1(addrReg), off, src, 0);
     }
@@ -170,17 +191,25 @@ public:
     void load64(sljit_s32 dst, sljit_s32 addrReg, sljit_sw off) {
         op1(SLJIT_MOV, dst, 0, SLJIT_MEM1(addrReg), off);
     }
-    // 载入 64 位常量（32 位目标也安全：拆成两半再拼）
-    void loadImm64(sljit_s32 dst, uint64_t v) {
-        if (sizeof(sljit_sw) >= 8) {
-            op1(SLJIT_MOV, dst, 0, SLJIT_IMM, (sljit_sw)(int64_t)v);
+    // 8 字节整数常量 → 内存（仅 64 位目标使用；32 位目标不走 pushConstInt 快路径）
+    void storeImm64(sljit_s32 addrReg, sljit_sw off, uint64_t v) {
+        if (native64) {
+            op1(SLJIT_MOV, SLJIT_MEM1(addrReg), off, SLJIT_IMM, (sljit_sw)(int64_t)v);
             return;
         }
-        uint32_t lo = (uint32_t)v, hi = (uint32_t)(v >> 32);
-        op1(SLJIT_MOV, T5, 0, SLJIT_IMM, (sljit_sw)(int32_t)lo);   // 符号扩展低 32 位
-        op1(SLJIT_MOV, T6, 0, SLJIT_IMM, (sljit_sw)(int32_t)hi);
-        op2(SLJIT_SHL, T6, 0, T6, 0, SLJIT_IMM, 32);
-        op2(SLJIT_OR, dst, 0, T5, 0, T6, 0);
+        // 32 位兜底：拆成低/高两个 32 位立即数写入（用于 tag=0 清零等）
+        storeImm(addrReg, off, (sljit_sw)(int32_t)(uint32_t)v);
+        storeImm(addrReg, off + 4, (sljit_sw)(int32_t)(uint32_t)(v >> 32));
+    }
+    // 8 字节 payload 搬运（跨 32/64 位安全）：借浮点寄存器 F_TMP 做位级中转。
+    // SLJIT 的 F64 在 32 位目标上仍是 64 位寄存器，MOV_F64 是纯位搬运，不改变数值。
+    static constexpr sljit_s32 F_TMP = SLJIT_FR2;
+    void loadPayload(sljit_s32 addrReg, sljit_sw off) {
+        sljit_emit_fmem(c, SLJIT_MOV_F64 | SLJIT_MEM_ALIGNED_32, F_TMP, SLJIT_MEM1(addrReg), off);
+    }
+    void storePayload(sljit_s32 addrReg, sljit_sw off) {
+        sljit_emit_fmem(c, SLJIT_MOV_F64 | SLJIT_MEM_STORE | SLJIT_MEM_ALIGNED_32,
+                        F_TMP, SLJIT_MEM1(addrReg), off);
     }
     // 载入 double（从槽的 payload）
     void loadF64From(sljit_s32 dstF, sljit_s32 addrReg) {
@@ -259,9 +288,21 @@ public:
     void prologue(int) override {
         if (!c) { ok = false; return; }
         // 入口参数：S0=vm, S1=frame, S2=ret
-        // scratch: R0..R6 + FR0,FR1 ；saved: S0..S5
+        // 64 位：scratch R0..R6 + FR0..FR2，saved S0..S5（7+6=13 ≤ 13）
+        // 32 位：scratch R0..R5 + FR0..FR2，saved S0..S5（6+6=12 ≤ 12）
         sljit_emit_enter(c, 0, SLJIT_ARGS3(W, W, W, W),
-                         7 | SLJIT_ENTER_FLOAT(2), 6, 0);
+                         SCRATCHES | SLJIT_ENTER_FLOAT(3), SAVEDS, 0);
+        if (!NATIVE64) {
+            // 32 位重映射：入口 S0=vm, S1=frame, S2=ret →
+            //   R_FRAME=S0=frame, R_VM=S3, R_RET=S4, R_STACK=S1, R_LOC=S2, R_SP=S5
+            // 用 scratch 暂存，避免覆盖尚未搬走的入口参数。
+            op1(SLJIT_MOV, T0, 0, SLJIT_S0, 0);   // vm
+            op1(SLJIT_MOV, T1, 0, SLJIT_S1, 0);   // frame
+            op1(SLJIT_MOV, R_VM, 0, T0, 0);       // S3 = vm
+            op1(SLJIT_MOV, R_FRAME, 0, T1, 0);    // S0 = frame
+            op1(SLJIT_MOV, T0, 0, SLJIT_S2, 0);   // ret
+            op1(SLJIT_MOV, R_RET, 0, T0, 0);      // S4 = ret
+        }
         // R_STACK = frame->stack.data()
         op1(SLJIT_MOV, R_STACK, 0, SLJIT_MEM1(R_FRAME), (sljit_sw)(g_stackOff + g_dataOff));
         // R_LOC = frame->locals.data()
@@ -273,10 +314,23 @@ public:
     void ret() override {
         if (!c) return;
         topAddr(T0);
-        load64(T1, T0, 0);      // tag
-        load64(T2, T0, 8);      // payload
-        store64(R_RET, 0, T1);
-        store64(R_RET, 8, T2);
+        if (native64) {
+            load64(T1, T0, 0);      // tag
+            load64(T2, T0, 8);      // payload
+            store64(R_RET, 0, T1);
+            store64(R_RET, 8, T2);
+        } else {
+            // 32 位：R_RET(S4) 是虚拟寄存器，不能作 base；ret 指针转到 T2(R2)。
+            // x86-32 下只有 R0/R1/R2 与 S0/S1/S2 可作内存基址，其余是虚拟寄存器。
+            // payload 低 4 字节暂存 T4(R4，仅作数据寄存器)。
+            load64(T1, T0, 0);                    // tag
+            load64(T4, T0, 8);                    // payload 低 32 位
+            load64(T3, T0, 12);                   // payload 高 32 位
+            op1(SLJIT_MOV, T2, 0, R_RET, 0);      // T2(R2) = ret 指针，作 base
+            store64(T2, 0, T1);
+            store64(T2, 8, T4);
+            store64(T2, 12, T3);
+        }
         clearSlot(T0);          // 所有权转移给 *ret → 源槽必须清空
         op1(SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 0);
         sljit_emit_return(c, SLJIT_MOV, SLJIT_R0, 0);
@@ -294,8 +348,16 @@ public:
         pushSlot();
         topAddr(T0);
         storeImm(T0, 0, JIT_TAG_INT);
-        loadImm64(T1, (uint64_t)v);
-        store64(T0, 8, T1);
+        if (native64) {
+            storeImm64(T0, 8, (uint64_t)v);
+        } else {
+            // 32 位：用 fset64 构造 64 位位模式（不改变位），再整块写入 payload
+            double bits;
+            uint64_t u = (uint64_t)v;
+            memcpy(&bits, &u, 8);
+            sljit_emit_fset64(c, F_TMP, bits);
+            storePayload(T0, 8);
+        }
     }
     void pushConstFloat(double d) override {
         if (!c) return;
@@ -323,17 +385,42 @@ public:
     }
 
     // ---------------------------------------------------------------- 局部变量
+    // Obj* 指针搬运：32 位下指针恰为 4 字节，可用整数寄存器；tag 同理。
+    void loadObjPtr(sljit_s32 dst, sljit_s32 addrReg, sljit_sw off) { load64(dst, addrReg, off); }
+    // 搬运整个 16 字节 Value：tag(8) + payload(8)。
+    // 64 位：整数寄存器直接搬。32 位：用两个 32 位寄存器搬 payload（低/高各 4 字节），
+    // tag 高 4 字节显式清零。srcReg/dstReg 均在可 base 的 saved 寄存器内。
+    // objTmp 返回 payload 低 32 位（32 位下的 Obj* 指针 / 64 位下的完整 int64）。
+    void moveValue(sljit_s32 dstReg, sljit_sw dstOff, sljit_s32 srcReg, sljit_sw srcOff,
+                   sljit_s32 tagTmp, sljit_s32 objTmp) {
+        if (native64) {
+            load64(tagTmp, srcReg, srcOff);
+            store64(dstReg, dstOff, tagTmp);
+            load64(objTmp, srcReg, srcOff + 8);
+            store64(dstReg, dstOff + 8, objTmp);
+            return;
+        }
+        // 32 位：tag 低 4 字节 + 高 4 字节清零
+        load64(tagTmp, srcReg, srcOff);
+        store64(dstReg, dstOff, tagTmp);
+        storeImm(dstReg, dstOff + 4, 0);
+        // payload：用 T4/T5 搬低/高 4 字节（srcReg/dstReg 作 base）
+        load64(T4, srcReg, srcOff + 8);
+        load64(T5, srcReg, srcOff + 12);
+        store64(dstReg, dstOff + 8, T4);
+        store64(dstReg, dstOff + 12, T5);
+        loadObjPtr(objTmp, srcReg, srcOff + 8);   // Obj*（低 32 位）
+    }
+
     void pushLocal(int idx) override {
         if (!c) return;
         pushSlot();
         topAddr(T0);
-        load64(T1, R_LOC, (sljit_sw)(idx * 16));          // tag
-        store64(T0, 0, T1);
-        load64(T2, R_LOC, (sljit_sw)(idx * 16 + 8));      // payload
-        store64(T0, 8, T2);
+        moveValue(T0, 0, R_LOC, (sljit_sw)(idx * 16), T1, T2);
+        load64(T1, T0, 0);          // tag（重新读，moveValue 已写入）
         size_t skip = newLabel();
         jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skip);
-        op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);   // Obj*（32 位下低 32 位即指针；64 位下完整）
         callC((const void*)&lax_jit_incref, SLJIT_ARGS1(W, W));
         bind(skip);
     }
@@ -343,16 +430,13 @@ public:
         load64(T1, R_LOC, (sljit_sw)(idx * 16));          // 旧 tag
         size_t skip = newLabel();
         jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skip);
-        load64(T2, R_LOC, (sljit_sw)(idx * 16 + 8));      // 旧对象
+        loadObjPtr(T2, R_LOC, (sljit_sw)(idx * 16 + 8));  // 旧对象指针
         op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
         callC((const void*)&lax_jit_release, SLJIT_ARGS1(W, W));
         bind(skip);
         // 栈顶 → locals[idx]（所有权转移）
         topAddr(T0);
-        load64(T1, T0, 0);
-        store64(R_LOC, (sljit_sw)(idx * 16), T1);
-        load64(T2, T0, 8);
-        store64(R_LOC, (sljit_sw)(idx * 16 + 8), T2);
+        moveValue(R_LOC, (sljit_sw)(idx * 16), T0, 0, T1, T2);
         clearSlot(T0);
         popSlot();
     }
@@ -380,13 +464,11 @@ public:
         pushSlot();
         topAddr(T0);                                     // 新槽
         op2(SLJIT_SUB, T1, 0, T0, 0, SLJIT_IMM, 16);     // 旧顶槽
-        load64(T2, T1, 0);
-        store64(T0, 0, T2);
-        load64(T3, T1, 8);
-        store64(T0, 8, T3);
+        moveValue(T0, 0, T1, 0, T2, T3);                 // 复制 tag+payload
+        load64(T2, T1, 0);                               // tag
         size_t skip = newLabel();
         jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, skip);
-        op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);              // Obj*
         callC((const void*)&lax_jit_incref, SLJIT_ARGS1(W, W));
         bind(skip);
     }
@@ -409,6 +491,16 @@ public:
     void boolTop(sljit_s32 dst) {
         if (!c) return;
         topAddr(T0);
+        if (!native64) {
+            // 32 位：真值判断涉及 int64/double 的完整 64 位语义（如 2^40 为真、
+            // NaN 为假），GPR 无法承载 → 整体交给 C 助手（正常 C++ 编译，语义正确）。
+            // 先取 &槽 到 R1（R1 != T0=R0），再写 R0=vm
+            op1(SLJIT_MOV, SLJIT_R1, 0, T0, 0);
+            op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+            callC((const void*)&lax_jit_truthy_pop, SLJIT_ARGS2(W, W, W));
+            op1(SLJIT_MOV, dst, 0, SLJIT_R0, 0);
+            return;
+        }
         load64(T1, T0, 0);
         size_t lBool = newLabel(), lInt = newLabel(), lNone = newLabel(), lDone = newLabel();
         jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_BOOL, lBool);
@@ -903,14 +995,11 @@ void SljitAssembler::initLayout() {
 
 // ---------------------------------------------------------------- 工厂
 Assembler* createAssembler() {
-    // 32 位目标不可用：
-    //   · Value 的整数载荷是 int64，而 32 位目标上 sljit_sw 只有 32 位，
-    //     加载/运算会被截断，语义无法与解释器一致；
-    //   · 本后端的寄存器预算（7 scratch + 6 saved = 13）超过 32 位架构的
-    //     SLJIT_NUMBER_OF_REGISTERS（x86-32 为 12、arm32 为 12），
-    //     sljit_emit_enter 会直接失败。
-    // 返回 nullptr → JIT 自动降级为纯解释器，功能完整、只是不加速。
-    if (sizeof(sljit_sw) < sizeof(int64_t)) return nullptr;
+    // 32 位目标同样可用（2026-12 重新启用）：
+    //   · 寄存器预算按架构收缩为 scratch=6 + saved=6 = 12（32 位上限）；
+    //   · int64/double 载荷用 F64 寄存器做 8 字节位级搬运，整数标量运算
+    //     由 translate() 跳过快路径、直接调用 C 助手（正常 C++ 编译，语义正确）。
+    //   · FR2 作为搬运暂存（x86-32 有 7、arm32 有 14 个浮点寄存器，足够）。
     SljitAssembler::initLayout();
     return new SljitAssembler();
 }

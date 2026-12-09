@@ -95,7 +95,7 @@ LAX_JIT_TRACE=1 ./build/lax run tests/full_test.x
 ## 7. 扩展与平台适配
 
 - 扩展 ABI 见 [扩展 ABI 文档](api/EXTENSION.md)；示例见 `extensions/demo.cpp`。
-- 新增 JIT 平台优先在 SLJIT 上游确认支持；本仓库只需在 `src/jit_sljit.cpp` 的 `createAssembler()` 中处理特殊配置（如 32 位目标因寄存器预算不足禁用 JIT）。不要把 `Assembler` 拆回多份手写汇编后端。
+- 新增 JIT 平台优先在 SLJIT 上游确认支持；本仓库在 `src/jit_sljit.cpp` 中按 `NATIVE64` 区分 32/64 位寄存器分配与值搬运策略；新增架构只需确认 SLJIT 上游支持并按需扩展该分支。不要把 `Assembler` 拆回多份手写汇编后端。
 - 交叉编译时，`main.cpp` 的 `compileExtension()` 会按目标平台选择 `aarch64-linux-gnu-g++` 等编译器。
 
 ## 8. 文档规范

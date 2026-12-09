@@ -62,6 +62,11 @@ class Assembler {
 public:
     virtual ~Assembler() = default;
 
+    // 该后端能否用原生整数寄存器承载 int64/double 载荷并内联标量运算。
+    // 32 位目标返回 false：translate 会跳过所有标量快路径，直接生成助手调用，
+    // 避免 64 位值在 32 位寄存器里被截断（助手是正常 C++ 编译，语义正确）。
+    virtual bool supportsNative64() const = 0;
+
     // 标签/跳转（不同后端的标签模型不同 → 全部为虚函数）
     virtual size_t newLabel() = 0;
     virtual void bind(size_t label) = 0;

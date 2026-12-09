@@ -71,6 +71,8 @@ using JitFn = int (*)(VM* vm, Frame* frame, Value* ret);
 | 临时 | T0..T6 = R0..R6（scratch，icall 后全部失效） |
 | 浮点临时 | F0 = FR0，F1 = FR1 |
 
+**32 位目标特殊处理**：x86-32 下 S3..S8 与 R3..R5 是虚拟寄存器（ebp 相对寻址）不能作内存基址，故 `prologue` 把 frame/stack/locals 重映射到 S0/S1/S2，vm/sp/ret 放 S3/S4/S5；payload 用两个 32 位寄存器分高低搬运，int64 常量用 `fset64` 构造位模式。标量运算回退 C 助手（`supportsNative64()==false`）。细节见 [JIT-AUDIT.md](JIT-AUDIT.md) §7。
+
 `Value` 为 16 字节：`tag`（偏移 0）+ `payload`（偏移 8）。槽顶地址 = `stackBase + sp - 16`，次栈顶 a = `-32`，再次 b = `-48`。Frame 内 `ip` / `locals` / `stack` 的偏移在 `initLayout()` 运行时探测，避免硬编码 `std::vector` 内部布局。
 
 **所有权规则**：二元运算结果写入 a 槽后 `sp -= 16`；凡释放对象必须把槽清空（`tag=TAG_NONE`），所有权转移给 `*ret`/`locals[i]` 时同样清空源槽，否则 Frame 析构会二次 decref（use-after-free）。引用计数统一调用 `lax_jit_incref`/`lax_jit_release`，不内联非原子操作。
@@ -109,7 +111,7 @@ using JitFn = int (*)(VM* vm, Frame* frame, Value* ret);
 
 | 场景 | 原因 |
 | --- | --- |
-| 32 位目标 | SLJIT 该配置下寄存器预算不足，回退纯解释器 |
+| 32 位目标（含调用的函数） | 32 位下 JIT 与嵌套帧/全局助手的 ABI 交互尚未完全验证，含 `OP_CALL*` 的函数回退解释器；纯算术/循环/比较函数仍可 JIT |
 | goroutine 内（`thread_local inGoroutine`） | 避免并发编译/执行的线程安全问题 |
 | 生成器函数 | 控制流跨 yield，不在可编译子集 |
 | 含不可编译指令的函数 | 白名单未覆盖 |
