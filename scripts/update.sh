@@ -7,13 +7,25 @@
 #   scripts/update.sh --no-pull       # 不执行 git pull，仅下载构建
 #   scripts/update.sh --force         # 即使本地已是该版本也重新下载
 #   scripts/update.sh --self-test     # 仅自测架构映射，不联网
+#   scripts/update.sh --test-mirrors  # 测试 GitHub 官方与各镜像的连通性
 #
+# 网络回退：官方 → 超时/失败 → 镜像 → 失败（git pull / API / 下载均适用）。
+# 可用环境变量调整：
+#   LAX_MIRRORS           镜像前缀列表，空格分隔（默认 ghfast.top / gh-proxy.com / ghproxy.net）
+#   LAX_CONNECT_TIMEOUT   连接超时秒数（默认 8）
+#   LAX_MAX_TIME          单次请求总超时秒数（默认 60）
+#   LAX_GIT_TIMEOUT       git pull 超时秒数（默认 45）
+#   LAX_BASE_URL / LAX_API_URL  覆盖官方地址（便于测试或自托管）
 set -euo pipefail
 
 REPO="chinartcn/x-lang"
 RELEASE_TAG="latest"
-BASE_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
-API_URL="https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_TAG}"
+BASE_URL="${LAX_BASE_URL:-https://github.com/${REPO}/releases/download/${RELEASE_TAG}}"
+API_URL="${LAX_API_URL:-https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_TAG}}"
+read -r -a MIRRORS <<< "${LAX_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/}"
+CONNECT_TIMEOUT="${LAX_CONNECT_TIMEOUT:-8}"
+MAX_TIME="${LAX_MAX_TIME:-60}"
+GIT_TIMEOUT="${LAX_GIT_TIMEOUT:-45}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -24,7 +36,7 @@ DO_PULL=1
 CHECK_ONLY=0
 FORCE=0
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '2,/^[^#]/p' "$0" | grep '^#' | sed 's/^# \?//'; }
 
 # 把 uname -m 映射到 CI 产物名
 arch_to_asset() {
@@ -69,12 +81,125 @@ self_test() {
     exit "$fail"
 }
 
+# 测试官方与各镜像连通性（HEAD 请求，不下载内容）
+test_mirrors() {
+    local probe="https://api.github.com/repos/${REPO}" prefix
+    echo "== 连通性测试 =="
+    printf '  官方 %-28s : ' "api.github.com"
+    if curl -fsSI --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" "$probe" >/dev/null 2>&1; then
+        echo OK
+    else
+        echo "超时/失败"
+    fi
+    for prefix in "${MIRRORS[@]}"; do
+        printf '  镜像 %-28s : ' "${prefix}"
+        if curl -fsSI --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+             "${prefix}${probe}" >/dev/null 2>&1; then
+            echo OK
+        else
+            echo "超时/失败"
+        fi
+    done
+}
+
+# 通用下载：官方 → 镜像，带连接/总超时；$1=URL $2=输出文件 $3=描述
+fetch_file() {
+    local url="$1" out="$2" desc="$3" prefix target
+    echo "  → 官方源: ${url}"
+    if curl -fL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+         -o "$out" "$url" 2>/dev/null; then
+        echo "  ✓ 官方源下载成功"
+        return 0
+    fi
+    rm -f "$out"
+    for prefix in "${MIRRORS[@]}"; do
+        target="${prefix}${url}"
+        echo "  → 镜像: ${prefix}"
+        if curl -fL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+             -o "$out" "$target" 2>/dev/null; then
+            echo "  ✓ 镜像下载成功: ${prefix}"
+            return 0
+        fi
+        rm -f "$out"
+    done
+    echo "  ✗ ${desc}：官方与所有镜像均失败" >&2
+    return 1
+}
+
+# API 查询：优先 gh（有认证、不受匿名限流）→ 官方 curl → 镜像 → 失败
+fetch_json() {
+    local url="$1" out="$2" api_path prefix target
+    if command -v gh >/dev/null 2>&1; then
+        api_path="${url#https://api.github.com/}"
+        if timeout "$MAX_TIME" gh api "$api_path" >"$out" 2>/dev/null && [[ -s "$out" ]]; then
+            echo "  ✓ API 来源: gh（已认证）"
+            return 0
+        fi
+    fi
+    echo "  → API 官方源"
+    if curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+         -o "$out" "$url" 2>/dev/null && [[ -s "$out" ]]; then
+        echo "  ✓ API 来源: 官方源"
+        return 0
+    fi
+    for prefix in "${MIRRORS[@]}"; do
+        target="${prefix}${url}"
+        echo "  → API 镜像: ${prefix}"
+        if curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+             -o "$out" "$target" 2>/dev/null && [[ -s "$out" ]]; then
+            echo "  ✓ API 来源: ${prefix}"
+            return 0
+        fi
+    done
+    echo "  ✗ API：gh / 官方 / 所有镜像均失败" >&2
+    return 1
+}
+
+# git pull：官方 → 镜像（临时替换 remote URL，结束后恢复），带超时
+git_pull_once() {
+    local low_speed=(-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=15)
+    if command -v timeout >/dev/null 2>&1; then
+        GIT_TERMINAL_PROMPT=0 timeout "$GIT_TIMEOUT" git "${low_speed[@]}" pull --ff-only 2>&1
+    else
+        GIT_TERMINAL_PROMPT=0 git "${low_speed[@]}" pull --ff-only 2>&1
+    fi
+}
+
+git_pull_with_fallback() {
+    cd "$REPO_ROOT"
+    local orig_url prefix mirror_url
+    orig_url="$(git config --get remote.origin.url || echo "https://github.com/${REPO}")"
+    echo "  → 官方源: ${orig_url}"
+    if git_pull_once; then
+        echo "  ✓ 源码已通过官方源更新"
+        return 0
+    fi
+    for prefix in "${MIRRORS[@]}"; do
+        case "$orig_url" in
+            https://github.com/*) mirror_url="${prefix}${orig_url}" ;;
+            git@github.com:*)     mirror_url="${prefix}https://github.com/${orig_url#git@github.com:}" ;;
+            *)                    mirror_url="${prefix}https://github.com/${REPO}" ;;
+        esac
+        echo "  → 镜像源: ${prefix}"
+        git remote set-url origin "$mirror_url"
+        if git_pull_once; then
+            git remote set-url origin "$orig_url"
+            echo "  ✓ 源码已通过镜像更新: ${prefix}"
+            return 0
+        fi
+    done
+    git remote set-url origin "$orig_url"
+    echo "  ✗ git pull：官方与所有镜像均失败" >&2
+    return 1
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --check-only) CHECK_ONLY=1 ;;
         --no-pull)    DO_PULL=0 ;;
         --force)      FORCE=1 ;;
         --self-test)  self_test ;;
+        --test-mirrors) test_mirrors; exit 0 ;;
         -h|--help)    usage; exit 0 ;;
         *) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -95,9 +220,10 @@ echo "== 架构: $ARCH -> $ASSET =="
 # ---- 1. 更新源码 ----
 if (( DO_PULL )); then
     echo "== 更新源码 =="
-    cd "$REPO_ROOT"
     BEFORE="$(git rev-parse HEAD)"
-    git pull --ff-only
+    if ! git_pull_with_fallback; then
+        echo "警告: 源码更新失败，继续尝试下载预编译构建" >&2
+    fi
     AFTER="$(git rev-parse HEAD)"
     if [[ "$BEFORE" != "$AFTER" ]]; then
         echo "仓库已更新: ${BEFORE:0:7} -> ${AFTER:0:7}"
@@ -110,29 +236,27 @@ LOCAL_COMMIT="$(cat "$STATE_FILE" 2>/dev/null || echo '')"
 
 # ---- 2. 检查更新 ----
 check_update() {
-    local json remote_commit=""
-    if ! json="$(curl -fsSL "$API_URL" 2>/dev/null)"; then
-        echo "无法查询 GitHub API（可能是网络问题或速率限制）" >&2
+    local tmpjson remote_commit=""
+    tmpjson="$(mktemp)"
+    trap 'rm -f "$tmpjson"' RETURN
+    if ! fetch_json "$API_URL" "$tmpjson"; then
         return 2
     fi
-    # 从 release notes 的 "commit \`SHA\`" 中提取
-    remote_commit="$(printf '%s' "$json" | python3 -c '
+    remote_commit="$(python3 -c '
 import json, re, sys
 try:
-    d = json.load(sys.stdin)
+    d = json.load(open(sys.argv[1]))
 except Exception:
     sys.exit(0)
 body = d.get("body") or ""
 m = re.search(r"commit\s+[`\s]*([0-9a-f]{7,40})", body, re.I)
 print(m.group(1) if m else "")
-' 2>/dev/null || true)"
+' "$tmpjson" 2>/dev/null || true)"
 
     if [[ -z "$remote_commit" ]]; then
-        echo "最新 release: $(printf '%s' "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name","?"))' 2>/dev/null || echo '?')"
         echo "无法从 release notes 解析 commit，跳过版本比较"
         return 0
     fi
-
     echo "最新构建 commit : ${remote_commit:0:12}"
     echo "本地构建 commit : ${LOCAL_COMMIT:-（未安装预编译版）}"
     if [[ -n "$LOCAL_COMMIT" && "$remote_commit" == "$LOCAL_COMMIT"* ]]; then
@@ -153,10 +277,8 @@ TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 echo "== 下载 ${ASSET} =="
-curl -fL --retry 3 -o "${TMPDIR}/${ASSET}.tar.gz" \
-    "${BASE_URL}/${ASSET}.tar.gz"
-curl -fL --retry 3 -o "${TMPDIR}/${ASSET}.tar.gz.sha256" \
-    "${BASE_URL}/${ASSET}.tar.gz.sha256"
+fetch_file "${BASE_URL}/${ASSET}.tar.gz" "${TMPDIR}/${ASSET}.tar.gz" "构建包" || exit 1
+fetch_file "${BASE_URL}/${ASSET}.tar.gz.sha256" "${TMPDIR}/${ASSET}.tar.gz.sha256" "校验文件" || exit 1
 
 echo "== 校验 SHA256 =="
 (cd "$TMPDIR" && sha256sum -c "${ASSET}.tar.gz.sha256")

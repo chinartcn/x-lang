@@ -87,9 +87,22 @@ GitHub Actions 在每次推送时构建四个平台（x86-64 / ARM64 / ARMv7 / 3
 
 # 自测架构映射（不联网）
 ./scripts/update.sh --self-test
+
+# 测试 GitHub 官方与各镜像的连通性
+./scripts/update.sh --test-mirrors
 ```
 
 脚本根据 `uname -m` 自动选择构建，并对 `.tar.gz` 做 SHA256 校验后才覆盖。也可以手动从 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest) 下载对应平台的包解压使用。
+
+**网络回退**：`git pull`、API 查询、构建下载均按「官方 → 超时/失败 → 镜像 → 失败」自动回退。内置镜像 `ghfast.top` / `gh-proxy.com` / `ghproxy.net`（URL 前缀式），API 优先走已认证的 `gh`。所有请求带连接与总超时，不会再卡死。可用环境变量调整：
+
+```bash
+LAX_MIRRORS="https://ghfast.top/ https://gh-proxy.com/" ./scripts/update.sh  # 自定义镜像列表
+LAX_CONNECT_TIMEOUT=5 LAX_MAX_TIME=30 ./scripts/update.sh                    # 自定义超时
+LAX_GIT_TIMEOUT=30 ./scripts/update.sh                                        # git pull 超时
+```
+
+网络不通时先跑 `--test-mirrors` 看哪条链路可用，再用 `LAX_MIRRORS` 只保留可用镜像。
 
 **关于链接方式**：交叉编译的 ARM64 / ARMv7 / i686 产物为**静态链接**，不依赖目标设备的 glibc 版本或动态加载器（`/lib/ld-linux-armhf.so.3` 等），下载后只要 CPU 架构匹配即可直接运行，无需本地 `make`。**静态版同样支持 `dlopen` 扩展**（`--ext` / `lax build --ext`）：扩展 ABI 采用函数指针表，`.so` 不依赖宿主符号，用目标平台匹配的编译器编译即可。若要在本地生成静态构建，用 `make STATIC=1`（交叉目标同理：`make STATIC=1 arm64`）。x86-64 原生版默认动态链接。
 
