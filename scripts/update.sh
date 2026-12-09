@@ -31,7 +31,7 @@ arch_to_asset() {
     case "$1" in
         x86_64|amd64)            echo "lax-linux-x86_64" ;;
         aarch64|arm64)           echo "lax-linux-aarch64" ;;
-        armv7l|armv7*|armhf)     echo "lax-linux-armv7" ;;
+        armv7l|armv7*|armv8l|armhf) echo "lax-linux-armv7" ;;
         i386|i486|i586|i686)     echo "lax-linux-i686" ;;
         *) return 1 ;;
     esac
@@ -45,6 +45,7 @@ self_test() {
         "aarch64:lax-linux-aarch64"
         "arm64:lax-linux-aarch64"
         "armv7l:lax-linux-armv7"
+        "armv8l:lax-linux-armv7"
         "armhf:lax-linux-armv7"
         "i686:lax-linux-i686"
         "i386:lax-linux-i686"
@@ -86,7 +87,7 @@ done
 
 ARCH="$(uname -m)"
 ASSET="$(arch_to_asset "$ARCH")" || {
-    echo "不支持的 CPU 架构: $ARCH（支持的架构: x86_64/aarch64/armv7l/i686）" >&2
+    echo "不支持的 CPU 架构: $ARCH（支持的架构: x86_64/aarch64/armv7l/armv8l/i686）" >&2
     exit 1
 }
 echo "== 架构: $ARCH -> $ASSET =="
