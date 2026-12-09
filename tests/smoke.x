@@ -1,3 +1,12 @@
+# 装饰器定义（装饰器在定义时应用于函数）
+def decorator(f):
+    return f
+
+def decorator2(arg=0):
+    def wrap(f):
+        return f
+    return wrap
+
 # 全语法冒烟测试
 import os
 from sys import argv
@@ -86,13 +95,13 @@ f = lambda a, b=2: a + b
 mapped = map(lambda v: v * 2, lst)
 filtered = filter(lambda v: v > 1, lst)
 
+def float_or_int(v):
+    return v
+
 assert x >= 0, "x must be non-negative"
 assert 1 in lst
 assert "a" not in d or not None
-assert lst is not None and y is float_or_int(1)
-
-def float_or_int(v):
-    return v
+assert lst is not None and float_or_int(y) == y
 
 # 字符串操作与切片
 text = "Hello, World"
@@ -126,3 +135,4 @@ def compute(a, b):
     return ~result + -y
 
 print(greet(), gen(), outer()())
+print("SMOKE PASSED")

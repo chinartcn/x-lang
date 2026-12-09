@@ -251,8 +251,8 @@ assert os.exists("/tmp") == True
 
 # ---------------------------------------------------------------- urllib
 import urllib.parse
-assert urllib.parse.quote("a b&c") == "a+b%26c"
-assert urllib.parse.unquote("a+b%26c") == "a b&c"
+assert urllib.parse.quote("a b&c") == "a%20b%26c"
+assert urllib.parse.unquote("a%20b%26c") == "a b&c"
 assert urllib.parse.urlencode({"a": "b c"}) == "a=b+c"
 
 print("STDLIB PASSED")
