@@ -92,14 +92,19 @@ if (loadEmbeddedIR("/proc/self/exe", irBytes)) {
 
 ```cpp
 void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+if (auto setApi = (SetApiFn)dlsym(handle, "lax_set_api"))
+    setApi(&g_extApi);                     // 注入 API 函数指针表
 auto reg = (RegFn)dlsym(handle, "lax_extension_register");
 reg((LaxVM*)this);
 extHandles.push_back(handle);
 ```
 
 - 用 `dlopen` 加载 `.so`；
+- 查找并调用 `lax_set_api(LaxApi*)`，把宿主的 API 函数指针表注入扩展持有的 `lax_api`（老扩展无此符号则跳过，保持兼容）；
 - 查找并调用 `lax_extension_register(LaxVM*)` 入口；
 - 句柄保存在 `extHandles`（进程生命周期内不关闭）。
+
+**为什么用函数指针表**：静态链接的可执行文件不导出动态符号（`--export-dynamic` 对静态链接无效），扩展 `.so` 若直接引用 `lax_value_int` 等宿主符号会在 `dlopen` 时报 `undefined symbol`。改为函数指针表后，`abi.h` 的宏把 `lax_value_int(...)` 展开为 `lax_api->value_int(...)`，扩展 `.so` 里只有自己持有的 `lax_api` 全局符号，**零宿主符号依赖**，因此静态版 `lax` 也能加载扩展。扩展源码写法完全不变。
 
 ### 5.2 内嵌扩展
 
@@ -129,7 +134,7 @@ for (auto& [name, bytes] : exts) {
   - 释放临时参数，移动返回值到 `Value`；
   - 返回 `NULL` 视为 `None`。
 
-`LaxValue` 的构造与读取函数（`lax_value_int` 等）直接操作内部 `Value`，屏蔽布局细节。对外头文件文本由 `embeddedAbiHeader()` 提供，与 `src/abi.h` 等价。
+`LaxValue` 的构造与读取函数（`lax_value_int` 等）直接操作内部 `Value`，屏蔽布局细节。这些函数的指针集中存放在 `g_extApi`（`LaxApi` 表）中，加载扩展时注入。对外头文件文本由 `embeddedAbiHeader()` 提供，与 `src/abi.h` 等价（含函数指针表与重定向宏；宿主侧定义 `LAX_ABI_HOST` 关闭宏以保留真实函数定义）。
 
 ## 6. 打包流程总览
 

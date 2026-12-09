@@ -1,4 +1,5 @@
 // ext_api.cpp - 扩展 ABI 实现（C 接口 + dlopen 加载 + 内嵌 abi.h 供 build 使用）
+#define LAX_ABI_HOST  // 宿主侧：保留真实函数定义，不启用扩展用的重定向宏
 #include "abi.h"
 #include "vm.h"
 #include <dlfcn.h>
@@ -107,11 +108,35 @@ void lax_register_function(LaxVM* vm, const char* module, const char* name,
 // ---------------------------------------------------------------- dlopen 加载
 namespace lax {
 
+// 注入给扩展的 API 函数指针表。函数指针指向本模块里的 extern "C" 实现，
+// 进程生命周期内有效。静态链接时扩展 .so 不再引用这些符号，因此无需宿主
+// 导出动态符号表即可加载（解决 "undefined symbol: lax_value_int"）。
+static LaxApi g_extApi = {
+    &lax_value_none,
+    &lax_value_int,
+    &lax_value_float,
+    &lax_value_bool,
+    &lax_value_string,
+    &lax_value_string_len,
+    &lax_value_type,
+    &lax_value_as_int,
+    &lax_value_as_float,
+    &lax_value_truthy,
+    &lax_value_string_data,
+    &lax_value_type_name,
+    &lax_register_function
+};
+
 void VM::loadExtension(const std::string& path) {
     void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         const char* err = dlerror();
         throw RuntimeError(strfmt("扩展加载失败: ", path, " - ", err ? err : "未知错误"));
+    }
+    // 新 ABI：把 API 表注入扩展。老扩展没有 lax_set_api 则跳过，保持兼容。
+    using SetApiFn = void (*)(LaxApi*);
+    if (auto setApi = (SetApiFn)dlsym(handle, "lax_set_api")) {
+        setApi(&g_extApi);
     }
     using RegFn = void (*)(LaxVM*);
     auto reg = (RegFn)dlsym(handle, "lax_extension_register");
@@ -148,6 +173,7 @@ void VM::loadEmbeddedExtensions(const std::vector<std::pair<std::string, std::ve
 }
 
 // build 时使用的 abi.h 文本（自包含，无需外部头文件）
+// 与 src/abi.h 等价：函数指针表 ABI，扩展不引用宿主符号。
 const char* embeddedAbiHeader() {
     return R"LAXABI(#pragma once
 #include <stdint.h>
@@ -157,21 +183,45 @@ extern "C" {
 typedef struct LaxVM LaxVM;
 typedef struct LaxValue LaxValue;
 enum { LAX_T_NONE = 0, LAX_T_BOOL = 1, LAX_T_INT = 2, LAX_T_FLOAT = 3, LAX_T_OBJ = 4 };
-LaxValue* lax_value_none(void);
-LaxValue* lax_value_int(int64_t v);
-LaxValue* lax_value_float(double v);
-LaxValue* lax_value_bool(int v);
-LaxValue* lax_value_string(const char* s);
-LaxValue* lax_value_string_len(const char* s, int len);
-int lax_value_type(LaxValue* v);
-int64_t lax_value_as_int(LaxValue* v);
-double lax_value_as_float(LaxValue* v);
-int lax_value_truthy(LaxValue* v);
-const char* lax_value_string_data(LaxValue* v, int* len);
-const char* lax_value_type_name(LaxValue* v);
 typedef LaxValue* (*LaxNativeFn)(LaxVM* vm, LaxValue** args, int argc, void* userdata);
-void lax_register_function(LaxVM* vm, const char* module, const char* name,
-                           LaxNativeFn fn, void* userdata);
+typedef struct LaxApi {
+    LaxValue* (*value_none)(void);
+    LaxValue* (*value_int)(int64_t v);
+    LaxValue* (*value_float)(double v);
+    LaxValue* (*value_bool)(int v);
+    LaxValue* (*value_string)(const char* s);
+    LaxValue* (*value_string_len)(const char* s, int len);
+    int (*value_type)(LaxValue* v);
+    int64_t (*value_as_int)(LaxValue* v);
+    double (*value_as_float)(LaxValue* v);
+    int (*value_truthy)(LaxValue* v);
+    const char* (*value_string_data)(LaxValue* v, int* len);
+    const char* (*value_type_name)(LaxValue* v);
+    void (*register_function)(LaxVM* vm, const char* module, const char* name,
+                              LaxNativeFn fn, void* userdata);
+} LaxApi;
+#ifdef __cplusplus
+#if defined(__GNUC__)
+#define LAX_USED __attribute__((used))
+#else
+#define LAX_USED
+#endif
+inline LAX_USED LaxApi* lax_api = nullptr;
+inline LAX_USED void lax_set_api(LaxApi* api) { lax_api = api; }
+#endif
+#define lax_value_none         (lax_api->value_none)
+#define lax_value_int          (lax_api->value_int)
+#define lax_value_float        (lax_api->value_float)
+#define lax_value_bool         (lax_api->value_bool)
+#define lax_value_string       (lax_api->value_string)
+#define lax_value_string_len   (lax_api->value_string_len)
+#define lax_value_type         (lax_api->value_type)
+#define lax_value_as_int       (lax_api->value_as_int)
+#define lax_value_as_float     (lax_api->value_as_float)
+#define lax_value_truthy       (lax_api->value_truthy)
+#define lax_value_string_data  (lax_api->value_string_data)
+#define lax_value_type_name    (lax_api->value_type_name)
+#define lax_register_function  (lax_api->register_function)
 #ifdef __cplusplus
 }
 #endif

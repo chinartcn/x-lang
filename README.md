@@ -91,7 +91,7 @@ GitHub Actions 在每次推送时构建四个平台（x86-64 / ARM64 / ARMv7 / 3
 
 脚本根据 `uname -m` 自动选择构建，并对 `.tar.gz` 做 SHA256 校验后才覆盖。也可以手动从 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest) 下载对应平台的包解压使用。
 
-**关于链接方式**：交叉编译的 ARM64 / ARMv7 / i686 产物为**静态链接**，不依赖目标设备的 glibc 版本或动态加载器（`/lib/ld-linux-armhf.so.3` 等），下载后只要 CPU 架构匹配即可直接运行，无需本地 `make`。代价是静态版不支持 `dlopen` 扩展加载（`--ext`），但脚本执行功能完整。x86-64 原生版为动态链接，扩展功能可用。若要在本地生成静态构建，用 `make STATIC=1`（交叉目标同理：`make STATIC=1 arm64`）。
+**关于链接方式**：交叉编译的 ARM64 / ARMv7 / i686 产物为**静态链接**，不依赖目标设备的 glibc 版本或动态加载器（`/lib/ld-linux-armhf.so.3` 等），下载后只要 CPU 架构匹配即可直接运行，无需本地 `make`。**静态版同样支持 `dlopen` 扩展**（`--ext` / `lax build --ext`）：扩展 ABI 采用函数指针表，`.so` 不依赖宿主符号，用目标平台匹配的编译器编译即可。若要在本地生成静态构建，用 `make STATIC=1`（交叉目标同理：`make STATIC=1 arm64`）。x86-64 原生版默认动态链接。
 
 交叉编译目标见 Makefile（`make arm` / `make arm64` / `make x86-32`）。
 
