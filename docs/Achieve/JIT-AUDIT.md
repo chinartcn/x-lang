@@ -104,3 +104,16 @@ struct Value { uint64_t tag; union { bool b; int64_t i; double d; Obj* obj; } u;
   根因：解释器 `numericOp` 的 POW 限定 `0 <= k < 62`，而 `foldBinOp` 只检查 `nb >= 0`，
   导致编译期折叠与运行期语义不一致且触发 UB。修复：折叠侧补齐 `< 62` 上界，
   并用 `__int128` 做中间乘积，超出 int64 则回退 `pow(double,double)`。
+
+## 5. 交叉编译实测（2026-12-09）
+
+- `make arm64` 成功：产物 `build/arm64/lax` 为 `ELF 64-bit LSB pie executable, ARM aarch64`，
+  使用 `aarch64-linux-gnu-g++ -march=armv8-a`，SLJIT 的 ARM64 后端随 `sljitLir.c` 一并编译。
+- 编译时仅有既有的 `-Wswitch` / `-Wparentheses` 警告，无错误。
+- `make arm` 成功：产物为 `ELF 32-bit LSB pie executable, ARM, EABI5`，qemu-arm 下运行
+  `armtest.x` 输出与 native 一致；32 位因寄存器预算不足在 `createAssembler()` 禁用 JIT，
+  回退纯解释器。
+- `make x86-32` 成功：产物为 `ELF 32-bit LSB pie executable, Intel 80386`，qemu-i386 下运行一致。
+- **交叉编译暴露的移植性 bug**：最初用 `__int128` 修复 POW 溢出，但 32 位 ARM 编译器
+  （arm-linux-gnueabihf-g++）不支持 `__int128` → 编译失败。改用 `__builtin_mul_overflow`
+  逐次检测乘法溢出，既避免 UB、又兼容 32/64 位全部目标（三平台重编译通过）。

@@ -117,16 +117,17 @@ static bool foldBinOp(int64_t op, const FieldValue& a, const FieldValue& b, Fiel
               if (r != 0 && ((r < 0) != (db < 0))) r += db;
               out = r; return true; }
         case Pow: if (bothInt && nb >= 0 && nb < 62) {
-                // 与运行时 numericOp 的 POW 语义保持一致（指数必须 < 62），
-                // 且用 __int128 做中间乘积，避免 base*=base 在 int64 上溢出。
-                __int128 r = 1, base = (__int128)na;
-                for (int64_t k = nb; k; k >>= 1) {
-                    if (k & 1) r *= base;
-                    base *= base;
+                // 与运行时 numericOp 的 POW 语义保持一致（指数必须 < 62）。
+                // 用 __builtin_mul_overflow 检测溢出（31/32 位平台不支持 __int128），
+                // 一旦溢出就回退浮点 pow；避免 base*=base 在 int64 上有符号溢出。
+                int64_t r = 1, base = na, k = nb;
+                bool overflow = false;
+                while (k) {
+                    if (k & 1) { if (__builtin_mul_overflow(r, base, &r)) { overflow = true; break; } }
+                    k >>= 1;
+                    if (k) { if (__builtin_mul_overflow(base, base, &base)) { overflow = true; break; } }
                 }
-                if (r >= (__int128)INT64_MIN && r <= (__int128)INT64_MAX) {
-                    out = (int64_t)r; return true;
-                }
+                if (!overflow) { out = r; return true; }
               }
               out = pow(da, db); return true;
         case LShift: if (bothInt && nb >= 0 && nb < 63) { out = na << nb; return true; } return false;

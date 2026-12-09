@@ -2611,14 +2611,16 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
                   out = Value(r); return true; }
             case OP_BINARY_POW:
                 if (bothInt && b.u.i >= 0 && b.u.i < 62) {
-                    __int128 r = 1, base = (__int128)a.u.i;
-                    int64_t k = b.u.i;
-                    while (k) { if (k & 1) r *= base; base *= base; k >>= 1; }
-                    // 中间结果若超出 int64，退化为浮点，与常量折叠一致。
-                    if (r >= (__int128)INT64_MIN && r <= (__int128)INT64_MAX) {
-                        out = Value((int64_t)r);
-                        return true;
+                    // 用 __builtin_mul_overflow 检测溢出（32 位平台无 __int128），
+                    // 越界退化为浮点，与常量折叠保持一致。
+                    int64_t r = 1, base = a.u.i, k = b.u.i;
+                    bool overflow = false;
+                    while (k) {
+                        if (k & 1) { if (__builtin_mul_overflow(r, base, &r)) { overflow = true; break; } }
+                        k >>= 1;
+                        if (k) { if (__builtin_mul_overflow(base, base, &base)) { overflow = true; break; } }
                     }
+                    if (!overflow) { out = Value(r); return true; }
                 }
                 out = Value(pow(x, y)); return true;
             case OP_BINARY_LSHIFT:
