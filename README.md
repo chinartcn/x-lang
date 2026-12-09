@@ -68,11 +68,36 @@ print(fib(10))   # 输出 55
 
 `run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--jit-threshold N`（热点阈值，1 表示首调即编译，用于测试）、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。详细接口见 [CLI 文档](docs/api/CLI.md)。
 
+## 预编译构建与自动更新
+
+GitHub Actions 在每次推送时构建四个平台（x86-64 / ARM64 / ARMv7 / 32-bit x86），测试通过后发布到 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest)。不想本地 `make` 的话，用更新脚本一步到位：
+
+```bash
+# 拉取源码 + 下载与本机 CPU 匹配的构建 + 覆盖 build/native/lax
+./scripts/update.sh
+
+# 只检查有没有新构建，不下载、不覆盖
+./scripts/update.sh --check-only
+
+# 只下载构建，不 git pull
+./scripts/update.sh --no-pull
+
+# 强制重新下载覆盖
+./scripts/update.sh --force
+
+# 自测架构映射（不联网）
+./scripts/update.sh --self-test
+```
+
+脚本根据 `uname -m` 自动选择构建，并对 `.tar.gz` 做 SHA256 校验后才覆盖。也可以手动从 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest) 下载对应平台的包解压使用。交叉编译目标见 Makefile（`make arm` / `make arm64` / `make x86-32`）。
+
 ## 项目结构
 
 ```
 x-lang/
 ├── Makefile               # 构建脚本：src/*.cpp → build/<target>/ → lax；含交叉编译目标
+├── .github/workflows/     # CI：四平台构建 + 测试门禁 + 发布 latest release
+├── scripts/update.sh      # 更新脚本：git pull + 下载匹配 CPU 的最新构建
 ├── src/
 │   ├── common.h           # 基础定义、错误类型、工具函数
 │   ├── lexer.{h,cpp}      # 词法分析

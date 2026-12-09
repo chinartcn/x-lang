@@ -1,0 +1,133 @@
+name: build
+
+on:
+  push:
+    branches: [master, main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # 每个平台独立构建，产物上传为 GitHub Actions artifact
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            target: native
+            packages: ""
+          - name: linux-aarch64
+            target: arm64
+            packages: g++-aarch64-linux-gnu
+          - name: linux-armv7
+            target: arm
+            packages: g++-arm-linux-gnueabihf
+          - name: linux-i686
+            target: x86-32
+            packages: g++-i686-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        if: matrix.packages != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.packages }}
+
+      - name: Build
+        run: |
+          if [ "${{ matrix.target }}" = "native" ]; then
+            make -j"$(nproc)"
+          else
+            make -j"$(nproc)" "${{ matrix.target }}"
+          fi
+
+      - name: Verify binary
+        run: |
+          BIN="build/${{ matrix.target }}/lax"
+          test -x "$BIN" || { echo "missing $BIN"; exit 1; }
+          file "$BIN"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          ASSET="lax-${{ matrix.name }}"
+          mkdir -p dist
+          cp "build/${{ matrix.target }}/lax" dist/lax
+          chmod +x dist/lax
+          cp LICENSE README.md dist/
+          {
+            echo "commit=$GITHUB_SHA"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "arch=${{ matrix.name }}"
+          } > dist/BUILD_INFO.txt
+          tar -czf "${ASSET}.tar.gz" -C dist lax LICENSE README.md BUILD_INFO.txt
+          sha256sum "${ASSET}.tar.gz" > "${ASSET}.tar.gz.sha256"
+          cat "${ASSET}.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            lax-${{ matrix.name }}.tar.gz
+            lax-${{ matrix.name }}.tar.gz.sha256
+          if-no-files-found: error
+
+  # 测试门禁：native 构建必须通过测试才发布
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        run: |
+          make -j"$(nproc)"
+          make test
+
+  # 汇总所有产物，发布到滚动的 latest release
+  release:
+    name: publish latest
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Build release notes
+        run: |
+          {
+            echo "Automated build from commit \`$GITHUB_SHA\`"
+            echo
+            echo "| Asset | Platform |"
+            echo "| --- | --- |"
+            echo "| lax-linux-x86_64.tar.gz | x86-64 (glibc) |"
+            echo "| lax-linux-aarch64.tar.gz | ARM64 (glibc) |"
+            echo "| lax-linux-armv7.tar.gz | ARMv7 hard-float (glibc) |"
+            echo "| lax-linux-i686.tar.gz | 32-bit x86 (glibc) |"
+            echo
+            echo "Each \`.tar.gz\` has a matching \`.sha256\`."
+            echo "Run \`scripts/update.sh\` to update automatically."
+          } > notes.md
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          FILES=(artifacts/*)
+          echo "Publishing: ${FILES[*]}"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "${FILES[@]}" --clobber
+            gh release edit latest --title "Latest Build" --notes-file notes.md
+          else
+            gh release create latest "${FILES[@]}" \
+              --title "Latest Build" --notes-file notes.md
+          fi
