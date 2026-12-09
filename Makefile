@@ -7,6 +7,7 @@
 #   make arm64           交叉编译 → 64 位 ARM（AArch64）
 #   make x86-32          交叉编译 → 32 位 x86（i686）
 #   make TARGET=arm64    等价于 make arm64
+#   make STATIC=1 [目标] 静态链接（发布交叉构建用，不依赖目标机 glibc / 动态加载器）
 #   make CROSS_COMPILE=xxx-linux-gnu-   自定义工具链前缀
 #
 # 测试
@@ -21,7 +22,16 @@
 
 CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wno-unused-function -Wno-unused-variable -fPIC
+
+# 静态链接开关：STATIC=1 时生成不依赖目标机 glibc / 动态加载器的二进制。
+# 交叉编译发布一律用静态链接，避免下载后在架构匹配但运行库不匹配的设备上
+# 出现 "cannot execute: required file not found"（缺失交叉动态加载器 / glibc）。
+# 注意：静态链接下 dlopen 扩展加载不可用，但脚本执行功能不受影响。
+ifeq ($(STATIC),1)
+LDFLAGS = -static -ldl -lm
+else
 LDFLAGS = -ldl -lm -rdynamic
+endif
 
 # ---------- 目标平台（交叉编译） ----------
 TARGET ?= native

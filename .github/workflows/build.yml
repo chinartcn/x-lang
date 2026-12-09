@@ -44,7 +44,8 @@ jobs:
           if [ "${{ matrix.target }}" = "native" ]; then
             make -j"$(nproc)"
           else
-            make -j"$(nproc)" "${{ matrix.target }}"
+            # 交叉目标静态链接：下载后无需目标机匹配 glibc / 动态加载器即可运行
+            make -j"$(nproc)" STATIC=1 "${{ matrix.target }}"
           fi
 
       - name: Verify binary
@@ -52,6 +53,10 @@ jobs:
           BIN="build/${{ matrix.target }}/lax"
           test -x "$BIN" || { echo "missing $BIN"; exit 1; }
           file "$BIN"
+          if [ "${{ matrix.target }}" != "native" ]; then
+            file "$BIN" | grep -q "statically linked" || {
+              echo "交叉产物非静态链接，下载后可能因 glibc 不匹配无法运行"; exit 1; }
+          fi
 
       - name: Package
         run: |
@@ -108,10 +113,14 @@ jobs:
             echo
             echo "| Asset | Platform |"
             echo "| --- | --- |"
-            echo "| lax-linux-x86_64.tar.gz | x86-64 (glibc) |"
-            echo "| lax-linux-aarch64.tar.gz | ARM64 (glibc) |"
-            echo "| lax-linux-armv7.tar.gz | ARMv7 hard-float (glibc) |"
-            echo "| lax-linux-i686.tar.gz | 32-bit x86 (glibc) |"
+            echo "| lax-linux-x86_64.tar.gz | x86-64 (dynamic, glibc) |"
+            echo "| lax-linux-aarch64.tar.gz | ARM64 (static, no glibc dependency) |"
+            echo "| lax-linux-armv7.tar.gz | ARMv7 hard-float (static, no glibc dependency) |"
+            echo "| lax-linux-i686.tar.gz | 32-bit x86 (static, no glibc dependency) |"
+            echo
+            echo "Cross-compiled builds are statically linked, so they run on any compatible"
+            echo "CPU regardless of the installed glibc / dynamic loader. Native x86-64 is"
+            echo "dynamic and supports the \`dlopen\` extension API."
             echo
             echo "Each \`.tar.gz\` has a matching \`.sha256\`."
             echo "Run \`scripts/update.sh\` to update automatically."
