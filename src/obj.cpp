@@ -702,21 +702,27 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             auto it = inst->attrs.find(idx.as<StrObj>()->s);
             if (it != inst->attrs.end()) { out = it->second; return true; }
         }
-        // __getitem__ 方法
+        // __getitem__ 方法（类方法或实例属性上注册的）
+        Value getter;
+        bool hasGetter = false;
         if (inst->cls) {
             auto it = inst->cls->methods.find("__getitem__");
-            if (it != inst->cls->methods.end()) {
-                CallArgs a;
-                a.pos.push_back(idx);
-                Value self = container;
-                Value fn = it->second;
-                BoundMethodObj* bm = new BoundMethodObj();
-                bm->self = self;
-                bm->func = fn;
-                Value bmv(bm);
-                out = vm.callValue(bmv, a);
-                return true;
-            }
+            if (it != inst->cls->methods.end()) { getter = it->second; hasGetter = true; }
+        }
+        if (!hasGetter) {
+            auto it = inst->attrs.find("__getitem__");
+            if (it != inst->attrs.end()) { getter = it->second; hasGetter = true; }
+        }
+        if (hasGetter) {
+            CallArgs a;
+            a.pos.push_back(idx);
+            Value self = container;
+            BoundMethodObj* bm = new BoundMethodObj();
+            bm->self = self;
+            bm->func = getter;
+            Value bmv(bm);
+            out = vm.callValue(bmv, a);
+            return true;
         }
         vm.runtimeError("对象不支持下标访问");
     }
@@ -2201,6 +2207,15 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out) {
             if (it != cls->attrs.end()) { out = it->second; return true; }
             auto mit = cls->methods.find(name);
             if (mit != cls->methods.end()) { out = mit->second; return true; }
+            // 反射元数据：类文档字符串与类级变量注解
+            if (name == "__doc__") { out = Value(makeStr(cls->doc)); return true; }
+            if (name == "__annotations__") {
+                auto* d = new DictObj();
+                for (size_t i = 0; i < cls->varAnnotsKeys.size() && i < cls->varAnnotsVals.size(); i++)
+                    d->set(Value(makeStr(cls->varAnnotsKeys[i])), Value(makeStr(cls->varAnnotsVals[i])));
+                out = Value(d);
+                return true;
+            }
             for (auto* b : cls->bases) {
                 Value bv(b);
                 if (loadAttr(vm, bv, name, out)) return true;

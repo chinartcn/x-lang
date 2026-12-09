@@ -370,6 +370,26 @@ static ModuleObj* modUuid(VM& vm) {
 // ===========================================================================
 // urllib.parse
 // ===========================================================================
+// 百分号解码：plusAsSpace=true 时把 '+' 视作空格（表单编码）
+static std::string pctDecode(const std::string& in, bool plusAsSpace) {
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    for (size_t i = 0; i < in.size(); i++) {
+        if (in[i] == '+' && plusAsSpace) { out += ' '; continue; }
+        if (in[i] == '%' && i + 2 < in.size()) {
+            int hi = hexVal(in[i + 1]), lo = hexVal(in[i + 2]);
+            if (hi >= 0 && lo >= 0) { out += char((hi << 4) | lo); i += 2; continue; }
+        }
+        out += in[i];
+    }
+    return out;
+}
+
 static ModuleObj* modUrllib(VM& vm) {
     // import urllib.parse 绑定名为 "urllib"，模块需暴露 .parse 子模块属性
     auto* m = new ModuleObj("urllib");
@@ -379,9 +399,21 @@ static ModuleObj* modUrllib(VM& vm) {
         vm.registerBuiltinInModule(m, n, f);  // 也支持 from urllib import quote
     };
     regBoth("quote", [](VM&, CallArgs& a) -> Value {
+        // Python 语义：quote 用 %20 编码空格；urlEncode 产生的是 + （表单编码）
+        std::string enc = xhash::detail::urlEncode(strValue(arg(a, 0, "s")));
+        std::string out;
+        for (char c : enc) {
+            if (c == '+') out += "%20";
+            else out += c;
+        }
+        return Value(new StrObj(out)); });
+    regBoth("quote_plus", [](VM&, CallArgs& a) -> Value {
         return Value(new StrObj(xhash::detail::urlEncode(strValue(arg(a, 0, "s"))))); });
+    regBoth("unquote_plus", [](VM&, CallArgs& a) -> Value {
+        return Value(new StrObj(pctDecode(strValue(arg(a, 0, "s")), true))); });
     regBoth("unquote", [](VM&, CallArgs& a) -> Value {
-        return Value(new StrObj(xhash::detail::urlDecode(strValue(arg(a, 0, "s"))))); });
+        // Python 语义：unquote 不把 '+' 当空格（那是 unquote_plus）
+        return Value(new StrObj(pctDecode(strValue(arg(a, 0, "s")), false))); });
     regBoth("urlencode", [](VM&, CallArgs& a) -> Value {
         Value d = arg(a, 0, "d");
         std::string out;
@@ -1048,6 +1080,9 @@ static ModuleObj* modCollections(VM& vm) {
             return listOf(std::move(out)); });
         add("total", [counts](VM&, CallArgs&) -> Value {
             int64_t t = 0; for (auto& [k, v] : *counts) t += v.u.i; return Value(t); });
+        add("__getitem__", [counts, &vm](VM&, CallArgs& a) -> Value {
+            for (auto& [k, v] : *counts) if (eqValues(vm, k, arg(a, 0, "key"))) return v;
+            return Value((int64_t)0); });
         return Value(inst);
     });
     vm.registerBuiltinInModule(m, "deque", [&vm](VM&, CallArgs& a) -> Value {

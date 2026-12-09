@@ -122,6 +122,7 @@ enum FuncFlags : uint8_t {
     FF_MODULE = 1 << 3,       // 模块入口（顶层代码）
     FF_CLASSBODY = 1 << 4,    // 类体执行函数
     FF_VARARG = 1 << 5,       // 最后一个参数是 *args
+    FF_KWARGS = 1 << 6,       // 最后一个参数是 **kwargs
 };
 
 struct IRFunc {

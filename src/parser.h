@@ -19,6 +19,7 @@ private:
     std::string filename;
     std::vector<std::unique_ptr<ast::AST>> arena;
     bool noCmp = false;   // for target 等上下文跳过比较运算（避免吞掉 in）
+    bool noCondExpr = false;   // 推导式上下文跳过条件表达式（避免吞掉过滤 if）
 
     // ---- token 工具 ----
     const Token& cur() const { return toks[pos]; }
@@ -126,6 +127,7 @@ private:
 
     // ---- match 模式 ----
     ast::AST* parsePattern();
+    ast::AST* parseClosedPatternInner();
     ast::AST* parseOrPattern();
     ast::AST* parseClosedPattern();
 };

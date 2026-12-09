@@ -12,7 +12,7 @@ bool isBuiltinModuleName(const std::string& name) {
     static const char* builtins[] = {
         // 原有模块
         "re", "sys", "os", "argparse", "ast", "tokenize",
-        "math", "json", "time", "random", "io",
+        "math", "json", "time", "random",
         // 满血标准库（stdlib.cpp，单文件 C++ 库包装）
         "base64", "binascii", "hashlib", "uuid", "urllib.parse",
         "struct", "csv", "pathlib", "collections", "itertools",
@@ -478,7 +478,15 @@ public:
         if (!p) return;
         if (auto* as = dynamic_cast<MatchAs*>(p)) {
             if (!as->pattern && as->name != "_") bind(as->name);
-            if (as->pattern) collectPattern(as->pattern);
+            if (as->pattern) {
+                collectPattern(as->pattern);
+                if (as->name != "_" && !as->name.empty()) bind(as->name);
+            }
+            return;
+        }
+        if (auto* mc = dynamic_cast<MatchClass*>(p)) {
+            for (auto* x : mc->patterns) collectPattern(x);
+            for (auto* x : mc->kwPatterns) collectPattern(x);
             return;
         }
         if (auto* seq = dynamic_cast<MatchSequence*>(p)) {
@@ -597,11 +605,12 @@ void Compiler::assignIRIndices(FnCtx* ctx) {
     if (auto* fd = dynamic_cast<FunctionDef*>(ctx->node)) {
         f.n_params = (uint16_t)ctx->scope->params.size();
         if (ctx->parentScopeCtx && ctx->parentScopeCtx->isClassBody) f.flags |= FF_METHOD;
-        // *args：最后一个参数为可变参数
+        // *args / **kwargs：最后一个（/倒数第二个）参数为可变参数
         if (auto* args = dynamic_cast<arguments*>(fd->args)) {
             if (!args->args.empty()) {
                 auto* last = dynamic_cast<arg*>(args->args.back());
                 if (last && last->vararg) f.flags |= FF_VARARG;
+                if (last && last->kwargs) f.flags |= FF_KWARGS;
             }
         }
     }
@@ -1510,32 +1519,74 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
         return;
     }
 
+    if (auto* ie = dynamic_cast<IfExp*>(node)) {
+        // 条件表达式：test 为真取 body，否则取 orelse
+        genExpr(ie->test, g, true);
+        size_t jElse = emitJump(g, OP_JUMP_IF_FALSE);
+        genExpr(ie->body, g, true);
+        size_t jEnd = emitJump(g, OP_JUMP);
+        size_t elsePos = g.code.size();
+        patchTo(g, jElse, elsePos);
+        genExpr(ie->orelse, g, true);
+        size_t end = g.code.size();
+        patchTo(g, jEnd, end);
+        if (!needValue) emit(g, OP_POP);
+        return;
+    }
+
     if (auto* cmp = dynamic_cast<Compare*>(node)) {
-        genExpr(cmp->left, g, true);
-        std::vector<size_t> jumps;
-        for (size_t i = 0; i < cmp->ops.size(); i++) {
-            genExpr(cmp->comparators[i], g, true);
-            uint8_t op;
-            switch ((int64_t)cmp->ops[i]) {
-                case Eq: op = OP_COMPARE_EQ; break;
-                case NotEq: op = OP_COMPARE_NE; break;
-                case Lt: op = OP_COMPARE_LT; break;
-                case LtE: op = OP_COMPARE_LE; break;
-                case Gt: op = OP_COMPARE_GT; break;
-                case GtE: op = OP_COMPARE_GE; break;
-                case Is: op = OP_COMPARE_IS; break;
-                case IsNot: op = OP_COMPARE_IS_NOT; break;
-                case In: op = OP_COMPARE_IN; break;
-                case NotIn: op = OP_COMPARE_NOT_IN; break;
+        auto cmpOpcode = [&](int64_t op) -> uint8_t {
+            switch (op) {
+                case Eq: return OP_COMPARE_EQ;
+                case NotEq: return OP_COMPARE_NE;
+                case Lt: return OP_COMPARE_LT;
+                case LtE: return OP_COMPARE_LE;
+                case Gt: return OP_COMPARE_GT;
+                case GtE: return OP_COMPARE_GE;
+                case Is: return OP_COMPARE_IS;
+                case IsNot: return OP_COMPARE_IS_NOT;
+                case In: return OP_COMPARE_IN;
+                case NotIn: return OP_COMPARE_NOT_IN;
                 default: err("无效的比较运算符", cmp->line);
             }
-            emit(g, op);
-            if (i + 1 < cmp->ops.size())
-                jumps.push_back(emitJump(g, needValue ? OP_JUMP_IF_FALSE_OR_POP : OP_JUMP_IF_FALSE));
+        };
+        if (cmp->ops.size() == 1) {
+            genExpr(cmp->left, g, true);
+            genExpr(cmp->comparators[0], g, true);
+            emit(g, cmpOpcode(cmp->ops[0]));
+            if (!needValue) emit(g, OP_POP);
+            return;
         }
-        if (!needValue) emit(g, OP_POP);
+        // 链式比较 a op1 b op2 c（Python 语义：逐段短路，中间值只求值一次）
+        int slotVal = g.scope->allocSlot();
+        int slotCmp = g.scope->allocSlot();
+        int slotRes = g.scope->allocSlot();
+        genExpr(cmp->left, g, true);
+        emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slotVal);
+        std::vector<size_t> falseJumps;
+        for (size_t i = 0; i < cmp->ops.size(); i++) {
+            genExpr(cmp->comparators[i], g, true);
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slotCmp);
+            emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slotVal);
+            emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slotCmp);
+            emit(g, cmpOpcode(cmp->ops[i]));
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slotRes);
+            if (i + 1 < cmp->ops.size()) {
+                // 结果为假 → 短路，栈上保留 false
+                emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slotRes);
+                falseJumps.push_back(emitJump(g, OP_JUMP_IF_FALSE_OR_POP));
+                // 进入下一段：中间值推进
+                emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slotCmp);
+                emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)slotVal);
+            }
+        }
+        emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)slotRes);
+        size_t jEnd = emitJump(g, OP_JUMP);
+        size_t falseLabel = g.code.size();
+        for (auto j : falseJumps) patchTo(g, j, falseLabel);
         size_t end = g.code.size();
-        for (auto j : jumps) patchTo(g, j, end);
+        patchTo(g, jEnd, end);
+        if (!needValue) emit(g, OP_POP);
         return;
     }
 
@@ -1847,6 +1898,51 @@ void Compiler::genPatternTest(AST* p, Gen& g, std::vector<size_t>& fails, const 
         }
         return;
     }
+    if (auto* mc = dynamic_cast<MatchClass*>(p)) {
+        // isinstance(subject, Class)
+        emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("isinstance"));
+        load(g);
+        emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName(mc->className));
+        emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
+        fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+        // 位置参数：按属性名匹配（形如 Point(x, y)）
+        for (size_t i = 0; i < mc->patterns.size(); i++) {
+            auto* sub = dynamic_cast<MatchAs*>(mc->patterns[i]);
+            if (!sub || sub->pattern || sub->name.empty() || sub->name == "_")
+                err("类模式的位置参数只支持属性名（形如 Point(x, y)）", mc->line);
+            std::string an = sub->name;
+            // 属性必须存在
+            emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("hasattr"));
+            load(g);
+            emitConst(g, an);
+            emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
+            fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+            SubjectLoader attrLoader = [this, load, an](Gen& gg) {
+                emit(gg, OP_LOAD_GLOBAL); emitU32(gg, prog.addName("getattr"));
+                load(gg);
+                emitConst(gg, an);
+                emit(gg, OP_CALL); emitU16(gg, 2); emitU16(gg, 0);
+            };
+            genPatternTest(mc->patterns[i], g, fails, attrLoader);
+        }
+        // 关键字参数：getattr(subject, name)
+        for (size_t i = 0; i < mc->kwPatterns.size(); i++) {
+            std::string kn = mc->kwNames[i];
+            emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("hasattr"));
+            load(g);
+            emitConst(g, kn);
+            emit(g, OP_CALL); emitU16(g, 2); emitU16(g, 0);
+            fails.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+            SubjectLoader attrLoader = [this, load, kn](Gen& gg) {
+                emit(gg, OP_LOAD_GLOBAL); emitU32(gg, prog.addName("getattr"));
+                load(gg);
+                emitConst(gg, kn);
+                emit(gg, OP_CALL); emitU16(gg, 2); emitU16(gg, 0);
+            };
+            genPatternTest(mc->kwPatterns[i], g, fails, attrLoader);
+        }
+        return;
+    }
     if (auto* mo = dynamic_cast<MatchOr*>(p)) {
         std::vector<size_t> branchEnds;
         for (size_t i = 0; i < mo->patterns.size(); i++) {
@@ -1873,8 +1969,12 @@ void Compiler::genPatternBind(AST* p, Gen& g, const SubjectLoader& load) {
     if (dynamic_cast<MatchSingleton*>(p)) return;
     if (auto* ma = dynamic_cast<MatchAs*>(p)) {
         if (ma->pattern) {
-            // 类模式包装：只绑定内部结构，不绑定类名
+            // as 绑定：先绑定内部结构，再把整体绑定到名字
             genPatternBind(ma->pattern, g, load);
+            if (ma->name != "_" && !ma->name.empty()) {
+                load(g);
+                emitStoreName(g, ma->name, p->line);
+            }
             return;
         }
         if (ma->name != "_" && !ma->name.empty()) {
@@ -1910,6 +2010,31 @@ void Compiler::genPatternBind(AST* p, Gen& g, const SubjectLoader& load) {
     }
     if (auto* mo = dynamic_cast<MatchOr*>(p)) {
         if (!mo->patterns.empty()) genPatternBind(mo->patterns[0], g, load);
+        return;
+    }
+    if (auto* mc = dynamic_cast<MatchClass*>(p)) {
+        for (size_t i = 0; i < mc->patterns.size(); i++) {
+            auto* sub = dynamic_cast<MatchAs*>(mc->patterns[i]);
+            if (!sub) continue;
+            std::string an = sub->name;
+            SubjectLoader attrLoader = [this, load, an](Gen& gg) {
+                emit(gg, OP_LOAD_GLOBAL); emitU32(gg, prog.addName("getattr"));
+                load(gg);
+                emitConst(gg, an);
+                emit(gg, OP_CALL); emitU16(gg, 2); emitU16(gg, 0);
+            };
+            genPatternBind(mc->patterns[i], g, attrLoader);
+        }
+        for (size_t i = 0; i < mc->kwPatterns.size(); i++) {
+            std::string kn = mc->kwNames[i];
+            SubjectLoader attrLoader = [this, load, kn](Gen& gg) {
+                emit(gg, OP_LOAD_GLOBAL); emitU32(gg, prog.addName("getattr"));
+                load(gg);
+                emitConst(gg, kn);
+                emit(gg, OP_CALL); emitU16(gg, 2); emitU16(gg, 0);
+            };
+            genPatternBind(mc->kwPatterns[i], g, attrLoader);
+        }
         return;
     }
 }
@@ -1957,7 +2082,8 @@ void Compiler::genFunction(FnCtx* ctx) {
             }
         }
         // 参数属性：方法中标记 private/public/readonly 的参数 → self.<name> = <name>
-        if (ctx->parentScopeCtx && ctx->parentScopeCtx->isClassBody) {
+        // 注意：方法的 parentScopeCtx 会跳过类体作用域，类体要用 ctx->parent 判断
+        if (ctx->parent && ctx->parent->isClassBody) {
             auto* fargs = dynamic_cast<arguments*>(fd->args);
             if (fargs) {
                 for (size_t i = 0; i < fargs->args.size(); i++) {

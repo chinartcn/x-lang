@@ -307,9 +307,11 @@ AST* Parser::parseArguments(bool allowDefaults, bool /*allowAnnotations*/) {
     arguments* res = make<arguments>();
     bool seenDefault = false;
     while (!checkOp(")")) {
-        // *args 可变参数
+        // *args 可变参数 / **kwargs 关键字参数
         bool isVararg = false;
-        if (checkOp("*")) { pos++; isVararg = true; }
+        bool isKwargs = false;
+        if (checkOp("**")) { pos++; isKwargs = true; }
+        else if (checkOp("*")) { pos++; isVararg = true; }
         // 参数属性：private / public / readonly
         std::string visibility;
         if (cur().type == TokType::NAME &&
@@ -322,6 +324,7 @@ AST* Parser::parseArguments(bool allowDefaults, bool /*allowAnnotations*/) {
         arg* a = make<arg>();
         a->name = name.text;
         a->vararg = isVararg;
+        a->kwargs = isKwargs;
         a->visibility = visibility;
         if (matchOp(":")) a->annotation = parseType();
         AST* def = nullptr;
@@ -329,7 +332,8 @@ AST* Parser::parseArguments(bool allowDefaults, bool /*allowAnnotations*/) {
             def = parseTest();
             seenDefault = true;
         }
-        if (seenDefault && !def)
+        // *args 可变参数本身无默认值，不受“默认值之后不可无默认值”限制
+        if (seenDefault && !def && !isVararg)
             err(strfmt("参数 '", name.text, "'：有默认值的参数之后不能出现无默认值参数"));
         res->args.push_back(a);
         if (def) res->defaults.push_back(def);
@@ -508,6 +512,19 @@ AST* Parser::parseOrPattern() {
 }
 
 AST* Parser::parseClosedPattern() {
+    AST* p = parseClosedPatternInner();
+    // as 绑定：pattern as name
+    if (checkName("as")) {
+        pos++;
+        MatchAs* n = make<MatchAs>();
+        n->pattern = p;
+        n->name = expectName("绑定名").text;
+        return n;
+    }
+    return p;
+}
+
+AST* Parser::parseClosedPatternInner() {
     // 字面量
     if (checkType(TokType::NUMBER)) {
         MatchValue* n = make<MatchValue>();
@@ -582,21 +599,26 @@ AST* Parser::parseClosedPattern() {
             n->name = "_";
             return n;
         }
-        // 类模式 Name(pattern, ...)：按匹配类+位置参数处理（简化为序列解构）
+        // 类模式 Name(p1, p2, k=v)：匹配实例类型并按位置/关键字匹配成员
         if (checkOp("(")) {
             pos++;
-            MatchSequence* n = make<MatchSequence>();
+            MatchClass* n = make<MatchClass>();
+            n->className = name;
             while (!checkOp(")")) {
-                n->patterns.push_back(parsePattern());
+                // 关键字参数：name = pattern
+                if (cur().type == TokType::NAME && peek().type == TokType::OP &&
+                    peek().text == "=") {
+                    n->kwNames.push_back(cur().text);
+                    pos += 2;
+                    n->kwPatterns.push_back(parsePattern());
+                } else {
+                    n->patterns.push_back(parsePattern());
+                }
                 if (!checkOp(",")) break;
                 pos++;
             }
             expectOp(")");
-            // 记录类名绑定：包装为 MatchAs 携带类名信息
-            MatchAs* wrap = make<MatchAs>();
-            wrap->name = name;   // 绑定变量名 = 类名（简化）
-            wrap->pattern = n;
-            return wrap;
+            return n;
         }
         MatchAs* n = make<MatchAs>();
         n->name = name;
@@ -652,6 +674,16 @@ AST* Parser::parseTest() {
         ta->type = parseType();
         ta->satisfies = sat;
         e = ta;
+    }
+    // 条件表达式：a if cond else b（推导式等上下文禁用）
+    if (!noCondExpr && checkName("if")) {
+        pos++;
+        IfExp* ie = make<IfExp>();
+        ie->body = e;
+        ie->test = parseTest();
+        if (!matchName("else")) err("条件表达式缺少 else");
+        ie->orelse = parseTest();
+        e = ie;
     }
     return e;
 }
@@ -1404,11 +1436,12 @@ AST* Parser::parseConstexprDecl() {
         n->isFunction = true;
         n->value = parseFunctionDef({});
         if (auto* fd = dynamic_cast<FunctionDef*>(n->value)) n->name = fd->name;
-    } else {
-        n->name = expectName("常量名").text;
-        expectOp("=");
-        n->value = parseTest();
+        // 函数体块已消耗行尾换行（与普通 def 一致），此处不可再 expectNewline
+        return n;
     }
+    n->name = expectName("常量名").text;
+    expectOp("=");
+    n->value = parseTest();
     expectNewline();
     return n;
 }
@@ -1425,11 +1458,14 @@ std::vector<AST*> Parser::parseComprehensions() {
         noCmp = saved;
         if (!checkName("in")) err("推导式缺少 in");
         pos++;
+        bool savedCond = noCondExpr;
+        noCondExpr = true;
         c->iter = parseTest();
         while (checkName("if")) {
             pos++;
             c->ifs.push_back(parseTest());
         }
+        noCondExpr = savedCond;
         gens.push_back(c);
     }
     return gens;

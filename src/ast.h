@@ -54,9 +54,10 @@ public:
     X(If) X(Match) X(MatchCase) X(Import) X(ImportFrom) X(Global) X(Nonlocal) \
     X(Pass) X(Break) X(Continue) X(Constant) X(Name) X(BinOp) X(UnaryOp) \
     X(BoolOp) X(Compare) X(Call) X(Attribute) X(Subscript) X(Slice) X(Lambda) \
+    X(IfExp) \
     X(List) X(Tuple) X(Set) X(Dict) X(ObjectLit) X(Yield) X(arguments) X(arg) \
     X(Alias) X(MatchValue) X(MatchSingleton) X(MatchSequence) X(MatchMapping) \
-    X(MatchAs) X(MatchOr) \
+    X(MatchAs) X(MatchOr) X(MatchClass) \
     X(TypeAlias) X(TypeAssert) X(TypeNonNull) X(TypeQuery) X(Await) X(Go) \
     X(Defer) X(Select) X(SelectCase) X(ChanType) X(Switch) X(SwitchCase) \
     X(Labeled) X(ListComp) X(DictComp) X(SetComp) X(Comprehension) \
@@ -88,13 +89,14 @@ public:
     LAX_VISIT_DEFAULT(Break) LAX_VISIT_DEFAULT(Continue) LAX_VISIT_DEFAULT(Constant)
     LAX_VISIT_DEFAULT(Name) LAX_VISIT_DEFAULT(BinOp) LAX_VISIT_DEFAULT(UnaryOp)
     LAX_VISIT_DEFAULT(BoolOp) LAX_VISIT_DEFAULT(Compare) LAX_VISIT_DEFAULT(Call)
+    LAX_VISIT_DEFAULT(IfExp)
     LAX_VISIT_DEFAULT(Attribute) LAX_VISIT_DEFAULT(Subscript) LAX_VISIT_DEFAULT(Slice)
     LAX_VISIT_DEFAULT(Lambda) LAX_VISIT_DEFAULT(List) LAX_VISIT_DEFAULT(Tuple)
     LAX_VISIT_DEFAULT(Set) LAX_VISIT_DEFAULT(Dict) LAX_VISIT_DEFAULT(ObjectLit)
     LAX_VISIT_DEFAULT(Yield) LAX_VISIT_DEFAULT(arguments) LAX_VISIT_DEFAULT(arg)
     LAX_VISIT_DEFAULT(Alias) LAX_VISIT_DEFAULT(MatchValue) LAX_VISIT_DEFAULT(MatchSingleton)
     LAX_VISIT_DEFAULT(MatchSequence) LAX_VISIT_DEFAULT(MatchMapping)
-    LAX_VISIT_DEFAULT(MatchAs) LAX_VISIT_DEFAULT(MatchOr)
+    LAX_VISIT_DEFAULT(MatchAs) LAX_VISIT_DEFAULT(MatchOr) LAX_VISIT_DEFAULT(MatchClass)
     LAX_VISIT_DEFAULT(TypeAlias) LAX_VISIT_DEFAULT(TypeAssert) LAX_VISIT_DEFAULT(TypeNonNull)
     LAX_VISIT_DEFAULT(TypeQuery) LAX_VISIT_DEFAULT(Await) LAX_VISIT_DEFAULT(Go)
     LAX_VISIT_DEFAULT(Defer) LAX_VISIT_DEFAULT(Select) LAX_VISIT_DEFAULT(SelectCase)
@@ -261,6 +263,7 @@ public:
     std::string name;
     AST* annotation = nullptr;
     bool vararg = false;   // *args
+    bool kwargs = false;   // **kwargs
     std::string visibility;   // 参数属性：private/public/readonly
     const char* clsName() const override { return "arg"; }
     LAX_ACCEPT(arg)
@@ -656,6 +659,26 @@ public:
     LAX_SETFIELD_BEGIN LAX_SETFIELD("op", op) LAX_SETFIELD("values", values) LAX_SETFIELD_END
 };
 
+class IfExp : public AST {
+public:
+    AST* body = nullptr;      // 条件为真时的取值
+    AST* test = nullptr;      // 条件表达式
+    AST* orelse = nullptr;    // 条件为假时的取值
+    const char* clsName() const override { return "IfExp"; }
+    LAX_ACCEPT(IfExp)
+    std::vector<std::string> fields() const override { return {"body", "test", "orelse"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "expr", "expr"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{body, test};
+        if (orelse) c.push_back(orelse);
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("body", body) LAX_GETFIELD("test", test)
+    LAX_GETFIELD("orelse", orelse) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("body", body) LAX_SETFIELD("test", test)
+    LAX_SETFIELD("orelse", orelse) LAX_SETFIELD_END
+};
+
 class Compare : public AST {
 public:
     AST* left = nullptr;
@@ -874,6 +897,33 @@ public:
     }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("keys", keys) LAX_GETFIELD("patterns", patterns) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("keys", keys) LAX_SETFIELD("patterns", patterns) LAX_SETFIELD_END
+};
+
+class MatchClass : public AST {
+public:
+    std::string className;               // 类名
+    std::vector<AST*> patterns;          // 位置参数模式
+    std::vector<std::string> kwNames;    // 关键字参数名
+    std::vector<AST*> kwPatterns;        // 关键字参数模式
+    const char* clsName() const override { return "MatchClass"; }
+    LAX_ACCEPT(MatchClass)
+    std::vector<std::string> fields() const override {
+        return {"cls", "patterns", "kw_names", "kw_patterns"};
+    }
+    std::vector<std::string> fieldTypes() const override {
+        return {"identifier", "expr*", "identifier*", "expr*"};
+    }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c = patterns;
+        c.insert(c.end(), kwPatterns.begin(), kwPatterns.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("class", className)
+    LAX_GETFIELD("patterns", patterns) LAX_GETFIELD("kw_names", kwNames)
+    LAX_GETFIELD("kw_patterns", kwPatterns) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("class", className)
+    LAX_SETFIELD("patterns", patterns) LAX_SETFIELD("kw_names", kwNames)
+    LAX_SETFIELD("kw_patterns", kwPatterns) LAX_SETFIELD_END
 };
 
 class MatchAs : public AST {
@@ -1419,14 +1469,14 @@ LAX_VISIT_IMPL(MatchCase) LAX_VISIT_IMPL(Import) LAX_VISIT_IMPL(ImportFrom)
 LAX_VISIT_IMPL(Global) LAX_VISIT_IMPL(Nonlocal) LAX_VISIT_IMPL(Pass)
 LAX_VISIT_IMPL(Break) LAX_VISIT_IMPL(Continue) LAX_VISIT_IMPL(Constant)
 LAX_VISIT_IMPL(Name) LAX_VISIT_IMPL(BinOp) LAX_VISIT_IMPL(UnaryOp)
-LAX_VISIT_IMPL(BoolOp) LAX_VISIT_IMPL(Compare) LAX_VISIT_IMPL(Call)
+LAX_VISIT_IMPL(BoolOp) LAX_VISIT_IMPL(Compare) LAX_VISIT_IMPL(IfExp) LAX_VISIT_IMPL(Call)
 LAX_VISIT_IMPL(Attribute) LAX_VISIT_IMPL(Subscript) LAX_VISIT_IMPL(Slice)
 LAX_VISIT_IMPL(Lambda) LAX_VISIT_IMPL(List) LAX_VISIT_IMPL(Tuple)
 LAX_VISIT_IMPL(Set) LAX_VISIT_IMPL(Dict) LAX_VISIT_IMPL(ObjectLit)
 LAX_VISIT_IMPL(Yield) LAX_VISIT_IMPL(arguments) LAX_VISIT_IMPL(arg)
 LAX_VISIT_IMPL(Alias) LAX_VISIT_IMPL(MatchValue) LAX_VISIT_IMPL(MatchSingleton)
 LAX_VISIT_IMPL(MatchSequence) LAX_VISIT_IMPL(MatchMapping)
-LAX_VISIT_IMPL(MatchAs) LAX_VISIT_IMPL(MatchOr)
+LAX_VISIT_IMPL(MatchAs) LAX_VISIT_IMPL(MatchOr) LAX_VISIT_IMPL(MatchClass)
 LAX_VISIT_IMPL(TypeAlias) LAX_VISIT_IMPL(TypeAssert) LAX_VISIT_IMPL(TypeNonNull)
 LAX_VISIT_IMPL(TypeQuery) LAX_VISIT_IMPL(Await) LAX_VISIT_IMPL(Go)
 LAX_VISIT_IMPL(Defer) LAX_VISIT_IMPL(Select) LAX_VISIT_IMPL(SelectCase)

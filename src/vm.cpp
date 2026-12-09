@@ -1201,10 +1201,15 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
                   const std::vector<std::string>& nameStrs) {
     size_t np = irf.n_params;
     bool vararg = (irf.flags & FF_VARARG) != 0;
-    size_t fixed = vararg ? np - 1 : np;
+    bool kwargs = (irf.flags & FF_KWARGS) != 0;
+    // 固定形参数个数（不含 *args / **kwargs 槽位）
+    size_t fixed = np - (vararg ? 1 : 0) - (kwargs ? 1 : 0);
+    size_t varargSlot = (size_t)-1, kwargsSlot = (size_t)-1;
+    if (vararg) varargSlot = kwargs ? np - 2 : np - 1;
+    if (kwargs) kwargsSlot = np - 1;
     std::vector<bool> filled(np, false);
-    if (!vararg && args.pos.size() > np)
-        throw RuntimeError(strfmt("TypeError: 期望最多 ", np, " 个参数，得到 ",
+    if (!vararg && args.pos.size() > fixed)
+        throw RuntimeError(strfmt("TypeError: 期望最多 ", fixed, " 个参数，得到 ",
                                   args.pos.size()));
     // 位置参数
     size_t nPosDirect = std::min(args.pos.size(), fixed);
@@ -1212,14 +1217,16 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
         locals[i] = args.pos[i];
         filled[i] = true;
     }
-    // *args 打包
-    if (vararg && args.pos.size() > fixed) {
+    // *args 打包（即使没有多余实参，也要绑定为空元组）
+    if (vararg) {
         auto* t = new TupleObj();
         for (size_t i = fixed; i < args.pos.size(); i++)
             t->items.push_back(args.pos[i]);
-        locals[fixed] = Value(t);
-        filled[fixed] = true;
+        locals[varargSlot] = Value(t);
+        filled[varargSlot] = true;
     }
+    // **kwargs 收集
+    auto* kwDict = kwargs ? new DictObj() : nullptr;
     for (auto& [k, v] : args.kw) {
         size_t idx = (size_t)-1;
         for (size_t i = 0; i < fixed; i++) {
@@ -1228,6 +1235,7 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
             if (pn == k) { idx = i; break; }
         }
         if (idx == (size_t)-1) {
+            if (kwDict) { kwDict->set(Value(new StrObj(k)), v); continue; }
             if (vararg) continue;   // 忽略未知 kw（宽松）
             throw RuntimeError(strfmt("TypeError: 关键字参数 '", k, "' 无效"));
         }
@@ -1235,6 +1243,10 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
             throw RuntimeError(strfmt("TypeError: 参数 '", k, "' 重复"));
         locals[idx] = v;
         filled[idx] = true;
+    }
+    if (kwDict) {
+        locals[kwargsSlot] = Value(kwDict);
+        filled[kwargsSlot] = true;
     }
     size_t nDefaults = defaults.size();
     for (size_t i = 0; i < fixed; i++) {

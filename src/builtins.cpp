@@ -509,13 +509,34 @@ void registerBuiltins(VM& vm) {
         while ((c = fgetc(stdin)) != EOF && c != '\n') line += (char)c;
         return Value(new StrObj(line));
     });
-    vm.registerBuiltin("locals", [](VM&, CallArgs& a) -> Value {
+    // locals(): 当前帧的局部变量快照（按变量名）
+    vm.registerBuiltin("locals", [](VM& vm2, CallArgs& a) -> Value {
         (void)a;
         auto* d = new DictObj();
+        auto& st = VM::callStack;
+        if (st.empty() || !vm2.prog) return Value(d);
+        Frame* fr = st.back();
+        if (!fr->fn) return Value(d);
+        const auto& nm = vm2.names();
+        size_t n = std::min(fr->locals.size(), fr->fn->local_names.size());
+        for (size_t i = 0; i < n; i++) {
+            uint32_t ni = fr->fn->local_names[i];
+            if (ni == UINT32_MAX || ni >= nm.size()) continue;
+            d->set(Value(new StrObj(nm[ni])), fr->locals[i]);
+        }
         return Value(d);
     });
-    vm.registerBuiltin("globals", [](VM&, CallArgs&) -> Value {
+    // globals(): 当前模块全局命名空间的快照
+    vm.registerBuiltin("globals", [](VM& vm2, CallArgs& a) -> Value {
+        (void)a;
         auto* d = new DictObj();
+        auto& st = VM::callStack;
+        if (st.empty()) return Value(d);
+        ModuleObj* m = st.back()->module;
+        if (!m) return Value(d);
+        std::lock_guard<std::mutex> lk(m->mu);
+        for (auto& kv : m->attrs)
+            d->set(Value(new StrObj(kv.first)), kv.second);
         return Value(d);
     });
     vm.registerBuiltin("compile", [](VM& vm2, CallArgs& a) -> Value {
