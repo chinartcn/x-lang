@@ -611,7 +611,11 @@ void registerBuiltins(VM& vm) {
 // ---------------------------------------------------------------- 内置模块创建
 static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->attrs[k] = v; }
 
+// 满血标准库扩展（stdlib.cpp）：优先接管升级/新增的模块；返回 nullptr 走下方原有实现
+ModuleObj* createExtendedModule(VM& vm, const std::string& name);
+
 ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
+    if (ModuleObj* ext = createExtendedModule(vm, name)) return ext;
     if (name == "sys") {
         auto* m = new ModuleObj("sys");
         auto* argv = new ListObj();

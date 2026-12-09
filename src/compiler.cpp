@@ -10,8 +10,14 @@ using namespace ast;
 // ---------------------------------------------------------------- 内置模块名单
 bool isBuiltinModuleName(const std::string& name) {
     static const char* builtins[] = {
+        // 原有模块
         "re", "sys", "os", "argparse", "ast", "tokenize",
         "math", "json", "time", "random", "io",
+        // 满血标准库（stdlib.cpp，单文件 C++ 库包装）
+        "base64", "binascii", "hashlib", "uuid", "urllib.parse",
+        "struct", "csv", "pathlib", "collections", "itertools",
+        "functools", "statistics", "heapq", "bisect", "string",
+        "textwrap", "datetime", "shutil",
     };
     for (auto* b : builtins)
         if (name == b) return true;

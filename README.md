@@ -2,14 +2,14 @@
 
 **x-lang** 是一门 Python 风格、图灵完备的脚本语言。本项目（`lax`）是它的完整实现：一个用 C++17 编写的编译器与运行时，包含词法分析、语法分析、AST、字节码编译器、寄存器/栈式混合 IR、虚拟机、基于 SLJIT 的四平台 JIT、标准库、C/C++ 扩展 ABI，以及将脚本打包为独立可执行文件的能力。
 
-运行时唯一第三方依赖是内嵌的 SLJIT（BSD-2-Clause，`third_party/sljit/`），用于 JIT 代码生成；其余仅用 C++ 标准库与 POSIX 接口（`dlopen`、`mmap`），编译产物为单个可执行文件 `build/lax`。
+第三方依赖均为 header-only 单文件库：内嵌的 SLJIT（BSD-2-Clause，`third_party/sljit/`）用于 JIT 代码生成；nlohmann/json（MIT，`third_party/nlohmann/`）用于满血 JSON；自写的 xhash（MIT，`third_party/xhash/`）用于哈希与编码。其余仅用 C++ 标准库与 POSIX 接口（`dlopen`、`mmap`），编译产物为单个可执行文件 `build/lax`。
 
 ## 特性速览
 
 - **语法**：缩进块、`if/elif/else`、`for/while`、`break/continue`（含标签 break）、`match/case` 模式匹配、`switch/case`、列表/字典/集合推导式、`lambda`、闭包、生成器、`global/nonlocal`、装饰器。
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
-- **标准库**：约 50 个内置函数与类型，10 个内置模块（`os`、`sys`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`）。
+- **标准库**：约 50 个内置函数与类型，**24 个内置模块**（满血版）。除基础模块 `os` `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
 - **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译。
 - **工程能力**：IR 可序列化为二进制，`lax build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌。
 

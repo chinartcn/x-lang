@@ -102,8 +102,12 @@
 
 ## 7. 模块与 I/O
 
-- `import os`、`from sys import argv`
-- 内置模块：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`
+- `import os`、`from sys import argv`、`import urllib.parse`
+- **24 个内置模块**（满血版，见 [标准库](api/STDLIB.md)）：
+  - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`
+  - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib.parse`
+  - 数据结构与算法：`struct`、`csv`、`pathlib`、`collections`、`heapq`、`bisect`
+  - 函数式与文本：`itertools`、`functools`、`statistics`、`string`、`textwrap`、`datetime`、`shutil`
 - 文件：`open()` 返回文件对象，支持 `read` / `readline` / `readlines` / `write` / `close` / `flush` / `tell` / `seek`
 - 标准输入输出：`print`、`input`
 

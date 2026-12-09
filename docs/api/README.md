@@ -27,7 +27,7 @@ x-lang 的对外接口分为四层：
 | 命令行 | [CLI.md](CLI.md) | `lax run/ast/build/version` 语法、选项、退出码 |
 | 语言 | [LANGUAGE.md](LANGUAGE.md) | 词法、数据类型、运算符、表达式、语句、函数、类、类型系统、并发 |
 | 内置 | [BUILTINS.md](BUILTINS.md) | 全局函数、类型对象、反射与元编程接口 |
-| 标准库 | [STDLIB.md](STDLIB.md) | 10 个内置模块的函数与常量 |
+| 标准库 | [STDLIB.md](STDLIB.md) | 24 个内置模块的函数与常量（满血版） |
 | 类型方法 | [TYPES.md](TYPES.md) | str / list / dict / set / 数值 / 文件 / 通道 / 正则等方法 |
 | 扩展 | [EXTENSION.md](EXTENSION.md) | C ABI、注册入口、编译与使用流程 |
 
@@ -55,7 +55,13 @@ lax version
 
 ### 标准库模块（详见 [STDLIB.md](STDLIB.md)）
 
-`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`
+基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`
+
+编码/哈希：`hashlib`、`base64`、`binascii`、`uuid`、`urllib.parse`
+
+数据结构/算法：`struct`、`csv`、`pathlib`、`collections`、`heapq`、`bisect`
+
+函数式/文本：`itertools`、`functools`、`statistics`、`string`、`textwrap`、`datetime`、`shutil`
 
 ## 约定
 

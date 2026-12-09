@@ -1,6 +1,14 @@
-# 标准库
+# 标准库（满血版）
 
-x-lang 内置 10 个模块，可用 `import` 或 `from ... import ...` 直接使用。模块在首次导入时创建并缓存。
+x-lang 的内置模块在首次 `import` 时惰性创建并缓存。标准库由三组来源构成：
+
+| 来源 | 模块 |
+|------|------|
+| C++17 标准库直接包装 | `sys` `os` `time` `random` `math` `re` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil` |
+| header-only 单文件库 | `json`（[nlohmann/json v3.11.3]）、`hashlib` `base64` `binascii`（[xhash.h]，自写单文件，MD5/SHA1/SHA256/SHA512/CRC32） |
+| 语言内核 | `argparse` `ast` `tokenize` |
+
+> 实现细节见 [标准库实现](../Achieve/STDLIB.md)。第三方库许可证见 [LICENSE](../../LICENSE)。
 
 ## 1. `sys` — 解释器状态
 
@@ -8,157 +16,156 @@ x-lang 内置 10 个模块，可用 `import` 或 `from ... import ...` 直接使
 |------|------|
 | `sys.argv` | 程序参数列表，`argv[0]` 为脚本路径 |
 | `sys.platform` | 平台字符串（`linux` / `macos` / `windows` / `unknown`） |
-| `sys.version` | 版本字符串 `x-lang 1.0` |
-| `sys.exit([code])` | 以指定退出码结束进程，默认 0 |
+| `sys.version` | 版本字符串 |
+| `sys.exit([code])` | 以指定退出码结束进程 |
 
-```python
-from sys import argv
-print(argv)
-```
-
-## 2. `os` — 操作系统接口
+## 2. `os` — 操作系统与文件系统
 
 | 函数 | 说明 |
 |------|------|
-| `os.getcwd() -> str` | 当前工作目录 |
-| `os.listdir([path]) -> list` | 目录条目名列表；默认 `.` |
-| `os.remove(path) -> None` | 删除文件 |
-| `os.path_join(*parts) -> str` | 用 `/` 拼接路径片段 |
+| `getcwd()` / `chdir(path)` | 获取 / 切换工作目录 |
+| `listdir([path])` | 目录条目名列表 |
+| `remove(path)` / `unlink(path)` / `rename(src,dst)` | 删除 / 重命名 |
+| `mkdir(path[,mode])` / `rmdir(path)` / `makedirs(path)` | 创建 / 删除目录（支持递归） |
+| `exists(path)` / `isfile(path)` / `isdir(path)` / `getsize(path)` | 路径探测 |
+| `getenv(key[,default])` / `putenv(key,value)` | 环境变量 |
+| `getpid()` / `cpu_count()` / `urandom(n)` | 进程 / CPU / 随机字节 |
+| `path_join(*parts)` / `path_basename(p)` / `path_dirname(p)` / `path_splitext(p)` | 路径操作 |
+| `sep` / `linesep` / `name` | 分隔符与平台名常量 |
 
-```python
-import os
-print(os.listdir("."))
-```
+## 3. `math` — 数学
 
-## 3. `math` — 数学函数
+**常量**：`pi` `e` `tau` `inf` `nan`
 
-| 成员 | 说明 |
-|------|------|
-| `math.pi` / `math.e` / `math.inf` | 常量 |
-| `sqrt(x)`、`fabs(x)` | 平方根、绝对值 |
-| `sin(x)`、`cos(x)`、`tan(x)`、`atan2(y, x)` | 三角函数 |
-| `log(x[, base])`、`log2(x)`、`log10(x)` | 对数 |
-| `exp(x)`、`pow(x, y)` | 指数、幂 |
-| `floor(x)`、`ceil(x)` | 取整 |
-| `degrees(x)`、`radians(x)` | 角度/弧度转换 |
+**函数**：
+- 三角：`sin` `cos` `tan` `asin` `acos` `atan` `atan2(y,x)` `hypot(x,y)` `degrees` `radians`
+- 双曲：`sinh` `cosh` `tanh` `asinh` `acosh` `atanh`
+- 指数对数：`sqrt` `exp` `expm1` `log(x[,base])` `log1p` `log2` `log10` `pow(x,y)`
+- 取整：`floor` `ceil` `trunc` `fabs` `fmod(x,y)` `copysign(x,y)`
+- 数值：`factorial` `gcd` `lcm` `prod(iterable)` `fsum(iterable)`
+- 特殊：`erf` `erfc` `lgamma` `tgamma`
+- 判定：`isfinite` `isinf` `isnan` `isclose(x,y[,rel_tol,abs_tol])`
 
-```python
-import math
-print(math.sqrt(16), math.pi, math.floor(2.9))
-```
-
-## 4. `json` — JSON 编解码
+## 4. `json` — JSON 编解码（nlohmann/json）
 
 | 函数 | 说明 |
 |------|------|
-| `json.dumps(value) -> str` | 序列化为 JSON 字符串，支持 None/bool/数值/字符串/列表/字典 |
-| `json.loads(text) -> value` | 解析 JSON 字符串 |
+| `dumps(value[,indent,ensure_ascii])` | 序列化；支持 `indent`（int 或 str）、`ensure_ascii`（默认 `true`，与 Python 一致） |
+| `loads(text)` | 反序列化；完整支持 `\"` `\\` `\n` `\uXXXX` 等转义 |
+| `dump(obj, fp[,indent])` | 序列化到文件对象；若 `fp` 非文件对象则返回字符串 |
+| `load(fp)` | 从文件对象 / 字符串反序列化 |
 
 ```python
 import json
-s = json.dumps({"a": 1, "b": [True, None]})
-d = json.loads(s)
+s = json.dumps({"a": 1, "b": [1, 2, None]}, indent=2)
+assert json.loads(s)["b"] == [1, 2, None]
+assert json.dumps("你好", ensure_ascii=False) == '"你好"'
 ```
 
 ## 5. `time` — 时间与计时
 
-| 函数 | 说明 |
-|------|------|
-| `time.time() -> float` | Unix 时间戳（秒） |
-| `time.sleep(seconds) -> None` | 睡眠 |
-| `time.perf_counter() -> float` | 高精度单调计时器 |
-
-```python
-import time
-t0 = time.perf_counter()
-time.sleep(0.01)
-print(time.perf_counter() - t0)
-```
+`time()` 秒级时间戳、`sleep(secs)`、`perf_counter()` / `monotonic()` 单调时钟、`ctime([t])`、`strftime(fmt[,t])`、`localtime([t])` / `gmtime([t])`（返回 8 元素列表）、`process_time()`。
 
 ## 6. `random` — 随机数
 
-| 函数 | 说明 |
-|------|------|
-| `random.random() -> float` | `[0, 1)` 随机浮点 |
-| `random.randint(a, b) -> int` | `[a, b]` 随机整数 |
-| `random.choice(seq)` | 随机选取一个元素 |
-| `random.seed(n) -> None` | 设置种子 |
-
-```python
-import random
-random.seed(1)
-print(random.randint(1, 6))
-```
+`random()` `[0,1)`、`randint(a,b)`、`randrange(start[,stop[,step]])`、`uniform(a,b)`、`gauss(mu,sigma)`、`choice(seq)`、`choices(seq,k=n)`、`sample(seq,k)`、`shuffle(list)`、`seed(n)`、`getrandbits(k)`（1..64）、`randbytes(n)`。
 
 ## 7. `re` — 正则表达式
 
-| 函数 | 说明 |
-|------|------|
-| `re.match(pattern, text)` | 从开头匹配 |
-| `re.search(pattern, text)` | 任意位置搜索 |
-| `re.fullmatch(pattern, text)` | 全串匹配 |
-| `re.findall(pattern, text) -> list` | 所有匹配 |
-| `re.finditer(pattern, text) -> iterator` | 匹配迭代器 |
-| `re.sub(pattern, repl, text) -> str` | 替换 |
-| `re.split(pattern, text) -> list` | 分割 |
+`compile` `match` `search` `fullmatch` `findall` `finditer` `sub` `split`。匹配对象支持 `group()` `groups()` `start()` `end()`。
 
-匹配结果对象（见 [内建类型方法](TYPES.md#9-正则匹配对象)）支持 `group()`、`groups()`、`start()`、`end()`。
-
-```python
-import re
-m = re.search(r"(\d+)-(\d+)", "a 12-34 b")
-if m:
-    print(m.group(0), m.group(1), m.group(2))
-```
-
-## 8. `argparse` — 命令行参数解析
+## 8. `hashlib` — 哈希（xhash.h）
 
 | 接口 | 说明 |
 |------|------|
-| `argparse.ArgumentParser()` | 创建解析器 |
-| `parser.add_argument(name, ...)` | 添加参数定义 |
-| `parser.parse_args()` | 解析 `sys.argv`，返回命名空间 |
-| `parser.parse_known_args()` | 解析已知参数，返回 `(namespace, rest)` |
-
-命名空间支持属性访问与 `get/set/keys` 方法（见 [内建类型方法](TYPES.md#10-参数命名空间)）。
-
-```python
-import argparse
-p = argparse.ArgumentParser()
-p.add_argument("--name", default="world")
-args = p.parse_args()
-print(args.name)
-```
-
-## 9. `ast` — 语法树工具
-
-| 函数 | 说明 |
-|------|------|
-| `ast.parse(source) -> AST` | 解析源码为 AST 节点 |
-| `ast.dump(node) -> str` | AST 的字符串表示 |
-| `ast.walk(node) -> list` | 深度优先遍历所有节点 |
-| `ast.literal_eval(node) -> value` | 从字面量 AST 求值 |
+| `md5(data)` / `sha1(data)` / `sha256(data)` / `sha512(data)` | 创建增量哈希对象 |
+| `h.update(data)` | 追加数据 |
+| `h.hexdigest()` | 十六进制摘要（小写） |
+| `h.digest()` | 字节摘要（二进制字符串） |
+| `h.copy()` | 复制当前状态 |
+| `md5_hex(data)` 等 | 一次性返回十六进制摘要 |
+| `algorithms_available` | 可用算法名列表 |
 
 ```python
-import ast
-tree = ast.parse("1 + 2")
-for node in ast.walk(tree):
-    print(type(node))
+import hashlib
+assert hashlib.sha256("abc").hexdigest() == "ba7816bf...15ad"
+h = hashlib.md5(); h.update("ab"); h.update("c")
+assert h.hexdigest() == "90015098...f72"
 ```
 
-## 10. `tokenize` — 分词工具
+## 9. `base64` / `binascii` — 编码
 
-| 函数 | 说明 |
-|------|------|
-| `tokenize.tokenize(source) -> list` | 返回 token 对象列表 |
+- `base64`：`b64encode` `b64decode` `urlsafe_b64encode` `urlsafe_b64decode` `b16encode` `b16decode`
+- `binascii`：`hexlify` `unhexlify` `crc32`
 
-Token 对象含类型、文本、行列号等属性。
+## 10. `uuid` — UUID
+
+`uuid4()`（随机，版本 4）、`uuid1()`（简化）、`uuid5(ns,name)` / `uuid3(ns,name)`（基于 SHA1）；常量 `NAMESPACE_DNS` `NAMESPACE_URL`。
+
+## 11. `urllib.parse` — URL 编码
+
+`quote(s)` `unquote(s)` `urlencode(dict)`。`import urllib.parse` 绑定名为 `urllib`，也可用 `from urllib.parse import quote`。
+
+## 12. `struct` — 二进制打包
+
+`pack(fmt, ...)` `unpack(fmt, buffer)` `calcsize(fmt)`。格式码：`b B h H i I l L q Q f d s c ?`；字节序前缀 `< > ! = @`，重复次数前缀如 `2s`、`3i`。
 
 ```python
-import tokenize
-for tok in tokenize.tokenize("x = 1"):
-    print(tok)
+import struct
+assert struct.unpack(">hi", struct.pack(">hi", 258, 16909060)) == [258, 16909060]
 ```
+
+## 13. `csv` — CSV 读写
+
+`read(text[,delimiter])` → 二维列表；`write(rows)` → CSV 字符串（自动加引号转义）。
+
+## 14. `pathlib` — 面向对象路径
+
+`Path(path)` 返回路径对象。**属性**：`name` `stem` `suffix` `parent` `parts`。
+**方法**：`exists()` `is_file()` `is_dir()` `joinpath(p)` `read_text()` `write_text(s)` `mkdir([parents])` `unlink()` `parts` `__str__()`。
+
+## 15. `collections` — 集合工具
+
+- `Counter(iterable)`：`get(k[,default])` `keys()` `values()` `items()` `most_common([n])` `total()`
+- `deque([iterable][,maxlen])`：`append` `appendleft` `pop` `popleft` `clear` `to_list()`
+
+## 16. `itertools` — 迭代工具
+
+`chain(*iters)` `repeat(x,n)` `accumulate(it)` `combinations(it,r)` `permutations(it[,r])` `product(*iters)`。均返回列表（非惰性）。
+
+## 17. `functools` — 函数工具
+
+`reduce(fn, iterable[,initial])`、`partial(fn, *args, **kwargs)`。
+
+## 18. `statistics` — 统计
+
+`mean` `fmean` `median` `mode` `variance` `pvariance` `stdev` `pstdev` `min` `max`（均作用于数值可迭代对象）。
+
+## 19. `heapq` — 堆
+
+`heapify(list)` `heappush(heap,item)` `heappop(heap)` `nlargest(n,it)` `nsmallest(n,it)`。
+
+## 20. `bisect` — 二分
+
+`bisect_left(a,x)` `bisect_right(a,x)` `insort_left(a,x)` `insort_right(a,x)`。
+
+## 21. `string` — 字符串常量
+
+`ascii_lowercase` `ascii_uppercase` `ascii_letters` `digits` `hexdigits` `octdigits` `punctuation` `whitespace`；函数 `capwords(s)`。
+
+## 22. `textwrap` — 文本排版
+
+`wrap(text,width)` `fill(text,width)` `dedent(text)` `indent(text,prefix)`。
+
+## 23. `datetime` — 日期时间
+
+`date(y,m,d)` `datetime(y,m,d[,h,min,s])` `today()` `now()` `timedelta(days,seconds)`。
+日期时间对象**属性**：`year` `month` `day` `hour` `minute` `second`；**方法**：`strftime(fmt)` `isoformat()` `timestamp()`。
+`timedelta` 属性 `days` `seconds`，方法 `total_seconds()`。
+
+## 24. `shutil` — 高层文件操作
+
+`copyfile(src,dst)` `copy(src,dst)`（递归目录）`move(src,dst)` `rmtree(path)` `disk_usage(path)` → `[total,free,available]`。
 
 ## 模块导入形式
 
@@ -167,8 +174,8 @@ import os                        # os.getcwd()
 import math as m                 # m.sqrt()
 from sys import argv             # argv
 from os import getcwd, listdir   # getcwd(), listdir()
+import urllib.parse              # urllib.parse.quote()
 ```
 
-文件模块：`import foo` 查找 `foo.x`（在当前目录及编译搜索目录中）。
-
-各模块的具体实现见 [标准库实现](../Achieve/OBJECTS.md)。
+文件模块：`import foo` 查找 `foo.x`（当前目录及编译搜索目录）。[nlohmann/json]: https://github.com/nlohmann/json
+[xhash.h]: ../../third_party/xhash/xhash.h

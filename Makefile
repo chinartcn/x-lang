@@ -55,7 +55,9 @@ endif
 # 放在 third_party/sljit，仅保留 x-lang 需要的架构后端（x86/x86-64/ARM/ARM64）。
 # SLJIT 通过编译期宏自动选择架构后端，交叉编译无需额外配置。
 SLJIT_DIR := third_party/sljit
-SLJIT_INC := -I$(SLJIT_DIR)
+# 满血标准库的单文件 C++ 依赖：nlohmann/json + 自写 header-only xhash
+STDLIB_INC := -Ithird_party -Ithird_party/xhash
+SLJIT_INC := -I$(SLJIT_DIR) $(STDLIB_INC)
 
 SRCS := $(wildcard src/*.cpp)
 OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o)
@@ -107,7 +109,7 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	@echo "== 单元测试 =="
 	@$(BUILD)/unit_tests
 	@echo "== 功能测试 =="
-	@for t in tests/new_features.x tests/advanced_features.x tests/full_test.x tests/regression.x tests/jit_semantics.x; do \
+	@for t in tests/new_features.x tests/advanced_features.x tests/full_test.x tests/regression.x tests/jit_semantics.x tests/stdlib.x; do \
 		out=$$($(BUILD)/lax run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -116,7 +118,7 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	@# 三种模式必须逐字节一致：默认阈值 / 强制首调即编译（--jit-threshold 1，
 	@# 让每个函数都真正走 JIT 代码路径）/ 纯解释器。
 	@for t in tests/regression.x tests/jit_semantics.x tests/full_test.x \
-	          tests/new_features.x tests/advanced_features.x tests/smoke.x; do \
+	          tests/new_features.x tests/advanced_features.x tests/smoke.x tests/stdlib.x; do \
 		$(BUILD)/lax run --jit-threshold 1 $$t > /tmp/lax_jit_hot.txt 2>&1; \
 		$(BUILD)/lax run $$t > /tmp/lax_jit_on.txt 2>&1; \
 		$(BUILD)/lax run --no-jit $$t > /tmp/lax_jit_off.txt 2>&1; \
@@ -146,7 +148,7 @@ test-cross:
 		command -v $$qemu >/dev/null 2>&1 || { echo "  [SKIP] $$target（缺 $$qemu）"; continue; }; \
 		echo "== 交叉 JIT 一致性 $$target =="; \
 		$(MAKE) $$target >/dev/null || exit 1; \
-		for t in tests/jit_semantics.x tests/smoke.x; do \
+		for t in tests/jit_semantics.x tests/smoke.x tests/stdlib.x; do \
 			$$qemu -L $$sysroot build/$$target/lax run --jit-threshold 1 $$t > /tmp/lax_cx_hot.txt 2>&1 || true; \
 			$$qemu -L $$sysroot build/$$target/lax run --no-jit $$t > /tmp/lax_cx_off.txt 2>&1 || true; \
 			if diff -q /tmp/lax_cx_hot.txt /tmp/lax_cx_off.txt >/dev/null; then \

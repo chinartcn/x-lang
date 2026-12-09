@@ -138,6 +138,8 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 
 `import` 在编译期解析为 `IRModuleEntry`：内置模块（`IRMOD_BUILTIN`）在运行时由 `createBuiltinModule()` 惰性创建并缓存；文件模块（`IRMOD_FILE`）编译为独立入口函数，运行时执行其模块函数得到 `ModuleObj`。模块缓存防止循环导入。
 
+`createBuiltinModule()` 开头调用扩展钩子 `createExtendedModule()`（`stdlib.cpp`），优先提供 24 个满血标准库模块；其中 json / hashlib / base64 / binascii 由 header-only 单文件库（nlohmann/json、自写 xhash）实现，其余由 C++17 标准库包装。类式对象（哈希对象、Path、Counter/deque）复用 `InstanceObj` + 闭包捕获状态实现，不新增 ObjType，因此与 JIT 完全解耦。详见 [标准库实现](Achieve/STDLIB.md)。
+
 ### 6.2 扩展 ABI
 
 扩展为动态库，导出 `extern "C" void lax_extension_register(LaxVM*)`，通过 `lax_register_function()` 注册全局函数或模块函数。ABI 提供 `LaxValue` 的构造与读取函数，屏蔽内部 `Value` 布局。详见 [扩展 ABI 文档](api/EXTENSION.md) 与 [打包与扩展实现](Achieve/PACKAGING.md)。
