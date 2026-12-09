@@ -70,7 +70,18 @@ print(fib(10))   # 输出 55
 
 ## 预编译构建与自动更新
 
-GitHub Actions 在每次推送时构建四个平台（x86-64 / ARM64 / ARMv7 / 32-bit x86），测试通过后发布到 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest)。不想本地 `make` 的话，用更新脚本一步到位：
+GitHub Actions 在每次推送时构建六个平台，测试通过后发布到 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest)：
+
+| 构建 | 平台 | 说明 |
+| --- | --- | --- |
+| `lax-linux-x86_64` | x86-64 | 动态链接，扩展可用 |
+| `lax-linux-aarch64` | ARM64 | 静态 glibc，通用 Linux |
+| `lax-linux-armv7` | ARMv7 hard-float | 静态 glibc，通用 Linux |
+| `lax-linux-i686` | 32-bit x86 | 静态 glibc |
+| `lax-linux-aarch64-bionic` | ARM64 | **bionic，Termux / Android** |
+| `lax-linux-armv7-bionic` | ARMv7 | **bionic，Termux / Android** |
+
+不想本地 `make` 的话，用更新脚本一步到位：
 
 ```bash
 # 拉取源码 + 下载与本机 CPU 匹配的构建 + 覆盖 build/native/lax
@@ -92,7 +103,7 @@ GitHub Actions 在每次推送时构建四个平台（x86-64 / ARM64 / ARMv7 / 3
 ./scripts/update.sh --test-mirrors
 ```
 
-脚本根据 `uname -m` 自动选择构建，并对 `.tar.gz` 做 SHA256 校验后才覆盖。也可以手动从 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest) 下载对应平台的包解压使用。
+脚本根据 `uname -m` 自动选择构建，并在 Termux / Android 下自动改选 `*-bionic` 版本（glibc 二进制在 Android 上会被 seccomp 以 `Bad system call` 杀掉），对 `.tar.gz` 做 SHA256 校验后才覆盖。也可以手动从 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest) 下载对应平台的包解压使用。
 
 **网络回退**：`git pull`、API 查询、构建下载均按「官方 → 超时/失败 → 镜像 → 失败」自动回退。内置镜像 `ghfast.top` / `gh-proxy.com` / `ghproxy.net`（URL 前缀式），API 优先走已认证的 `gh`。所有请求带连接与总超时，不会再卡死。可用环境变量调整：
 
@@ -100,20 +111,27 @@ GitHub Actions 在每次推送时构建四个平台（x86-64 / ARM64 / ARMv7 / 3
 LAX_MIRRORS="https://ghfast.top/ https://gh-proxy.com/" ./scripts/update.sh  # 自定义镜像列表
 LAX_CONNECT_TIMEOUT=5 LAX_MAX_TIME=30 ./scripts/update.sh                    # 自定义超时
 LAX_GIT_TIMEOUT=30 ./scripts/update.sh                                        # git pull 超时
+LAX_LIBC=bionic ./scripts/update.sh                                           # 强制下 bionic 构建
 ```
 
 网络不通时先跑 `--test-mirrors` 看哪条链路可用，再用 `LAX_MIRRORS` 只保留可用镜像。
 
-**关于链接方式**：交叉编译的 ARM64 / ARMv7 / i686 产物为**静态链接**，不依赖目标设备的 glibc 版本或动态加载器（`/lib/ld-linux-armhf.so.3` 等），下载后只要 CPU 架构匹配即可直接运行，无需本地 `make`。**静态版同样支持 `dlopen` 扩展**（`--ext` / `lax build --ext`）：扩展 ABI 采用函数指针表，`.so` 不依赖宿主符号，用目标平台匹配的编译器编译即可。若要在本地生成静态构建，用 `make STATIC=1`（交叉目标同理：`make STATIC=1 arm64`）。x86-64 原生版默认动态链接。
+**关于链接方式**：
 
-交叉编译目标见 Makefile（`make arm` / `make arm64` / `make x86-32`）。
+- **glibc 交叉产物**（ARM64 / ARMv7 / i686）为**静态链接**，不依赖目标设备的 glibc 版本或动态加载器，架构匹配即可运行。静态版同样支持 `dlopen` 扩展（扩展 ABI 用函数指针表，`.so` 不依赖宿主符号）。
+- **bionic 产物**（`*-bionic`）用 Android NDK 编译，动态链接 bionic libc、静态链接 libc++，专为 Termux / Android 准备。glibc 版在 Android 上无论静态还是动态都会以 `SIGSYS` 崩溃。
+- x86-64 原生版默认动态链接，扩展可用。
+
+本地生成：静态 glibc 用 `make STATIC=1`（交叉目标 `make STATIC=1 arm64`）；bionic 用 `make ANDROID_NDK=/path/to/ndk arm-bionic`（或 `arm64-bionic`），CI 会自动下载并缓存 NDK r27c。
+
+交叉编译目标见 Makefile（`make arm` / `make arm64` / `make x86-32` / `make arm-bionic` / `make arm64-bionic`）。
 
 ## 项目结构
 
 ```
 x-lang/
 ├── Makefile               # 构建脚本：src/*.cpp → build/<target>/ → lax；含交叉编译目标
-├── .github/workflows/     # CI：四平台构建 + 测试门禁 + 发布 latest release
+├── .github/workflows/     # CI：六平台构建（glibc + bionic）+ 测试门禁 + 发布 latest release
 ├── scripts/update.sh      # 更新脚本：git pull + 下载匹配 CPU 的最新构建
 ├── src/
 │   ├── common.h           # 基础定义、错误类型、工具函数

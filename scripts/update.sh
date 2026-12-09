@@ -9,12 +9,18 @@
 #   scripts/update.sh --self-test     # 仅自测架构映射，不联网
 #   scripts/update.sh --test-mirrors  # 测试 GitHub 官方与各镜像的连通性
 #
+# 环境适配：
+#   Termux / Android 自动改下 bionic 构建（glibc 二进制在 Android 上被 seccomp
+#   以 SIGSYS 杀掉，静态/动态都跑不了）；其余平台下 glibc 构建。可用 LAX_LIBC
+#   =glibc|bionic 强制指定。
+#
 # 网络回退：官方 → 超时/失败 → 镜像 → 失败（git pull / API / 下载均适用）。
 # 可用环境变量调整：
 #   LAX_MIRRORS           镜像前缀列表，空格分隔（默认 ghfast.top / gh-proxy.com / ghproxy.net）
 #   LAX_CONNECT_TIMEOUT   连接超时秒数（默认 8）
 #   LAX_MAX_TIME          单次请求总超时秒数（默认 60）
 #   LAX_GIT_TIMEOUT       git pull 超时秒数（默认 45）
+#   LAX_LIBC              glibc|bionic 强制 libc 类型（默认自动检测）
 #   LAX_BASE_URL / LAX_API_URL  覆盖官方地址（便于测试或自托管）
 set -euo pipefail
 
@@ -38,37 +44,59 @@ FORCE=0
 
 usage() { sed -n '2,/^[^#]/p' "$0" | grep '^#' | sed 's/^# \?//'; }
 
-# 把 uname -m 映射到 CI 产物名
+# 检测是否 bionic 环境（Termux / Android）。glibc 二进制在 Android 上会被
+# seccomp 以 SIGSYS(Bad system call) 杀掉，静态/动态都不行，必须下 bionic 版。
+detect_libc() {
+    if [[ -n "${LAX_LIBC:-}" ]]; then
+        case "$LAX_LIBC" in
+            glibc|bionic) echo "$LAX_LIBC"; return 0 ;;
+            *) echo "LAX_LIBC 只能是 glibc 或 bionic" >&2; return 1 ;;
+        esac
+    fi
+    if [[ -n "${PREFIX:-}" && "$PREFIX" == *com.termux* ]] || \
+       [[ "$(uname -o 2>/dev/null || true)" == "Android" ]] || \
+       [[ -f /system/bin/linker64 || -f /system/bin/linker ]]; then
+        echo "bionic"
+    else
+        echo "glibc"
+    fi
+}
+
+# 把 uname -m + libc 类型映射到 CI 产物名（x86 无 bionic 版）
 arch_to_asset() {
-    case "$1" in
-        x86_64|amd64)            echo "lax-linux-x86_64" ;;
-        aarch64|arm64)           echo "lax-linux-aarch64" ;;
-        armv7l|armv7*|armv8l|armhf) echo "lax-linux-armv7" ;;
-        i386|i486|i586|i686)     echo "lax-linux-i686" ;;
+    local arch="$1" libc="${2:-glibc}" suffix=""
+    [[ "$libc" == "bionic" ]] && suffix="-bionic"
+    case "$arch" in
+        x86_64|amd64)                echo "lax-linux-x86_64" ;;
+        aarch64|arm64)               echo "lax-linux-aarch64${suffix}" ;;
+        armv7l|armv7*|armv8l|armhf)  echo "lax-linux-armv7${suffix}" ;;
+        i386|i486|i586|i686)         echo "lax-linux-i686" ;;
         *) return 1 ;;
     esac
 }
 
 self_test() {
-    local got want fail=0
+    local got want fail=0 libc arch c
+    # 每条：arch:libc:期望产物
     local cases=(
-        "x86_64:lax-linux-x86_64"
-        "amd64:lax-linux-x86_64"
-        "aarch64:lax-linux-aarch64"
-        "arm64:lax-linux-aarch64"
-        "armv7l:lax-linux-armv7"
-        "armv8l:lax-linux-armv7"
-        "armhf:lax-linux-armv7"
-        "i686:lax-linux-i686"
-        "i386:lax-linux-i686"
+        "x86_64:glibc:lax-linux-x86_64"
+        "aarch64:glibc:lax-linux-aarch64"
+        "armv7l:glibc:lax-linux-armv7"
+        "armv8l:glibc:lax-linux-armv7"
+        "i686:glibc:lax-linux-i686"
+        "aarch64:bionic:lax-linux-aarch64-bionic"
+        "arm64:bionic:lax-linux-aarch64-bionic"
+        "armv7l:bionic:lax-linux-armv7-bionic"
+        "armv8l:bionic:lax-linux-armv7-bionic"
+        "x86_64:bionic:lax-linux-x86_64"
     )
     for c in "${cases[@]}"; do
-        got="$(arch_to_asset "${c%%:*}")"
-        want="${c#*:}"
+        arch="${c%%:*}"; c="${c#*:}"; libc="${c%%:*}"; want="${c#*:}"
+        got="$(arch_to_asset "$arch" "$libc")"
         if [[ "$got" == "$want" ]]; then
-            printf '  [PASS] %-10s -> %s\n' "${c%%:*}" "$got"
+            printf '  [PASS] %-10s/%-6s -> %s\n' "$arch" "$libc" "$got"
         else
-            printf '  [FAIL] %-10s -> %s (期望 %s)\n' "${c%%:*}" "$got" "$want"
+            printf '  [FAIL] %-10s/%-6s -> %s (期望 %s)\n' "$arch" "$libc" "$got" "$want"
             fail=1
         fi
     done
@@ -77,7 +105,7 @@ self_test() {
     else
         echo "  [PASS] 未知架构被正确拒绝"
     fi
-    echo "当前机器: $(uname -m) -> $(arch_to_asset "$(uname -m)")"
+    echo "当前机器: $(uname -m)/$(detect_libc) -> $(arch_to_asset "$(uname -m)" "$(detect_libc)")"
     exit "$fail"
 }
 
@@ -211,11 +239,14 @@ for tool in curl tar sha256sum; do
 done
 
 ARCH="$(uname -m)"
-ASSET="$(arch_to_asset "$ARCH")" || {
+LIBC="$(detect_libc)" || exit 1
+ASSET="$(arch_to_asset "$ARCH" "$LIBC")" || {
     echo "不支持的 CPU 架构: $ARCH（支持的架构: x86_64/aarch64/armv7l/armv8l/i686）" >&2
     exit 1
 }
-echo "== 架构: $ARCH -> $ASSET =="
+# 状态文件按 libc 区分：从 glibc 切到 bionic 时强制重新下载（旧的坏二进制不能复用）
+STATE_FILE="${REPO_ROOT}/.lax-build-commit-${LIBC}"
+echo "== 架构: $ARCH / $LIBC -> $ASSET =="
 
 # ---- 1. 更新源码 ----
 if (( DO_PULL )); then

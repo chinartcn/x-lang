@@ -21,15 +21,29 @@ jobs:
           - name: linux-x86_64
             target: native
             packages: ""
+            libc: glibc
           - name: linux-aarch64
             target: arm64
             packages: g++-aarch64-linux-gnu
+            libc: glibc
           - name: linux-armv7
             target: arm
             packages: g++-arm-linux-gnueabihf
+            libc: glibc
           - name: linux-i686
             target: x86-32
             packages: g++-i686-linux-gnu
+            libc: glibc
+          # bionic 版供 Termux / Android：glibc 二进制在 Android 上被 seccomp
+          # 以 SIGSYS(Bad system call) 杀掉，静态/动态都不行，必须 bionic。
+          - name: linux-aarch64-bionic
+            target: arm64-bionic
+            packages: ""
+            libc: bionic
+          - name: linux-armv7-bionic
+            target: arm-bionic
+            packages: ""
+            libc: bionic
     steps:
       - uses: actions/checkout@v4
 
@@ -39,12 +53,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ${{ matrix.packages }}
 
+      # NDK zip 缓存：r27c 约 600MB，缓存后后续构建秒级取用
+      - name: Cache Android NDK
+        if: matrix.libc == 'bionic'
+        id: cache-ndk
+        uses: actions/cache@v4
+        with:
+          path: android-ndk-r27c-linux.zip
+          key: ndk-r27c-linux-v1
+
+      - name: Download Android NDK
+        if: matrix.libc == 'bionic' && steps.cache-ndk.outputs.cache-hit != 'true'
+        run: curl -fsSL -o android-ndk-r27c-linux.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+
+      - name: Install Android NDK
+        if: matrix.libc == 'bionic'
+        run: |
+          unzip -q android-ndk-r27c-linux.zip
+          test -x android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++
+
       - name: Build
         run: |
-          if [ "${{ matrix.target }}" = "native" ]; then
+          if [ "${{ matrix.libc }}" = "bionic" ]; then
+            make -j"$(nproc)" ANDROID_NDK="$PWD/android-ndk-r27c" "${{ matrix.target }}"
+          elif [ "${{ matrix.target }}" = "native" ]; then
             make -j"$(nproc)"
           else
-            # 交叉目标静态链接：下载后无需目标机匹配 glibc / 动态加载器即可运行
+            # glibc 交叉目标静态链接：下载后无需目标机匹配 glibc / 动态加载器
             make -j"$(nproc)" STATIC=1 "${{ matrix.target }}"
           fi
 
@@ -53,7 +88,14 @@ jobs:
           BIN="build/${{ matrix.target }}/lax"
           test -x "$BIN" || { echo "missing $BIN"; exit 1; }
           file "$BIN"
-          if [ "${{ matrix.target }}" != "native" ]; then
+          if [ "${{ matrix.libc }}" = "bionic" ]; then
+            # bionic 产物应动态链接 Android linker，且不依赖 libc++_shared.so
+            readelf -l "$BIN" | grep -q 'interpreter.*linker' || {
+              echo "bionic 产物缺少 Android 动态加载器"; exit 1; }
+            if readelf -d "$BIN" | grep -q 'libc++_shared'; then
+              echo "bionic 产物仍依赖 libc++_shared.so"; exit 1; fi
+            echo "bionic 产物校验通过"
+          elif [ "${{ matrix.target }}" != "native" ]; then
             file "$BIN" | grep -q "statically linked" || {
               echo "交叉产物非静态链接，下载后可能因 glibc 不匹配无法运行"; exit 1; }
           fi
@@ -114,14 +156,19 @@ jobs:
             echo "| Asset | Platform |"
             echo "| --- | --- |"
             echo "| lax-linux-x86_64.tar.gz | x86-64 (dynamic, glibc) |"
-            echo "| lax-linux-aarch64.tar.gz | ARM64 (static, no glibc dependency) |"
-            echo "| lax-linux-armv7.tar.gz | ARMv7 hard-float (static, no glibc dependency) |"
-            echo "| lax-linux-i686.tar.gz | 32-bit x86 (static, no glibc dependency) |"
+            echo "| lax-linux-aarch64.tar.gz | ARM64 (static glibc, general Linux) |"
+            echo "| lax-linux-armv7.tar.gz | ARMv7 hard-float (static glibc, general Linux) |"
+            echo "| lax-linux-i686.tar.gz | 32-bit x86 (static glibc) |"
+            echo "| lax-linux-aarch64-bionic.tar.gz | ARM64 (bionic, **Termux / Android**) |"
+            echo "| lax-linux-armv7-bionic.tar.gz | ARMv7 (bionic, **Termux / Android**) |"
             echo
-            echo "Cross-compiled builds are statically linked, so they run on any compatible"
-            echo "CPU regardless of the installed glibc / dynamic loader. Native x86-64 is"
+            echo "Use the \`*-bionic\` builds on Termux / Android. glibc binaries cannot run"
+            echo "on Android: bionic's seccomp kills them with SIGSYS (\`Bad system call\`),"
+            echo "static or dynamic. Other cross builds are statically linked glibc so they"
+            echo "run on any compatible CPU regardless of installed glibc. Native x86-64 is"
             echo "dynamic and supports the \`dlopen\` extension API."
             echo
+            echo "\`scripts/update.sh\` picks the right build automatically (bionic on Termux)."
             echo "Each \`.tar.gz\` has a matching \`.sha256\`."
             echo "Run \`scripts/update.sh\` to update automatically."
           } > notes.md

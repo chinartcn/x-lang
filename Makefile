@@ -8,7 +8,13 @@
 #   make x86-32          交叉编译 → 32 位 x86（i686）
 #   make TARGET=arm64    等价于 make arm64
 #   make STATIC=1 [目标] 静态链接（发布交叉构建用，不依赖目标机 glibc / 动态加载器）
+#   make arm-bionic      交叉编译 → 32 位 ARM（Android/Termux bionic，NDK）
+#   make arm64-bionic    交叉编译 → 64 位 ARM（Android/Termux bionic，NDK）
 #   make CROSS_COMPILE=xxx-linux-gnu-   自定义工具链前缀
+#
+#   bionic 构建需要 ANDROID_NDK 指向 NDK 根目录（如 ~/android-ndk-r27c），
+#   CI 会自动下载并缓存 NDK；产物供 Termux / Android 使用（glibc 二进制在
+#   Android 上会被 seccomp 以 SIGSYS 杀掉，静态/动态都不行）。
 #
 # 测试
 # ----
@@ -23,11 +29,15 @@
 CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wno-unused-function -Wno-unused-variable -fPIC
 
-# 静态链接开关：STATIC=1 时生成不依赖目标机 glibc / 动态加载器的二进制。
-# 交叉编译发布一律用静态链接，避免下载后在架构匹配但运行库不匹配的设备上
-# 出现 "cannot execute: required file not found"（缺失交叉动态加载器 / glibc）。
-# 注意：静态链接下 dlopen 扩展加载不可用，但脚本执行功能不受影响。
-ifeq ($(STATIC),1)
+# 链接方式：
+#   - bionic 目标（Android/Termux）：动态链接 bionic libc（系统自带），但静态链接
+#     libc++（-static-libstdc++），避免产物额外依赖 libc++_shared.so。
+#   - STATIC=1：glibc 交叉构建全静态，避免目标机 glibc / 动态加载器不匹配导致
+#     "cannot execute: required file not found"。
+#   - native：动态链接，保留 dlopen 扩展能力。
+ifneq ($(filter arm-bionic arm64-bionic,$(TARGET)),)
+LDFLAGS = -ldl -lm -static-libstdc++
+else ifeq ($(STATIC),1)
 LDFLAGS = -static -ldl -lm
 else
 LDFLAGS = -ldl -lm -rdynamic
@@ -53,9 +63,24 @@ ifeq ($(TARGET),x86-32)
   ARCH_CXXFLAGS := -m32
 endif
 
+# bionic 目标用 NDK 自带 clang++ wrapper（自动带 --target / --sysroot），
+# 需 ANDROID_NDK 指向 NDK 根目录。API 24 兼顾 Termux 最低支持版本。
+ANDROID_NDK ?=
+NDK_TOOLCHAIN := $(ANDROID_NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin
+ifeq ($(TARGET),arm-bionic)
+  TOOL_CXX := $(NDK_TOOLCHAIN)/armv7a-linux-androideabi24-clang++
+  ARCH_CXXFLAGS := -march=armv7-a -mfloat-abi=softfp -mfpu=vfpv3
+endif
+ifeq ($(TARGET),arm64-bionic)
+  TOOL_CXX := $(NDK_TOOLCHAIN)/aarch64-linux-android24-clang++
+  ARCH_CXXFLAGS := -march=armv8-a
+endif
+
 CROSS ?= $(DEFAULT_CROSS)
 ifeq ($(TARGET),native)
   TOOL_CXX := $(CXX)
+else ifneq ($(filter arm-bionic arm64-bionic,$(TARGET)),)
+  # TOOL_CXX 已由上面的 NDK wrapper 设定
 else
   TOOL_CXX := $(CROSS)$(CXX)
 endif
@@ -102,6 +127,12 @@ arm64:
 
 x86-32:
 	@$(MAKE) TARGET=x86-32 all
+
+arm-bionic:
+	@$(MAKE) TARGET=arm-bionic all
+
+arm64-bionic:
+	@$(MAKE) TARGET=arm64-bionic all
 
 # ---------- 测试 ----------
 # 编译单元测试（复用所有源码 .o，排除含 main 的 main.o）
@@ -201,4 +232,4 @@ crosstool:
 
 -include $(DEPS)
 
-.PHONY: all clean test test-unit test-san test-asan crosstool arm arm64 x86-32
+.PHONY: all clean test test-unit test-san test-asan crosstool arm arm64 x86-32 arm-bionic arm64-bionic

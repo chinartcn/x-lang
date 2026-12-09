@@ -9,7 +9,7 @@ lax
 *.laxpkg
 
 # 更新脚本状态
-.lax-build-commit
+.lax-build-commit*
 
 # 运行时生成
 __pycache__/
