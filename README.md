@@ -26,7 +26,7 @@ make
 ./build/lax help
 
 # 运行脚本
-./build/lax run tests/full_test.x
+
 
 # 查看 AST（JSON）或 IR 反汇编
 ./build/lax ast tests/smoke.x
@@ -49,6 +49,8 @@ def fib(n):
 print(fib(10))   # 输出 55
 ```
 
+
+
 ```bash
 ./build/lax run hello.x          # 解释执行（含 JIT）
 ./build/lax build hello.x -o hello
@@ -57,12 +59,12 @@ print(fib(10))   # 输出 55
 
 ## 命令行接口
 
-| 命令 | 作用 |
-|------|------|
-| `lax run <file.x> [args...]` | 编译并执行（VM + JIT） |
-| `lax ast <file.x> [--disasm]` | 输出 AST（JSON）或 IR 反汇编 |
-| `lax build <file.x> [-o out] [--ext e.cpp]` | 打包为独立可执行文件 |
-| `lax version` | 版本与平台信息 |
+| 命令                                          | 作用                   |
+| ------------------------------------------- | -------------------- |
+| `lax run <file.x> [args...]`                | 编译并执行（VM + JIT）      |
+| `lax ast <file.x> [--disasm]`               | 输出 AST（JSON）或 IR 反汇编 |
+| `lax build <file.x> [-o out] [--ext e.cpp]` | 打包为独立可执行文件           |
+| `lax version`                               | 版本与平台信息              |
 
 `run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。详细接口见 [CLI 文档](docs/api/CLI.md)。
 
@@ -101,14 +103,14 @@ x-lang/
 
 ## 文档
 
-| 文档 | 说明 |
-|------|------|
-| [文档中心](docs/README.md) | 文档导航与阅读路线 |
-| [特性总览](docs/FEATURES.md) | 语言与运行时能力全景 |
-| [架构文档](docs/ARCHITECTURE.md) | 编译管线、执行引擎、模块关系 |
-| [API 总览](docs/api/README.md) | 全部对外接口索引 |
-| [实现文档总览](docs/Achieve/README.md) | 各模块的具体实现说明 |
-| [贡献者文档](docs/CONTRIBUTING.md) | 构建、测试、开发约定与扩展指南 |
+| 文档                               | 说明              |
+| -------------------------------- | --------------- |
+| [文档中心](docs/README.md)           | 文档导航与阅读路线       |
+| [特性总览](docs/FEATURES.md)         | 语言与运行时能力全景      |
+| [架构文档](docs/ARCHITECTURE.md)     | 编译管线、执行引擎、模块关系  |
+| [API 总览](docs/api/README.md)     | 全部对外接口索引        |
+| [实现文档总览](docs/Achieve/README.md) | 各模块的具体实现说明      |
+| [贡献者文档](docs/CONTRIBUTING.md)    | 构建、测试、开发约定与扩展指南 |
 
 ## 测试
 

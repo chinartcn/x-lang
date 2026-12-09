@@ -1,4 +1,4 @@
-// jit.h - x-lang JIT 编译器框架（多平台后端：x86-64 / x86-32 / arm64 / arm32）
+// jit.h - x-lang JIT 编译器框架（基于 SLJIT 的跨架构后端）
 #pragma once
 #include "common.h"
 #include "ir.h"
@@ -10,64 +10,83 @@ struct VM;
 struct Frame;
 
 // JIT 生成的函数签名
-// 返回: 0 = 正常完成（返回值写入 *ret）；1 = 运行时错误（已设置 vm 状态，调用方应 reraise）；
-//       2 = 不支持（回退解释器）
+// 返回: 0 = 正常完成（返回值写入 *ret）；1 = 运行时错误（已设置 vm 状态，调用方应 reraise）
 using JitFn = int (*)(VM* vm, Frame* frame, Value* ret);
 
 // JIT 调用的 extern "C" 帮助函数（定义在 jit.cpp）
+//
+// 参数数量约束：SLJIT 最多支持 4 个调用参数，因此所有帮助函数都设计成
+// ≤4 个参数；结果直接写回调用方指定的栈槽，避免额外的 out 参数。
 extern "C" {
-// 二元运算慢速路径：返回 0=ok，1=错误（错误信息经 jitLastError() 获取）
-int lax_jit_binary(VM* vm, int op, Value* a, Value* b, Value* out);
-// 比较慢速路径
-int lax_jit_compare(VM* vm, int op, Value* a, Value* b, Value* out);
-// 一元运算（NEG/POS/NOT）
-int lax_jit_unary(VM* vm, int op, Value* a, Value* out);
-// 真值判断（不抛异常）
+// 二元运算慢速路径：a/b 为栈上的两个操作数槽。
+// 结果写入 *a，释放 a/b 的引用，并清空 *b。返回 0=ok，1=错误。
+int lax_jit_binary(VM* vm, int op, Value* a, Value* b);
+// 比较慢速路径：语义同上，结果写入 *a。
+int lax_jit_compare(VM* vm, int op, Value* a, Value* b);
+// 一元运算（NEG/POS/NOT）：结果写入 *a（栈顶槽）。
+int lax_jit_unary(VM* vm, int op, Value* a);
+// 真值判断（不抛异常）：返回 0/1，不改变 *v
 int lax_jit_truthy(VM* vm, Value* v);
-// 释放对象（decref）
+// 真值判断并消费该槽：若为对象则释放引用，并清空槽（tag=NONE）。返回 0/1
+int lax_jit_truthy_pop(VM* vm, Value* v);
+// 引用计数（原子）：JIT 内联增减引用计数在多线程下不安全，统一走助手
+void lax_jit_incref(Obj* o);
 void lax_jit_release(Obj* o);
+// 函数调用：执行一条 OP_CALL / OP_CALL_METHOD / OP_CALL_EXPAND。
+//   spBytes : 当前值栈高度（字节）
+//   packed  : (ipOff << 8) | opcode，ipOff 为该指令在字节码中的偏移
+// 返回新的 spBytes；出错返回 -1（错误信息由 jitLastError() 提供）。
+// 注意：调用可能使 frame->stack 重新分配，调用方必须重新读取 data()。
+int64_t lax_jit_call(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
+// 全局变量读写：返回新的 spBytes；出错返回 -1。
+int64_t lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
+int64_t lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
 // 最近一次 JIT 错误信息
 const char* jitLastError();
 }
 
+// 释放 JIT 生成的代码（可执行内存由后端分配）
+void jitFreeCode(void* p);
+
 // ---------------------------------------------------------------- 汇编后端接口
+//
 // 后端约定（所有平台一致）：
 //  - 角色寄存器：VM*, Frame*, Value* ret, sp（字节偏移）, stackBase
 //  - 本地值栈：Value stack[slots]（16 字节/槽），sp 指向"下一个可用槽"的字节偏移
 //  - 栈顶槽地址 = stackBase + sp - 16
+//  - a（次栈顶）= stackBase + sp - 32
+//
+// 所有权：后端在"释放"对象后必须把对应栈槽清空（tag=NONE），
+// 否则 Frame 析构时会对同一对象二次 decref。
 class Assembler {
 public:
-    std::vector<uint8_t> code;
     virtual ~Assembler() = default;
 
-    struct Label { bool bound = false; size_t pos = 0; };
-    // 标签/跳转
-    size_t newLabel() { labels.push_back(Label{}); return labels.size() - 1; }
-    void bind(size_t label) {
-        labels[label].bound = true;
-        labels[label].pos = code.size();
-    }
-    // 分支指令发出后调用：记录 (跳转操作数位置, label)
-    void recordBranch(size_t operandPos, size_t label) {
-        branches.push_back({operandPos, label});
-    }
+    // 标签/跳转（不同后端的标签模型不同 → 全部为虚函数）
+    virtual size_t newLabel() = 0;
+    virtual void bind(size_t label) = 0;
 
     // ---- 必须实现的原语 ----
     virtual void prologue(int stackBytes) = 0;
     virtual void ret() = 0;                                // *ret = stack[0]; 返回 0
-    virtual void errorExit() = 0;                          // 恢复帧 → return 1（错误）
+    virtual void errorExit() = 0;                          // 返回 1（错误）
     virtual void pushConstInt(int64_t v) = 0;
     virtual void pushConstFloat(double v) = 0;
     virtual void pushConstNone() = 0;                 // 压入真正的 None（tag=NONE），非整数 0
-    virtual void pushLocal(int idx) = 0;                   // locals[idx]（含 incref 内联）
-    virtual void storeLocal(int idx) = 0;                  // 栈顶 → locals[idx]（decref 内联）
+    // 布尔常量必须用独立的 tag（TAG_BOOL）压栈：
+    // 若复用 TAG_INT，`True == 1` 在 JIT 下与解释器（tag 不同 → 不相等）行为不一致。
+    virtual void pushConstBool(bool v) = 0;
+    virtual void pushLocal(int idx) = 0;                   // locals[idx]（含 incref）
+    virtual void storeLocal(int idx) = 0;                  // 栈顶 → locals[idx]（所有权转移）
     virtual void pop() = 0;
     virtual void dup() = 0;
     // 二元运算：检查栈顶两值 tag → 分支到 int/float/helper 路径（不弹栈）
     virtual void binaryDispatch(int op, size_t intL, size_t floatL, size_t helperL) = 0;
-    virtual void binaryIntOp(int op) = 0;                  // int 快速路径（两值合一）
-    virtual void binaryFloatOp(int op) = 0;
-    virtual void binaryHelper(int op) = 0;                 // call helper + err 检查 + 合栈
+    virtual void binaryIntOp(int op, size_t helperL) = 0;   // int 快速路径（helperL 用于回退）
+    // float 快速路径。helperL 用于回退：DIV 的除数为 ±0.0 时必须回退，
+    // 由助手抛出「除零错误」（否则 JIT 会得到 inf，与解释器不一致）。
+    virtual void binaryFloatOp(int op, size_t helperL) = 0;
+    virtual void binaryHelper(int op) = 0;                 // 调助手 + 错误检查
     virtual void compareDispatch(int op, size_t intL, size_t floatL, size_t helperL) = 0;
     virtual void compareIntOp(int op) = 0;
     virtual void compareFloatOp(int op) = 0;
@@ -76,17 +95,27 @@ public:
     virtual void unaryNegIntOp() = 0;
     virtual void unaryNegFloatOp() = 0;
     virtual void unaryNegHelper() = 0;
+    // 一元 +：数值原样保留（解释器 isNum() 才通过）。
+    // dispatch 检查 tag，非 INT/FLOAT 跳 helperL；helper 走 lax_jit_unary 报错。
+    virtual void unaryPosDispatch(size_t helperL) = 0;
+    virtual void unaryPosHelper() = 0;
     virtual void unaryNot() = 0;                           // 完整实现（标量内联 + OBJ helper）
     virtual void truthyBranch(bool ifTrue, size_t target) = 0;  // pop + 真值 + 分支
     virtual void jump(size_t target) = 0;
-    virtual void finalize() = 0;                           // 回填分支 + 后端收尾
+    // 记录"当前正在执行的 IR 偏移"到 frame->ip。
+    // JIT 出错时由 VM 用 frame->ip 查 lineTable 生成回溯，若不更新，
+    // 回溯里的行号会退回函数定义行，与解释器不一致。
+    virtual void setIp(uint32_t off) = 0;
+    // 函数调用（OP_CALL 系列）。ipOff 指向该指令起始字节。
+    virtual void callInsn(int op, uint32_t ipOff, size_t helperL) = 0;
+    // 全局变量读写。nameIdx 为 IR 名字表下标；失败跳 helperL。
+    virtual void loadGlobal(uint32_t nameIdx, size_t helperL) = 0;
+    virtual void storeGlobal(uint32_t nameIdx, size_t helperL) = 0;
+    // 生成可执行代码：返回代码指针（由引擎负责释放）；失败返回 nullptr
+    virtual void* finalize() = 0;
 
-    // 分支操作数位置由后端在发出分支指令时通过 recordBranch 注册
-    size_t errLabel = 1;   // 错误出口标签（finalize 时绑定 errorExit 代码）
-protected:
-    std::vector<Label> labels{2};   // label 0 保留, label 1 = errLabel
-    struct Branch { size_t operandPos; size_t label; };
-    std::vector<Branch> branches;
+    // 错误出口标签（finalize 时绑定 errorExit 代码）
+    size_t errLabel = 1;
 };
 
 // 创建当前平台的后端（按编译目标平台选择）
@@ -98,8 +127,19 @@ public:
     // 热点阈值：降低到 8 使真实程序（含短循环/少量调用）更快受益于 JIT。
     // 阈值过低会导致冷函数也编译、增加启动开销；8 是实测的折中值。
     static constexpr uint32_t THRESHOLD = 8;
+    // 运行时可调阈值（测试用：设为 1 可强制所有函数在首次调用时编译，
+    // 从而让 JIT 一致性测试真正覆盖 JIT 代码路径，而非只走解释器）。
+    uint32_t threshold = THRESHOLD;
 
     JitFn lookup(const IRFunc* fn);
+    // 解析一个函数是否可 JIT：命中返回代码指针并写出栈槽需求；
+    // 未编译时内部按阈值触发编译。热路径无锁（thread_local 缓存）。
+    // 返回 nullptr 表示该函数应走解释器（未达阈值 / 已禁用 / 编译失败）。
+    JitFn resolve(const IRFunc* fn, size_t* outSlots);
+    // 已编译函数所需的值栈槽数（未编译返回 0）
+    size_t stackSlots(const IRFunc* fn);
+    // 该函数是否已被标记为"无法 JIT"（线程安全）
+    bool isDisabled(const IRFunc* fn);
     void recordCall(const IRFunc* fn);
     // 编译（失败返回 nullptr）
     JitFn compile(const IRFunc& fn);
@@ -117,8 +157,8 @@ private:
     mutable std::mutex mu;
     std::unordered_map<const IRFunc*, uint32_t> counts;
     std::unordered_map<const IRFunc*, JitFn> cache;
-    std::vector<void*> regions;   // 可执行内存
-    void* allocExec(const std::vector<uint8_t>& code);
+    std::unordered_map<const IRFunc*, size_t> slotCache;   // 每个已编译函数的栈槽需求
+    std::vector<void*> regions;   // 已分配的可执行内存
 };
 
 // 判断函数是否在 JIT 支持的指令子集内

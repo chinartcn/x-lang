@@ -1162,13 +1162,16 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
     syncCellParams(frame.locals, frame.cells, irf);
     // ---- JIT：热点函数编译执行 ----
     if (jit && jit->enabled && !inGoroutine && !(irf.flags & FF_GENERATOR) &&
-        !jit->disabled.count(&irf)) {
-        JitFn jf = jit->lookup(&irf);
-        if (!jf) {
-            jit->recordCall(&irf);
-            jf = jit->lookup(&irf);
-        }
+        !jit->isDisabled(&irf)) {
+        // resolve 内部走 thread_local 无锁缓存：热路径（已编译函数/已判定
+        // 不可编译函数）完全不碰互斥锁。
+        size_t need = 0;
+        JitFn jf = jit->resolve(&irf, &need);
         if (jf) {
+            // JIT 直接使用 Frame::stack 作为值栈：必须先分配好槽位，
+            // 否则 stack.data() 为空（vector 未分配）→ 段错误。
+            if (need == 0) need = jit->stackSlots(&irf);
+            if (need > frame.stack.size()) frame.stack.resize(need);
             Value jret;
             if (getenv("LAX_JIT_TRACE")) {
                 fprintf(stderr, "[jit-call] args:");
@@ -1176,7 +1179,13 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
                     fprintf(stderr, " %s", reprValue(args.pos[i]).c_str());
                 fprintf(stderr, "\n");
             }
+            // JIT 路径不经过 execute()，必须在这里自行维护调用栈。
+            // 注意：push 必须在 jf() 之前 —— 函数内部抛错时，backtrace()
+            // 要能看到"当前帧"这一层，否则回溯会比解释器少一行。
+            callStack.push_back(&frame);
             int r = jf(this, &frame, &jret);
+            if (r != 0 && lastBacktrace.empty()) lastBacktrace = backtrace();
+            callStack.pop_back();
             if (getenv("LAX_JIT_TRACE"))
                 fprintf(stderr, "[jit-call] ret=%s (r=%d)\n", reprValue(jret).c_str(), r);
             if (r == 0) return jret;

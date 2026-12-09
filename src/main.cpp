@@ -74,7 +74,8 @@ static const char* USAGE =
     "  --no-opt        关闭编译优化\n"
     "  --trace         执行跟踪（调试）\n"
     "  --jit           强制启用 JIT（默认开启）\n"
-    "  --no-jit        禁用 JIT\n";
+    "  --no-jit        禁用 JIT\n"
+    "  --jit-threshold N  设置热点阈值（默认 8；1 = 首次调用即编译，用于测试）\n";
 
 static std::string readFileOrDie(const std::string& path) {
     FILE* f = fopen(path.c_str(), "rb");
@@ -191,6 +192,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> progArgs;
         std::vector<std::string> extPaths;
         bool noOpt = false, noJit = false, trace = false;
+        uint32_t jitThreshold = 0;
         bool afterDash = false;
         for (int i = 2; i < argc; i++) {
             std::string a = argv[i];
@@ -200,6 +202,10 @@ int main(int argc, char** argv) {
             if (a == "--no-opt") { noOpt = true; continue; }
             if (a == "--no-jit") { noJit = true; continue; }
             if (a == "--jit") { noJit = false; continue; }
+            if (a == "--jit-threshold" && i + 1 < argc) {
+                jitThreshold = (uint32_t)strtoul(argv[++i], nullptr, 10);
+                continue;
+            }
             if (a == "--trace") { trace = true; continue; }
             if (file.empty()) file = a;
             else progArgs.push_back(a);
@@ -224,6 +230,7 @@ int main(int argc, char** argv) {
         vm.argv = std::move(args);
         vm.traceMode = trace;
         if (noJit && vm.jit) vm.jit->enabled = false;
+        if (jitThreshold > 0 && vm.jit) vm.jit->threshold = jitThreshold;
         try {
             for (auto& e : extPaths) vm.loadExtension(e);
             vm.loadEmbeddedExtensions(prog.extensions);

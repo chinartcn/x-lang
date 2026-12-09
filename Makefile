@@ -1,65 +1,164 @@
 # x-lang 编译器与运行时
+#
+# 构建目标
+# --------
+#   make                 构建本机版本
+#   make arm             交叉编译 → 32 位 ARM（armv7 hard-float）
+#   make arm64           交叉编译 → 64 位 ARM（AArch64）
+#   make x86-32          交叉编译 → 32 位 x86（i686）
+#   make TARGET=arm64    等价于 make arm64
+#   make CROSS_COMPILE=xxx-linux-gnu-   自定义工具链前缀
+#
+# 测试
+# ----
+#   make test            单元测试 + 功能测试 + JIT 一致性
+#   make test-san        TSAN 线程安全检测
+#   make test-asan       ASAN 内存安全检测
+#
+# 工具链
+# ------
+#   make crosstool       用 crosstool-NG 构建交叉编译工具链（见 crosstool/README.md）
+
 CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wno-unused-function -Wno-unused-variable -fPIC
 LDFLAGS = -ldl -lm -rdynamic
 
+# ---------- 目标平台（交叉编译） ----------
+TARGET ?= native
+BUILD  := build/$(TARGET)
+
+# 各目标的默认工具链前缀与架构参数
+DEFAULT_CROSS :=
+ARCH_CXXFLAGS :=
+ifeq ($(TARGET),arm)
+  DEFAULT_CROSS := arm-linux-gnueabihf-
+  ARCH_CXXFLAGS := -marm -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard
+endif
+ifeq ($(TARGET),arm64)
+  DEFAULT_CROSS := aarch64-linux-gnu-
+  ARCH_CXXFLAGS := -march=armv8-a
+endif
+ifeq ($(TARGET),x86-32)
+  DEFAULT_CROSS := i686-linux-gnu-
+  ARCH_CXXFLAGS := -m32
+endif
+
+CROSS ?= $(DEFAULT_CROSS)
+ifeq ($(TARGET),native)
+  TOOL_CXX := $(CXX)
+else
+  TOOL_CXX := $(CROSS)$(CXX)
+endif
+
+# ---------- 第三方依赖 ----------
+# SLJIT（BSD-2-Clause）：跨架构 JIT 代码生成库
+# 放在 third_party/sljit，仅保留 x-lang 需要的架构后端（x86/x86-64/ARM/ARM64）。
+# SLJIT 通过编译期宏自动选择架构后端，交叉编译无需额外配置。
+SLJIT_DIR := third_party/sljit
+SLJIT_INC := -I$(SLJIT_DIR)
+
 SRCS := $(wildcard src/*.cpp)
-OBJS := $(SRCS:src/%.cpp=build/%.o)
+OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o)
 DEPS := $(OBJS:.o=.d)
 
-all: build/lax
+ALL_CXXFLAGS := $(CXXFLAGS) $(ARCH_CXXFLAGS)
 
-build/lax: $(OBJS)
-	$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(LDFLAGS)
+all: $(BUILD)/lax
 
-build/%.o: src/%.cpp | build
-	$(CXX) $(CXXFLAGS) -MMD -MP -c -o $@ $<
+$(BUILD)/lax: $(OBJS) $(BUILD)/sljit.o
+	$(TOOL_CXX) $(ALL_CXXFLAGS) -o $@ $(OBJS) $(BUILD)/sljit.o $(LDFLAGS)
 
-build:
-	mkdir -p build
+$(BUILD)/%.o: src/%.cpp | $(BUILD)
+	$(TOOL_CXX) $(ALL_CXXFLAGS) $(SLJIT_INC) -MMD -MP -c -o $@ $<
+
+# SLJIT 以独立编译单元构建（它是一个大文件，且内部使用条件编译选择架构后端）
+$(BUILD)/sljit.o: $(SLJIT_DIR)/sljitLir.c | $(BUILD)
+	$(TOOL_CXX) $(ALL_CXXFLAGS) $(SLJIT_INC) -c -o $@ $<
+
+$(BUILD):
+	mkdir -p $(BUILD)
 
 clean:
 	rm -rf build
 
+# ---------- 交叉编译快捷目标 ----------
+arm:
+	@$(MAKE) TARGET=arm all
+
+arm64:
+	@$(MAKE) TARGET=arm64 all
+
+x86-32:
+	@$(MAKE) TARGET=x86-32 all
+
 # ---------- 测试 ----------
 # 编译单元测试（复用所有源码 .o，排除含 main 的 main.o）
 UNIT_SRCS := $(filter-out src/main.cpp,$(SRCS))
-UNIT_OBJS := $(UNIT_SRCS:src/%.cpp=build/test_%.o)
+UNIT_OBJS := $(UNIT_SRCS:src/%.cpp=$(BUILD)/test_%.o)
 
-build/test_%.o: src/%.cpp | build
-	$(CXX) $(CXXFLAGS) -MMD -MP -c -o $@ $<
+$(BUILD)/test_%.o: src/%.cpp | $(BUILD)
+	$(TOOL_CXX) $(ALL_CXXFLAGS) $(SLJIT_INC) -MMD -MP -c -o $@ $<
 
-build/unit_tests: tests/unit_tests.cpp $(UNIT_OBJS)
-	$(CXX) $(CXXFLAGS) -o $@ tests/unit_tests.cpp $(UNIT_OBJS) $(LDFLAGS)
+$(BUILD)/unit_tests: tests/unit_tests.cpp $(UNIT_OBJS) $(BUILD)/sljit.o
+	$(TOOL_CXX) $(ALL_CXXFLAGS) -o $@ tests/unit_tests.cpp $(UNIT_OBJS) $(BUILD)/sljit.o $(LDFLAGS)
 
 # make test：构建 + 单元测试 + .x 集成测试 + JIT 一致性
-test: build/lax build/unit_tests
+test: $(BUILD)/lax $(BUILD)/unit_tests
 	@echo "== 单元测试 =="
-	@./build/unit_tests
+	@$(BUILD)/unit_tests
 	@echo "== 功能测试 =="
-	@for t in tests/new_features.x tests/advanced_features.x tests/full_test.x tests/regression.x; do \
-		out=$$(./build/lax run $$t 2>&1); \
+	@for t in tests/new_features.x tests/advanced_features.x tests/full_test.x tests/regression.x tests/jit_semantics.x; do \
+		out=$$($(BUILD)/lax run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
 	done
 	@echo "== JIT 一致性 =="
-	@./build/lax run tests/regression.x > /tmp/lax_jit_on.txt 2>&1
-	@./build/lax run --no-jit tests/regression.x > /tmp/lax_jit_off.txt 2>&1
-	@diff -q /tmp/lax_jit_on.txt /tmp/lax_jit_off.txt >/dev/null && echo "  [PASS] JIT/解释器输出一致" || (echo "  [FAIL] JIT 不一致"; exit 1)
+	@# 三种模式必须逐字节一致：默认阈值 / 强制首调即编译（--jit-threshold 1，
+	@# 让每个函数都真正走 JIT 代码路径）/ 纯解释器。
+	@for t in tests/regression.x tests/jit_semantics.x tests/full_test.x \
+	          tests/new_features.x tests/advanced_features.x tests/smoke.x; do \
+		$(BUILD)/lax run --jit-threshold 1 $$t > /tmp/lax_jit_hot.txt 2>&1; \
+		$(BUILD)/lax run $$t > /tmp/lax_jit_on.txt 2>&1; \
+		$(BUILD)/lax run --no-jit $$t > /tmp/lax_jit_off.txt 2>&1; \
+		if diff -q /tmp/lax_jit_hot.txt /tmp/lax_jit_off.txt >/dev/null && \
+		   diff -q /tmp/lax_jit_on.txt  /tmp/lax_jit_off.txt >/dev/null; then \
+			echo "  [PASS] JIT 一致 $$t"; \
+		else \
+			echo "  [FAIL] JIT 不一致 $$t"; \
+			diff /tmp/lax_jit_hot.txt /tmp/lax_jit_off.txt | head -20; exit 1; \
+		fi; \
+	done
 	@echo "ALL TESTS PASSED"
 
 # 单独运行单元测试
-test-unit: build/unit_tests
-	@./build/unit_tests
+test-unit: $(BUILD)/unit_tests
+	@$(BUILD)/unit_tests
 
 # 线程安全检测（TSAN）——需重建，结果输出到 stderr
 test-san:
 	$(MAKE) clean
 	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=thread -g -O1" LDFLAGS="$(LDFLAGS) -fsanitize=thread"
-	@./build/lax run tests/regression.x 2>&1 | grep -E "PASSED|WARNING: ThreadSanitizer" | head -20
+	@$(BUILD)/lax run tests/regression.x 2>&1 | grep -E "PASSED|WARNING: ThreadSanitizer" | head -20
 	@$(MAKE) clean >/dev/null
 	@$(MAKE) >/dev/null
 
+# 内存安全检测（ASAN）
+test-asan:
+	$(MAKE) clean
+	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=address,undefined -g -O1" LDFLAGS="$(LDFLAGS) -fsanitize=address,undefined"
+	@$(BUILD)/lax run tests/regression.x 2>&1 | grep -E "PASSED|ERROR: AddressSanitizer|runtime error" | head -20
+	@$(MAKE) clean >/dev/null
+	@$(MAKE) >/dev/null
+
+# ---------- crosstool-NG 工具链 ----------
+# 用 crosstool-NG 构建交叉编译工具链（默认输出到 ~/.x-lang/toolchains/<target>）
+CROSSTOOL_DIR ?= $(HOME)/.x-lang/crosstool-ng
+TOOLCHAIN_DIR ?= $(HOME)/.x-lang/toolchains
+
+crosstool:
+	@TARGET=$(TARGET) CROSSTOOL_DIR=$(CROSSTOOL_DIR) TOOLCHAIN_DIR=$(TOOLCHAIN_DIR) \
+		sh crosstool/build-toolchain.sh
+
 -include $(DEPS)
 
-.PHONY: all clean test test-unit test-san
+.PHONY: all clean test test-unit test-san test-asan crosstool arm arm64 x86-32

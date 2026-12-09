@@ -1,0 +1,923 @@
+// jit_sljit.cpp — 基于 SLJIT 的跨架构 JIT 后端
+//
+// 为什么换掉手写汇编
+// ─────────────────
+// x-lang 早期为 x86-64 / x86-32 / arm64 / arm32 各手写一份汇编后端
+// （jit_backends.cpp 519 行 + jit_backends2.cpp 1475 行 = 1994 行）。
+// 问题不在"手写汇编"本身，而在于**与 ISA 无关的语义逻辑被手抄进了 4 份后端**：
+//
+//   历史上实测到的 3 个严重 bug，全部源于此：
+//     · `%` 与 `//` 走错分派路径（binaryIntOp 只内联 ADD/SUB/MUL，
+//       但白名单放行了 MOD/DIV/FLOORDIV → 原样返回左操作数）
+//     · 一元负号读 tag 的偏移写成 -8（应为 -16）→ int 被误判为对象
+//     · None 常量被编译成 tag=INT 的 0 → `return None` 变成整数 0
+//
+//   这类错误在 4 份手抄代码里只需错一份就会出现，且无法通过交叉审查发现。
+//
+// 本文件的做法
+// ───────────
+// 用 SLJIT（BSD-2-Clause，零外部依赖）重写：
+//   · ISA 相关部分由 SLJIT 自动选择（x86 / x86-64 / ARM / ARM64 / RISC-V …）
+//   · **语义逻辑只写一份**，跨所有架构共享
+//   · 新增一条 VM 指令只需改本文件一处
+//
+// 内存布局约定
+// ───────────
+// Value = { uint64_t tag; union { bool b; int64_t i; double d; Obj* obj; } u; }
+// → 16 字节；tag 在偏移 0，payload 在偏移 8
+//
+// 值栈：Frame::stack（std::vector<Value>），由 VM 在进入 JIT 前 resize 到位
+//   栈顶槽地址   = stackBase + sp - 16
+//   槽的 tag     = [栈顶槽地址]
+//   槽的 payload = [栈顶槽地址 + 8]
+// 其中 stackBase = frame->stack.data()，sp 为字节偏移（16 字节/槽）
+//   a（次栈顶）  = stackBase + sp - 32
+//
+// 所有权规则（关键！）
+// ──────────────
+// Frame::stack 是 std::vector<Value>，帧销毁时会对每个槽执行 Value 析构 →
+// 对 TAG_OBJ 的槽执行 decref。因此 JIT 在"释放"一个对象后**必须把槽清空**
+// （tag 写 TAG_NONE），否则会被二次 decref → use-after-free。
+// 同理，把值的所有权转移给 *ret 或 locals[i] 时也要清空源槽。
+//
+// SLJIT 使用要点（均为实测确认）
+// ──────────────────────────
+//   1. 入口参数用 W（saved）而非 W_R（scratch）：多参数时 W_R 会让
+//      sljit_emit_enter 直接 abort。W → 参数落在 S0/S1/S2。
+//   2. 寄存器编号空间：SLJIT_NUMBER_OF_REGISTERS=13（x86-64），
+//      R0..R6 = 编号 1..7，S0..S5 = 编号 13..8，两段不重叠。
+//      scratches=7, saveds=6 恰好覆盖全部 13 个通用寄存器。
+//   3. 调用 C 函数必须用 sljit_emit_icall（sljit_emit_call 不接受函数地址），
+//      且参数类型**不能带 _R 后缀**（call 的参数恒在 R0,R1,…）。
+//   4. sljit_emit_icall 会破坏全部 scratch 寄存器；
+//      需要跨调用存活的值必须放在 saved 寄存器。
+//   5. 浮点访存必须带 SLJIT_MEM_ALIGNED_32（double 载荷是 8 字节对齐）。
+//   6. sljit_emit_fcopy 的参数顺序是 (freg, gpReg)。
+//   7. 标签必须在"绑定位置"创建：bind() 时调用 sljit_emit_label，
+//      跳转在 finalize() 时统一 sljit_set_label。
+//   8. 生成后的代码不再拷贝到别处（避免相对 call 在搬移后失效），
+//      直接使用 SLJIT 分配的可执行内存。
+
+#include "jit.h"
+#include "vm.h"
+
+extern "C" {
+#include "sljitLir.h"
+}
+
+namespace lax {
+
+// Value 的 tag 取值（与 value.h 的 TAG_* 一致）
+enum {
+    JIT_TAG_NONE  = 0,
+    JIT_TAG_BOOL  = 1,
+    JIT_TAG_INT   = 2,
+    JIT_TAG_FLOAT = 3,
+    JIT_TAG_OBJ   = 4,
+};
+
+// ---------------------------------------------------------------- 寄存器分配
+//
+// 入口参数（saved）：S0=vm, S1=frame, S2=ret
+// 常驻状态（saved）：S3=stackBase, S4=sp, S5=localsBase
+// 临时（scratch）：R0..R6
+// 浮点临时：FR0, FR1
+constexpr sljit_s32 R_VM    = SLJIT_S0;
+constexpr sljit_s32 R_FRAME = SLJIT_S1;
+constexpr sljit_s32 R_RET   = SLJIT_S2;
+constexpr sljit_s32 R_STACK = SLJIT_S3;
+constexpr sljit_s32 R_SP    = SLJIT_S4;
+constexpr sljit_s32 R_LOC   = SLJIT_S5;
+
+constexpr sljit_s32 T0 = SLJIT_R0;   // 通用临时
+constexpr sljit_s32 T1 = SLJIT_R1;
+constexpr sljit_s32 T2 = SLJIT_R2;
+constexpr sljit_s32 T3 = SLJIT_R3;
+constexpr sljit_s32 T4 = SLJIT_R4;
+constexpr sljit_s32 T5 = SLJIT_R5;
+constexpr sljit_s32 T6 = SLJIT_R6;
+
+constexpr sljit_s32 F0 = SLJIT_FR0;
+constexpr sljit_s32 F1 = SLJIT_FR1;
+
+// =================================================================
+// SljitAssembler —— 基于 SLJIT 的后端实现
+// =================================================================
+class SljitAssembler : public Assembler {
+public:
+    sljit_compiler* c = nullptr;
+    bool ok = true;                 // 编译过程中是否出错
+
+    // 标签池：id → sljit_label*（bind 时在当前位置创建）
+    std::vector<sljit_label*> slabels;
+    // 待回填的跳转
+    struct PendingJump { sljit_jump* jump; size_t label; };
+    std::vector<PendingJump> pending;
+
+    SljitAssembler() {
+        c = sljit_create_compiler(nullptr);
+        if (!c) { ok = false; return; }
+        // 基类约定：label 0 保留，label 1 = errLabel
+        slabels.resize(2, nullptr);
+        if (getenv("LAX_JIT_VERBOSE")) sljit_compiler_verbose(c, stderr);
+    }
+    ~SljitAssembler() override {
+        if (c) sljit_free_compiler(c);
+    }
+
+    // ---- 标签 ----
+    size_t newLabel() override {
+        slabels.push_back(nullptr);
+        return slabels.size() - 1;
+    }
+    void bind(size_t label) override {
+        if (!c || label >= slabels.size()) return;
+        if (!slabels[label]) slabels[label] = sljit_emit_label(c);
+    }
+    void addJump(sljit_jump* j, size_t label) {
+        if (j) pending.push_back({j, label});
+    }
+    void jump(size_t target) override {
+        if (!c) return;
+        addJump(sljit_emit_jump(c, SLJIT_JUMP), target);
+    }
+    // 条件跳转：src1 cc src2 → target
+    void jumpIf(sljit_s32 cc, sljit_s32 src1, sljit_sw src1w,
+                sljit_s32 src2, sljit_sw src2w, size_t target) {
+        if (!c) return;
+        addJump(sljit_emit_cmp(c, cc, src1, src1w, src2, src2w), target);
+    }
+    void jumpIfImm(sljit_s32 cc, sljit_s32 src1, sljit_sw src1w,
+                   sljit_sw imm, size_t target) {
+        jumpIf(cc, src1, src1w, SLJIT_IMM, imm, target);
+    }
+
+    // ---- 基本发射helpers ----
+    void op1(sljit_s32 o, sljit_s32 d, sljit_sw dw, sljit_s32 s, sljit_sw sw) {
+        if (c) sljit_emit_op1(c, o, d, dw, s, sw);
+    }
+    void op2(sljit_s32 o, sljit_s32 d, sljit_sw dw, sljit_s32 s1, sljit_sw s1w,
+             sljit_s32 s2, sljit_sw s2w) {
+        if (c) sljit_emit_op2(c, o, d, dw, s1, s1w, s2, s2w);
+    }
+    // 内存读写
+    void store64(sljit_s32 addrReg, sljit_sw off, sljit_s32 src) {
+        op1(SLJIT_MOV, SLJIT_MEM1(addrReg), off, src, 0);
+    }
+    void storeImm(sljit_s32 addrReg, sljit_sw off, sljit_sw v) {
+        op1(SLJIT_MOV, SLJIT_MEM1(addrReg), off, SLJIT_IMM, v);
+    }
+    void load64(sljit_s32 dst, sljit_s32 addrReg, sljit_sw off) {
+        op1(SLJIT_MOV, dst, 0, SLJIT_MEM1(addrReg), off);
+    }
+    // 载入 64 位常量（32 位目标也安全：拆成两半再拼）
+    void loadImm64(sljit_s32 dst, uint64_t v) {
+        if (sizeof(sljit_sw) >= 8) {
+            op1(SLJIT_MOV, dst, 0, SLJIT_IMM, (sljit_sw)(int64_t)v);
+            return;
+        }
+        uint32_t lo = (uint32_t)v, hi = (uint32_t)(v >> 32);
+        op1(SLJIT_MOV, T5, 0, SLJIT_IMM, (sljit_sw)(int32_t)lo);   // 符号扩展低 32 位
+        op1(SLJIT_MOV, T6, 0, SLJIT_IMM, (sljit_sw)(int32_t)hi);
+        op2(SLJIT_SHL, T6, 0, T6, 0, SLJIT_IMM, 32);
+        op2(SLJIT_OR, dst, 0, T5, 0, T6, 0);
+    }
+    // 载入 double（从槽的 payload）
+    void loadF64From(sljit_s32 dstF, sljit_s32 addrReg) {
+        sljit_emit_fmem(c, SLJIT_MOV_F64 | SLJIT_MEM_ALIGNED_32, dstF, SLJIT_MEM1(addrReg), 8);
+    }
+    void storeF64To(sljit_s32 srcF, sljit_s32 addrReg) {
+        sljit_emit_fmem(c, SLJIT_MOV_F64 | SLJIT_MEM_STORE | SLJIT_MEM_ALIGNED_32,
+                        srcF, SLJIT_MEM1(addrReg), 8);
+    }
+    // 调用 C 函数（参数在 R0,R1,…；返回值在 R0）
+    void callC(const void* fn, sljit_s32 argTypes) {
+        if (!c) return;
+        sljit_emit_icall(c, SLJIT_CALL, argTypes, SLJIT_IMM, (sljit_sw)(uintptr_t)fn);
+    }
+
+    // ---- 栈槽地址 ----
+    void topAddr(sljit_s32 dst) {          // 栈顶槽（b）
+        op2(SLJIT_ADD, dst, 0, R_STACK, 0, R_SP, 0);
+        op2(SLJIT_SUB, dst, 0, dst, 0, SLJIT_IMM, 16);
+    }
+    void aAddr(sljit_s32 dst) {            // a（次栈顶）
+        op2(SLJIT_ADD, dst, 0, R_STACK, 0, R_SP, 0);
+        op2(SLJIT_SUB, dst, 0, dst, 0, SLJIT_IMM, 32);
+    }
+    void bAddr(sljit_s32 dst) { topAddr(dst); }   // b（栈顶）
+    // 清空一个栈槽（所有权已转移或已释放）
+    void clearSlot(sljit_s32 addrReg) {
+        storeImm(addrReg, 0, JIT_TAG_NONE);
+        storeImm(addrReg, 8, 0);
+    }
+    void pushSlot() { op2(SLJIT_ADD, R_SP, 0, R_SP, 0, SLJIT_IMM, 16); }
+    void popSlot()  { op2(SLJIT_SUB, R_SP, 0, R_SP, 0, SLJIT_IMM, 16); }
+
+    // 全局变量读写：lax_jit_load_global / lax_jit_store_global
+    // 两者都把「当前 sp」传入并返回新的 sp（可能 ±1 槽）。
+    void globalIo(const void* fn, int64_t nameIdx, size_t helperL) {
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
+        op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
+        op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)nameIdx);
+        callC(fn, SLJIT_ARGS4(W, W, W, W, W));
+        jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
+        op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
+    }
+    void loadGlobal(uint32_t nameIdx, size_t helperL) override {
+        if (!c) return;
+        globalIo((const void*)&lax_jit_load_global, (int64_t)nameIdx, helperL);
+    }
+    void storeGlobal(uint32_t nameIdx, size_t helperL) override {
+        if (!c) return;
+        globalIo((const void*)&lax_jit_store_global, (int64_t)nameIdx, helperL);
+    }
+
+    // 记录当前 IR 偏移（供出错时的行号回溯使用）
+    void setIp(uint32_t off) override {
+        if (!c) return;
+        storeImm(R_FRAME, (sljit_sw)g_ipOff, (sljit_sw)off);
+    }
+
+    // 函数调用：lax_jit_call(vm, frame, sp, (ipOff<<8)|op)
+    // 助手可能触发 GC / 重分配，但按约定不会改变 frame->stack 的容量，
+    // 因此 R_STACK 仍然有效；只需用返回值刷新 R_SP。
+    void callInsn(int op, uint32_t ipOff, size_t helperL) override {
+        if (!c) return;
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
+        op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
+        op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM,
+            (sljit_sw)(((int64_t)ipOff << 8) | (int64_t)(op & 0xFF)));
+        callC((const void*)&lax_jit_call, SLJIT_ARGS4(W, W, W, W, W));
+        jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);   // -1 → 错误出口
+        op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
+    }
+
+    // ---------------------------------------------------------------- 栈帧
+    void prologue(int) override {
+        if (!c) { ok = false; return; }
+        // 入口参数：S0=vm, S1=frame, S2=ret
+        // scratch: R0..R6 + FR0,FR1 ；saved: S0..S5
+        sljit_emit_enter(c, 0, SLJIT_ARGS3(W, W, W, W),
+                         7 | SLJIT_ENTER_FLOAT(2), 6, 0);
+        // R_STACK = frame->stack.data()
+        op1(SLJIT_MOV, R_STACK, 0, SLJIT_MEM1(R_FRAME), (sljit_sw)(g_stackOff + g_dataOff));
+        // R_LOC = frame->locals.data()
+        op1(SLJIT_MOV, R_LOC, 0, SLJIT_MEM1(R_FRAME), (sljit_sw)(g_localsOff + g_dataOff));
+        // sp = 0
+        op1(SLJIT_MOV, R_SP, 0, SLJIT_IMM, 0);
+    }
+
+    void ret() override {
+        if (!c) return;
+        topAddr(T0);
+        load64(T1, T0, 0);      // tag
+        load64(T2, T0, 8);      // payload
+        store64(R_RET, 0, T1);
+        store64(R_RET, 8, T2);
+        clearSlot(T0);          // 所有权转移给 *ret → 源槽必须清空
+        op1(SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 0);
+        sljit_emit_return(c, SLJIT_MOV, SLJIT_R0, 0);
+    }
+
+    void errorExit() override {
+        if (!c) return;
+        op1(SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 1);
+        sljit_emit_return(c, SLJIT_MOV, SLJIT_R0, 0);
+    }
+
+    // ---------------------------------------------------------------- 常量
+    void pushConstInt(int64_t v) override {
+        if (!c) return;
+        pushSlot();
+        topAddr(T0);
+        storeImm(T0, 0, JIT_TAG_INT);
+        loadImm64(T1, (uint64_t)v);
+        store64(T0, 8, T1);
+    }
+    void pushConstFloat(double d) override {
+        if (!c) return;
+        pushSlot();
+        topAddr(T0);
+        storeImm(T0, 0, JIT_TAG_FLOAT);
+        sljit_emit_fset64(c, F0, d);
+        storeF64To(F0, T0);
+    }
+    void pushConstNone() override {
+        if (!c) return;
+        pushSlot();
+        topAddr(T0);
+        storeImm(T0, 0, JIT_TAG_NONE);
+        storeImm(T0, 8, 0);
+    }
+    void pushConstBool(bool v) override {
+        if (!c) return;
+        pushSlot();
+        topAddr(T0);
+        // 必须用 TAG_BOOL：解释器的 equalValue 在 tag 不同时直接判不等，
+        // 若这里写 TAG_INT，`True == 1` 在 JIT 下会变成 true。
+        storeImm(T0, 0, JIT_TAG_BOOL);
+        storeImm(T0, 8, v ? 1 : 0);
+    }
+
+    // ---------------------------------------------------------------- 局部变量
+    void pushLocal(int idx) override {
+        if (!c) return;
+        pushSlot();
+        topAddr(T0);
+        load64(T1, R_LOC, (sljit_sw)(idx * 16));          // tag
+        store64(T0, 0, T1);
+        load64(T2, R_LOC, (sljit_sw)(idx * 16 + 8));      // payload
+        store64(T0, 8, T2);
+        size_t skip = newLabel();
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skip);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
+        callC((const void*)&lax_jit_incref, SLJIT_ARGS1(W, W));
+        bind(skip);
+    }
+
+    void storeLocal(int idx) override {
+        if (!c) return;
+        load64(T1, R_LOC, (sljit_sw)(idx * 16));          // 旧 tag
+        size_t skip = newLabel();
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skip);
+        load64(T2, R_LOC, (sljit_sw)(idx * 16 + 8));      // 旧对象
+        op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
+        callC((const void*)&lax_jit_release, SLJIT_ARGS1(W, W));
+        bind(skip);
+        // 栈顶 → locals[idx]（所有权转移）
+        topAddr(T0);
+        load64(T1, T0, 0);
+        store64(R_LOC, (sljit_sw)(idx * 16), T1);
+        load64(T2, T0, 8);
+        store64(R_LOC, (sljit_sw)(idx * 16 + 8), T2);
+        clearSlot(T0);
+        popSlot();
+    }
+
+    // ---------------------------------------------------------------- 栈操作
+    void pop() override {
+        if (!c) return;
+        topAddr(T0);
+        load64(T1, T0, 0);
+        size_t skip = newLabel();
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skip);
+        load64(T2, T0, 8);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
+        callC((const void*)&lax_jit_release, SLJIT_ARGS1(W, W));
+        bind(skip);
+        // icall 破坏了全部 scratch（T0 = R0 也在其中），必须重算槽地址，
+        // 否则下面的 clearSlot 会往野指针写。
+        topAddr(T0);
+        clearSlot(T0);
+        popSlot();
+    }
+
+    void dup() override {
+        if (!c) return;
+        pushSlot();
+        topAddr(T0);                                     // 新槽
+        op2(SLJIT_SUB, T1, 0, T0, 0, SLJIT_IMM, 16);     // 旧顶槽
+        load64(T2, T1, 0);
+        store64(T0, 0, T2);
+        load64(T3, T1, 8);
+        store64(T0, 8, T3);
+        size_t skip = newLabel();
+        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, skip);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
+        callC((const void*)&lax_jit_incref, SLJIT_ARGS1(W, W));
+        bind(skip);
+    }
+
+    // ---------------------------------------------------------------- 真值
+    // dst = (v != 0) ? 1 : 0
+    void setNeZero(sljit_s32 dst, sljit_s32 v) {
+        size_t lTrue = newLabel(), lEnd = newLabel();
+        jumpIfImm(SLJIT_NOT_EQUAL, v, 0, 0, lTrue);
+        op1(SLJIT_MOV, dst, 0, SLJIT_IMM, 0);   // v == 0
+        jump(lEnd);
+        bind(lTrue);
+        op1(SLJIT_MOV, dst, 0, SLJIT_IMM, 1);   // v != 0
+        bind(lEnd);
+    }
+
+    // 计算栈顶真值 → dst（0/1）。
+    // 副作用：若是对象则释放引用，并清空该栈槽（所有权已消费）。
+    // 注意：dst 不得使用 T0/T1/T2（内部临时）
+    void boolTop(sljit_s32 dst) {
+        if (!c) return;
+        topAddr(T0);
+        load64(T1, T0, 0);
+        size_t lBool = newLabel(), lInt = newLabel(), lNone = newLabel(), lDone = newLabel();
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_BOOL, lBool);
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_INT, lInt);
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_NONE, lNone);
+        // FLOAT / OBJ → 交给 C 助手（同时释放对象并清空槽）
+        // 注意顺序：R1 必须先取 &槽，再写 R0（T0 == R0，写 R0 会冲掉槽地址）
+        op1(SLJIT_MOV, SLJIT_R1, 0, T0, 0);
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        callC((const void*)&lax_jit_truthy_pop, SLJIT_ARGS2(W, W, W));
+        op1(SLJIT_MOV, dst, 0, SLJIT_R0, 0);
+        jump(lDone);
+
+        bind(lBool);
+        load64(T2, T0, 8);
+        setNeZero(dst, T2);
+        clearSlot(T0);
+        jump(lDone);
+
+        bind(lInt);
+        load64(T2, T0, 8);
+        setNeZero(dst, T2);
+        clearSlot(T0);
+        jump(lDone);
+
+        bind(lNone);
+        op1(SLJIT_MOV, dst, 0, SLJIT_IMM, 0);
+        clearSlot(T0);
+        jump(lDone);
+
+        bind(lDone);
+    }
+
+    void truthyBranch(bool ifTrue, size_t target) override {
+        if (!c) return;
+        boolTop(T4);                 // 弹出并取真值
+        popSlot();
+        if (ifTrue) jumpIfImm(SLJIT_NOT_EQUAL, T4, 0, 0, target);
+        else        jumpIfImm(SLJIT_EQUAL, T4, 0, 0, target);
+    }
+
+    // ---------------------------------------------------------------- 一元运算
+    void unaryNegDispatch(size_t intL, size_t floatL, size_t helperL) override {
+        if (!c) return;
+        topAddr(T0);
+        load64(T1, T0, 0);
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_INT, intL);
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_FLOAT, floatL);
+        jump(helperL);
+    }
+    void unaryNegIntOp() override {
+        if (!c) return;
+        topAddr(T0);
+        load64(T2, T0, 8);
+        op2(SLJIT_SUB, T2, 0, SLJIT_IMM, 0, T2, 0);
+        store64(T0, 8, T2);
+    }
+    void unaryNegFloatOp() override {
+        if (!c) return;
+        topAddr(T0);
+        loadF64From(F0, T0);
+        sljit_emit_fop1(c, SLJIT_NEG_F64, F0, 0, F0, 0);
+        storeF64To(F0, T0);
+    }
+    void unaryNegHelper() override {
+        if (!c) return;
+        topAddr(T0);
+        // 先取 &槽 到 R2（R2 不覆盖 T0），再写 R0/R1
+        op1(SLJIT_MOV, SLJIT_R2, 0, T0, 0);
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        op1(SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, OP_UNARY_NEG);
+        callC((const void*)&lax_jit_unary, SLJIT_ARGS3(W, W, W, W));
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, errLabel);
+    }
+
+    // 一元 +：INT/FLOAT 原样保留，其余走助手报「不支持一元 +」
+    void unaryPosDispatch(size_t helperL) override {
+        if (!c) return;
+        topAddr(T0);
+        load64(T1, T0, 0);
+        size_t okL = newLabel();
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_INT, okL);
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_FLOAT, okL);
+        jump(helperL);
+        bind(okL);
+    }
+    void unaryPosHelper() override {
+        if (!c) return;
+        topAddr(T0);
+        op1(SLJIT_MOV, SLJIT_R2, 0, T0, 0);
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        op1(SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, OP_UNARY_POS);
+        callC((const void*)&lax_jit_unary, SLJIT_ARGS3(W, W, W, W));
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, errLabel);
+    }
+
+    void unaryNot() override {
+        if (!c) return;
+        boolTop(T4);                 // 取出真值（对象已释放，槽已清空）
+        op2(SLJIT_XOR, T4, 0, T4, 0, SLJIT_IMM, 1);
+        topAddr(T0);
+        storeImm(T0, 0, JIT_TAG_BOOL);
+        store64(T0, 8, T4);
+    }
+
+    // ---------------------------------------------------------------- 二元运算
+    enum BinKind {
+        BK_ARITH,     // ADD/SUB/MUL：整数与浮点都支持
+        BK_DIV,       // DIV：结果恒为浮点
+        BK_MOD,       // MOD：仅整数有特殊语义
+        BK_FLOORDIV,  // FLOORDIV：仅整数有特殊语义
+        BK_SHIFT,     // LSHIFT/RSHIFT：仅整数
+        BK_BIT,       // BAND/BOR/BXOR：仅整数
+        BK_POW,       // POW：交给助手
+    };
+    static BinKind kindOf(int op) {
+        switch (op) {
+            case OP_BINARY_ADD: case OP_BINARY_SUB: case OP_BINARY_MUL: return BK_ARITH;
+            case OP_BINARY_DIV: return BK_DIV;
+            case OP_BINARY_MOD: return BK_MOD;
+            case OP_BINARY_FLOORDIV: return BK_FLOORDIV;
+            case OP_BINARY_LSHIFT: case OP_BINARY_RSHIFT: return BK_SHIFT;
+            case OP_BINARY_BAND: case OP_BINARY_BOR: case OP_BINARY_BXOR: return BK_BIT;
+            default: return BK_POW;
+        }
+    }
+    static bool intPathOK(BinKind k) {
+        return k == BK_ARITH || k == BK_MOD || k == BK_FLOORDIV ||
+               k == BK_SHIFT || k == BK_BIT;
+    }
+    static bool floatPathOK(BinKind k) {
+        return k == BK_ARITH || k == BK_DIV;
+    }
+
+    // 把栈槽里的整数载荷就地转换成浮点（tag 也改成 FLOAT）
+    // which: 0 = a 槽，1 = b 槽
+    void convertSlotToFloat(int which) {
+        if (which == 0) aAddr(T0); else topAddr(T0);
+        load64(T1, T0, 8);
+        sljit_emit_fop1(c, SLJIT_CONV_F64_FROM_SW, F0, 0, T1, 0);
+        storeF64To(F0, T0);
+        storeImm(T0, 0, JIT_TAG_FLOAT);
+    }
+
+    void binaryDispatch(int op, size_t intL, size_t floatL, size_t helperL) override {
+        if (!c) return;
+        BinKind k = kindOf(op);
+        if (k == BK_POW) { jump(helperL); return; }
+
+        size_t lAInt = newLabel(), lAFloat = newLabel();
+        size_t lBothInt = newLabel(), lConvA = newLabel(), lConvB = newLabel();
+
+        aAddr(T0);
+        load64(T1, T0, 0);
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_INT, lAInt);
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_FLOAT, lAFloat);
+        jump(helperL);
+
+        bind(lAFloat);                       // a 是浮点
+        bAddr(T0);
+        load64(T2, T0, 0);
+        if (floatPathOK(k)) {
+            jumpIfImm(SLJIT_EQUAL, T2, 0, JIT_TAG_FLOAT, floatL);
+            if (k == BK_DIV)
+                jumpIfImm(SLJIT_EQUAL, T2, 0, JIT_TAG_INT, lConvB);
+        }
+        jump(helperL);
+
+        bind(lAInt);                        // a 是整数
+        bAddr(T0);
+        load64(T2, T0, 0);
+        if (intPathOK(k) || k == BK_DIV)
+            jumpIfImm(SLJIT_EQUAL, T2, 0, JIT_TAG_INT, lBothInt);
+        if (floatPathOK(k))
+            jumpIfImm(SLJIT_EQUAL, T2, 0, JIT_TAG_FLOAT, lConvA);
+        jump(helperL);
+
+        bind(lBothInt);                     // 两个都是整数
+        if (k == BK_DIV) {
+            convertSlotToFloat(0);
+            convertSlotToFloat(1);
+            jump(floatL);
+        } else {
+            jump(intL);
+        }
+
+        bind(lConvA);                       // a 整数、b 浮点
+        convertSlotToFloat(0);
+        jump(floatL);
+
+        bind(lConvB);                       // a 浮点、b 整数
+        convertSlotToFloat(1);
+        jump(floatL);
+    }
+
+    void binaryIntOp(int op, size_t helperL) override {
+        if (!c) return;
+        aAddr(T0);
+        load64(T2, T0, 8);      // a
+        bAddr(T1);
+        load64(T3, T1, 8);      // b
+        BinKind k = kindOf(op);
+
+        if (k == BK_MOD || k == BK_FLOORDIV) {
+            // 除零 → 交给助手（产生正确的错误信息）
+            jumpIfImm(SLJIT_EQUAL, T3, 0, 0, helperL);
+            // q = a / b（截断），r = a % b
+            op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
+            op1(SLJIT_MOV, SLJIT_R1, 0, T3, 0);
+            sljit_emit_op0(c, SLJIT_DIVMOD_SW);
+            // Python 语义修正：r != 0 且 (r<0) != (b<0)
+            //   MOD      → r += b
+            //   FLOORDIV → q -= 1
+            op1(SLJIT_MOV, T4, 0, SLJIT_R1, 0);   // r
+            op1(SLJIT_MOV, T5, 0, SLJIT_R0, 0);   // q
+            op2(SLJIT_ASHR, T6, 0, T4, 0, SLJIT_IMM, 63);   // r 的符号位
+            op2(SLJIT_ASHR, T1, 0, T3, 0, SLJIT_IMM, 63);   // b 的符号位
+            op2(SLJIT_XOR, T6, 0, T6, 0, T1, 0);            // 异号 → 非 0
+            size_t lEnd = newLabel();
+            jumpIfImm(SLJIT_EQUAL, T4, 0, 0, lEnd);         // r == 0
+            jumpIfImm(SLJIT_EQUAL, T6, 0, 0, lEnd);         // 同号
+            if (k == BK_MOD) op2(SLJIT_ADD, T4, 0, T4, 0, T3, 0);
+            else             op2(SLJIT_SUB, T5, 0, T5, 0, SLJIT_IMM, 1);
+            bind(lEnd);
+            // 结果
+            if (k == BK_MOD) op1(SLJIT_MOV, T2, 0, T4, 0);
+            else             op1(SLJIT_MOV, T2, 0, T5, 0);
+        } else if (k == BK_SHIFT) {
+            // 位移量必须在 [0, 62]，否则报错 → 助手。
+            // 必须用有符号比较：SLJIT_LESS/GREATER 是无符号的，负位移量会被
+            // 当成 2^64-1 而漏检（解释器要求 b >= 0）。
+            jumpIfImm(SLJIT_SIG_LESS, T3, 0, 0, helperL);
+            jumpIfImm(SLJIT_SIG_GREATER, T3, 0, 62, helperL);
+            if (op == OP_BINARY_LSHIFT) op2(SLJIT_SHL, T2, 0, T2, 0, T3, 0);
+            else                       op2(SLJIT_ASHR, T2, 0, T2, 0, T3, 0);
+        } else {
+            switch (op) {
+                case OP_BINARY_ADD: op2(SLJIT_ADD, T2, 0, T2, 0, T3, 0); break;
+                case OP_BINARY_SUB: op2(SLJIT_SUB, T2, 0, T2, 0, T3, 0); break;
+                case OP_BINARY_MUL: op2(SLJIT_MUL, T2, 0, T2, 0, T3, 0); break;
+                case OP_BINARY_BAND: op2(SLJIT_AND, T2, 0, T2, 0, T3, 0); break;
+                case OP_BINARY_BOR:  op2(SLJIT_OR,  T2, 0, T2, 0, T3, 0); break;
+                case OP_BINARY_BXOR: op2(SLJIT_XOR, T2, 0, T2, 0, T3, 0); break;
+                // 该分支对 DIV/POW 等不可达（dispatch 已改道），但 translate
+                // 会无条件生成 intL 块——这里必须回退到助手，不能置 ok=false，
+                // 否则整个函数都会编译失败。
+                default: jump(helperL); return;
+            }
+        }
+        // 结果写入 a 槽，清空 b 槽
+        aAddr(T0);
+        storeImm(T0, 0, JIT_TAG_INT);
+        store64(T0, 8, T2);
+        bAddr(T1);
+        clearSlot(T1);
+        popSlot();
+    }
+
+    void binaryFloatOp(int op, size_t helperL) override {
+        if (!c) return;
+        aAddr(T0);
+        loadF64From(F0, T0);
+        bAddr(T1);
+        loadF64From(F1, T1);
+        sljit_s32 fop = 0;
+        switch (op) {
+            case OP_BINARY_ADD: fop = SLJIT_ADD_F64; break;
+            case OP_BINARY_SUB: fop = SLJIT_SUB_F64; break;
+            case OP_BINARY_MUL: fop = SLJIT_MUL_F64; break;
+            case OP_BINARY_DIV: fop = SLJIT_DIV_F64; break;
+            // 对 MOD/FLOORDIV/SHIFT/BIT/POW 不可达，同上：回退而非失败
+            default: jump(helperL); return;
+        }
+        if (op == OP_BINARY_DIV) {
+            // 解释器的 DIV 在 y == 0（含 -0.0）时报「除零错误」；
+            // 若不检查，JIT 会算出 ±inf。位级判断：bits<<1 == 0 当且仅当 ±0.0
+            // （NaN 的指数位非零，因此不会被误判）。
+            bAddr(T1);
+            load64(T2, T1, 8);
+            op2(SLJIT_SHL, T2, 0, T2, 0, SLJIT_IMM, 1);
+            jumpIfImm(SLJIT_EQUAL, T2, 0, 0, helperL);
+        }
+        sljit_emit_fop2(c, fop, F0, 0, F0, 0, F1, 0);
+        aAddr(T0);
+        storeImm(T0, 0, JIT_TAG_FLOAT);
+        storeF64To(F0, T0);
+        bAddr(T1);
+        clearSlot(T1);
+        popSlot();
+    }
+
+    void binaryHelper(int op) override {
+        if (!c) return;
+        // lax_jit_binary(vm, op, &a, &b)：结果写入 a 槽，释放 a/b 的引用
+        // 参数寄存器 R0..R3 与 T0..T3 是同一组物理寄存器，必须先把
+        // &a/&b 暂存到 T4/T5，再写 R0/R1，否则会被 vm/op 冲掉。
+        aAddr(T4);
+        bAddr(T5);
+        op1(SLJIT_MOV, SLJIT_R2, 0, T4, 0);
+        op1(SLJIT_MOV, SLJIT_R3, 0, T5, 0);
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        op1(SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, op);
+        callC((const void*)&lax_jit_binary, SLJIT_ARGS4(W, W, W, W, W));
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, errLabel);
+        popSlot();      // 结果已在 a 槽；b 槽已由助手清空
+    }
+
+    // ---------------------------------------------------------------- 比较
+    void compareDispatch(int op, size_t intL, size_t floatL, size_t helperL) override {
+        if (!c) return;
+        bool eqOp = (op == OP_COMPARE_EQ || op == OP_COMPARE_NE);
+        size_t lAInt = newLabel(), lAFloat = newLabel();
+        size_t lMixedAB = newLabel(), lMixedBA = newLabel();
+
+        aAddr(T0);
+        load64(T1, T0, 0);
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_INT, lAInt);
+        jumpIfImm(SLJIT_EQUAL, T1, 0, JIT_TAG_FLOAT, lAFloat);
+        jump(helperL);
+
+        bind(lAFloat);
+        bAddr(T0);
+        load64(T2, T0, 0);
+        jumpIfImm(SLJIT_EQUAL, T2, 0, JIT_TAG_FLOAT, floatL);
+        jumpIfImm(SLJIT_EQUAL, T2, 0, JIT_TAG_INT, lMixedBA);
+        jump(helperL);
+
+        bind(lAInt);
+        bAddr(T0);
+        load64(T2, T0, 0);
+        jumpIfImm(SLJIT_EQUAL, T2, 0, JIT_TAG_INT, intL);
+        jumpIfImm(SLJIT_EQUAL, T2, 0, JIT_TAG_FLOAT, lMixedAB);
+        jump(helperL);
+
+        bind(lMixedAB);                    // a 整数、b 浮点
+        // 注意：不能用 return 提前退出——lMixedBA 也必须被 bind，
+        // 否则指向它的跳转在 finalize 时找不到标签，整个函数编译失败。
+        if (eqOp) jump(helperL);           // 1 == 1.0 交给助手（equalValue 的 double 数值比较）
+        else { convertSlotToFloat(0); jump(floatL); }
+
+        bind(lMixedBA);                    // a 浮点、b 整数
+        if (eqOp) jump(helperL);
+        else { convertSlotToFloat(1); jump(floatL); }
+    }
+
+    void compareIntOp(int op) override {
+        if (!c) return;
+        aAddr(T0);
+        load64(T2, T0, 8);
+        bAddr(T1);
+        load64(T3, T1, 8);
+        // EQ/NE 走解释器的 equalValue：TAG_INT 之间比较 u.i，精确整数语义。
+        if (op == OP_COMPARE_EQ || op == OP_COMPARE_NE) {
+            sljit_s32 cc = (op == OP_COMPARE_EQ) ? SLJIT_EQUAL : SLJIT_NOT_EQUAL;
+            emitBoolFromCond(cc, T2, T3, false);
+            return;
+        }
+        // 大小比较：解释器 compareOpValues 把两个 int 都转成 double 再比较
+        // （见 obj.cpp 的 `double x = a.isInt() ? (double)a.u.i : a.u.d`）。
+        // 为了与解释器逐位一致，这里同样先转 double，再用 IEEE 语义比较。
+        sljit_emit_fop1(c, SLJIT_CONV_F64_FROM_SW, F0, 0, T2, 0);
+        sljit_emit_fop1(c, SLJIT_CONV_F64_FROM_SW, F1, 0, T3, 0);
+        sljit_s32 cc = 0;
+        switch (op) {
+            case OP_COMPARE_LT: cc = SLJIT_ORDERED_LESS; break;
+            case OP_COMPARE_LE: cc = SLJIT_ORDERED_LESS_EQUAL; break;
+            case OP_COMPARE_GT: cc = SLJIT_ORDERED_GREATER; break;
+            case OP_COMPARE_GE: cc = SLJIT_ORDERED_GREATER_EQUAL; break;
+            default: jump(errLabel); return;
+        }
+        emitBoolFromCond(cc, F0, F1, true);
+    }
+
+    void compareFloatOp(int op) override {
+        if (!c) return;
+        aAddr(T0);
+        loadF64From(F0, T0);
+        bAddr(T1);
+        loadF64From(F1, T1);
+        // 解释器用的是 C 的 double 比较（IEEE）：NaN 参与时 EQ/LT/LE/GT/GE
+        // 全为 false，NE 为 true。SLJIT_F_* 在 NaN 下行为未定义，必须用
+        // ORDERED_* / UNORDERED_OR_NOT_EQUAL。
+        sljit_s32 cc = 0;
+        switch (op) {
+            case OP_COMPARE_EQ: cc = SLJIT_ORDERED_EQUAL; break;
+            case OP_COMPARE_NE: cc = SLJIT_UNORDERED_OR_NOT_EQUAL; break;
+            case OP_COMPARE_LT: cc = SLJIT_ORDERED_LESS; break;
+            case OP_COMPARE_LE: cc = SLJIT_ORDERED_LESS_EQUAL; break;
+            case OP_COMPARE_GT: cc = SLJIT_ORDERED_GREATER; break;
+            case OP_COMPARE_GE: cc = SLJIT_ORDERED_GREATER_EQUAL; break;
+            default: jump(errLabel); return;
+        }
+        emitBoolFromCond(cc, F0, F1, true);
+    }
+
+    // 条件成立 → 结果 1，否则 0；结果写入 a 槽
+    void emitBoolFromCond(sljit_s32 cc, sljit_s32 a, sljit_s32 b, bool isFloat) {
+        size_t lTrue = newLabel(), lEnd = newLabel();
+        if (isFloat)
+            addJump(sljit_emit_fcmp(c, cc, a, 0, b, 0), lTrue);
+        else
+            addJump(sljit_emit_cmp(c, cc, a, 0, b, 0), lTrue);
+        op1(SLJIT_MOV, T4, 0, SLJIT_IMM, 0);   // 条件不成立
+        jump(lEnd);
+        bind(lTrue);
+        op1(SLJIT_MOV, T4, 0, SLJIT_IMM, 1);   // 条件成立
+        bind(lEnd);
+        // 写回 a 槽
+        aAddr(T0);
+        storeImm(T0, 0, JIT_TAG_BOOL);
+        store64(T0, 8, T4);
+        bAddr(T1);
+        clearSlot(T1);
+        popSlot();
+    }
+
+    void compareHelper(int op) override {
+        if (!c) return;
+        // lax_jit_compare(vm, op, &a, &b)：结果写入 a 槽
+        aAddr(T4);
+        bAddr(T5);
+        op1(SLJIT_MOV, SLJIT_R2, 0, T4, 0);
+        op1(SLJIT_MOV, SLJIT_R3, 0, T5, 0);
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        op1(SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, op);
+        callC((const void*)&lax_jit_compare, SLJIT_ARGS4(W, W, W, W, W));
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R0, 0, 0, errLabel);
+        popSlot();
+    }
+
+    // ---------------------------------------------------------------- 生成
+    void* finalize() override {
+        if (!c) return nullptr;
+        if (!ok) { if (getenv("LAX_JIT_DUMP")) fprintf(stderr, "[sljit] finalize: ok==false\n"); return nullptr; }
+        bind(errLabel);        // 错误出口标签
+        errorExit();
+        for (auto& pj : pending) {
+            if (pj.label < slabels.size() && slabels[pj.label])
+                sljit_set_label(pj.jump, slabels[pj.label]);
+            else {
+                if (getenv("LAX_JIT_DUMP"))
+                    fprintf(stderr, "[sljit] finalize: 未绑定的标签 %zu\n", pj.label);
+                ok = false;
+            }
+        }
+        pending.clear();
+        if (!ok) return nullptr;
+        if (sljit_get_compiler_error(c) != SLJIT_SUCCESS) {
+            if (getenv("LAX_JIT_DUMP"))
+                fprintf(stderr, "[sljit] 编译失败：compiler_error=%d (%s)\n",
+                        (int)sljit_get_compiler_error(c),
+                        sljit_get_compiler_error(c) == SLJIT_ERR_ALLOC_FAILED
+                            ? "分配内存失败" : "参数/标签错误");
+            return nullptr;
+        }
+        void* code = sljit_generate_code(c, 0, nullptr);
+        if (!code) { if (getenv("LAX_JIT_DUMP")) fprintf(stderr, "[sljit] generate_code 返回空\n"); return nullptr; }
+        if (sljit_get_compiler_error(c) != SLJIT_ERR_COMPILED) return nullptr;
+        if (getenv("LAX_JIT_DUMP")) {
+            fprintf(stderr, "[sljit] 生成 %u 字节机器码 @ %p\n",
+                    (unsigned)sljit_get_generated_code_size(c), code);
+        }
+        return code;
+    }
+
+    // ---- Frame 布局偏移（运行时探测，避免硬编码 std::vector 内部布局）----
+    static size_t g_localsOff, g_stackOff, g_dataOff, g_ipOff;
+    static void initLayout();
+};
+
+// Frame 布局探测：std::vector 在 Frame 中的成员偏移，以及 vector 内部 data() 偏移
+size_t SljitAssembler::g_localsOff = 0;
+size_t SljitAssembler::g_stackOff = 0;
+size_t SljitAssembler::g_dataOff = 0;
+size_t SljitAssembler::g_ipOff = 0;
+
+void SljitAssembler::initLayout() {
+    Frame probe;
+    g_localsOff = (size_t)((char*)&probe.locals - (char*)&probe);
+    g_stackOff  = (size_t)((char*)&probe.stack  - (char*)&probe);
+    g_ipOff     = (size_t)((char*)&probe.ip     - (char*)&probe);
+    // vector 内部首指针成员（data() 指向的元素数组）的偏移：
+    // 逐个候选偏移比对哪个位置存放着 data() 指针 → 与具体标准库实现无关
+    g_dataOff = 0;
+    std::vector<Value> pv(1);
+    for (size_t o = 0; o + sizeof(void*) <= sizeof(std::vector<Value>); o += alignof(void*)) {
+        void* q = nullptr;
+        memcpy(&q, (char*)&pv + o, sizeof(void*));
+        if (q == pv.data()) { g_dataOff = o; break; }
+    }
+}
+
+// ---------------------------------------------------------------- 工厂
+Assembler* createAssembler() {
+    // 32 位目标不可用：
+    //   · Value 的整数载荷是 int64，而 32 位目标上 sljit_sw 只有 32 位，
+    //     加载/运算会被截断，语义无法与解释器一致；
+    //   · 本后端的寄存器预算（7 scratch + 6 saved = 13）超过 32 位架构的
+    //     SLJIT_NUMBER_OF_REGISTERS（x86-32 为 12、arm32 为 12），
+    //     sljit_emit_enter 会直接失败。
+    // 返回 nullptr → JIT 自动降级为纯解释器，功能完整、只是不加速。
+    if (sizeof(sljit_sw) < sizeof(int64_t)) return nullptr;
+    SljitAssembler::initLayout();
+    return new SljitAssembler();
+}
+
+// 释放 JIT 生成的代码（由 SLJIT 分配的可执行内存）
+void jitFreeCode(void* p) {
+    if (p) sljit_free_code(p, nullptr);
+}
+
+} // namespace lax
