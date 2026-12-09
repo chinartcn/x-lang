@@ -22,6 +22,30 @@ static Value argAt(CallArgs& a, int i, const char* name) {
     return a.get(name, i, Value());
 }
 
+// exec/eval 的 globals 参数：接受 ModuleObj 或 dict（Python 风格命名空间）
+static ModuleObj* globalsFromValue(const Value& v) {
+    if (!v.isObj()) return nullptr;
+    if (v.u.obj->type == ObjType::Module) return v.as<ModuleObj>();
+    if (v.u.obj->type == ObjType::Dict) {
+        auto* m = new ModuleObj("<globals>");
+        auto* d = v.as<DictObj>();
+        for (auto& [k, val] : d->entries)
+            if (k.isObj() && k.u.obj->type == ObjType::Str)
+                m->attrs[strValue(k)] = val;
+        return m;
+    }
+    return nullptr;
+}
+
+// 把执行后的全局写回 dict，使 exec(code, d) 定义的变量能持久化
+static void syncGlobalsToValue(ModuleObj* m, const Value& v) {
+    if (!m || !v.isObj() || v.u.obj->type != ObjType::Dict) return;
+    auto* d = v.as<DictObj>();
+    std::lock_guard<std::mutex> lk(m->mu);
+    for (auto& [k, val] : m->attrs)
+        d->set(Value(new StrObj(k)), val);
+}
+
 static double toD(const Value& v) {
     if (v.isInt()) return (double)v.u.i;
     if (v.isFloat()) return v.u.d;
@@ -547,20 +571,26 @@ void registerBuiltins(VM& vm) {
     });
     vm.registerBuiltin("exec", [](VM& vm2, CallArgs& a) -> Value {
         Value codeV = argAt(a, 0, "code");
-        ModuleObj* globals = nullptr;
-        if (a.pos.size() >= 2 && a.pos[1].isObj() &&
-            a.pos[1].u.obj->type == ObjType::Module)
-            globals = a.pos[1].as<ModuleObj>();
-        return vm2.doExec(codeV, globals);
+        Value gv = a.pos.size() >= 2 ? a.pos[1] : Value();
+        ModuleObj* globals = globalsFromValue(gv);
+        Value r = vm2.doExec(codeV, globals);
+        syncGlobalsToValue(globals, gv);   // dict 作为 globals 时写回
+        return r;
     });
     vm.registerBuiltin("eval", [](VM& vm2, CallArgs& a) -> Value {
         Value codeV = argAt(a, 0, "source");
+        Value gv = a.pos.size() >= 2 ? a.pos[1] : Value();
         if (codeV.isObj() && codeV.u.obj->type == ObjType::Str) {
             std::string src = strValue(codeV);
-            std::string filename = a.pos.size() >= 2 ? strValue(a.pos[1]) : "<string>";
-            codeV = vm2.doCompile("return (" + src + ")", filename, "eval");
+            // 兼容旧行为：字符串第二参数当 filename；对象参数当 globals
+            std::string filename = (gv.isObj() && gv.u.obj->type == ObjType::Str)
+                                       ? strValue(gv) : "<string>";
+            codeV = vm2.doCompile(src, filename, "eval");  // mode 由 doCompile 处理
         }
-        return vm2.doExec(codeV, nullptr);
+        ModuleObj* globals = globalsFromValue(gv);
+        Value r = vm2.doExec(codeV, globals);
+        syncGlobalsToValue(globals, gv);
+        return r;
     });
 
     // sleep1ms（select 无 default 时轮询让步）

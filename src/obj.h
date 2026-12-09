@@ -119,6 +119,8 @@ struct FuncObj : Obj {
     std::vector<Value> defaults;           // 默认值（尾部对齐）
     std::vector<Value> cells;              // 闭包 cell（Value 包装 CellObj）
     ModuleObj* module = nullptr;           // 定义所在模块
+    const struct IRProgram* ownerProg = nullptr;  // 定义所在 IRProgram（跨 exec 调用需切换上下文）
+    std::shared_ptr<const struct IRProgram> ownerProgRef;  // 持有程序，避免动态编译程序被释放
     // 反射元数据
     std::vector<std::string> paramNames;
     std::vector<std::string> paramAnnos;

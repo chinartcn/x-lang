@@ -5,6 +5,19 @@
 
 namespace lax {
 
+// 调用期间临时切换 VM 的 program 上下文，退出作用域自动恢复。
+// exec/eval 会动态编译新程序，而被调用的函数可能定义在另一个 IRProgram 中；
+// 此时 execute/bindArgs 必须使用函数所属程序的常量池与名字池。
+struct ProgScope {
+    const IRProgram*& ref;
+    const IRProgram* saved;
+    explicit ProgScope(const IRProgram*& r, const IRProgram* target)
+        : ref(r), saved(r) { if (target) ref = target; }
+    ~ProgScope() { ref = saved; }
+    ProgScope(const ProgScope&) = delete;
+    ProgScope& operator=(const ProgScope&) = delete;
+};
+
 // builtins.cpp 提供
 void registerBuiltins(VM& vm);
 ModuleObj* createBuiltinModule(VM& vm, const std::string& name);
@@ -350,6 +363,8 @@ Value VM::execute(Frame& frame) {
 
                     auto* f = new FuncObj();
                     f->fn = &prog->funcs[fidx];
+                    f->ownerProg = prog;   // 记录所属程序，供跨程序调用切换上下文
+                    f->ownerProgRef = frame.progRef;  // 持有程序，避免动态程序被释放
                     f->name = f->fn->name;
                     f->module = frame.module;
                     // 默认值（栈上，最后一个在顶）
@@ -1138,6 +1153,7 @@ static void checkGenericConstraints(VM& vm, const IRFunc& irf, CallArgs& args) {
 
 Value VM::callFunction(FuncObj* fn, CallArgs& args) {
     if (!fn->fn) throw RuntimeError("无效的函数对象");
+    ProgScope progScope(prog, fn->ownerProg);  // 跨程序调用时切换常量/名字池
     const IRFunc& irf = *fn->fn;
     checkGenericConstraints(*this, irf, args);
     if (irf.flags & FF_GENERATOR) {
@@ -1266,6 +1282,7 @@ const std::vector<std::string>& VM::names() const { return prog->names; }
 // ---------------------------------------------------------------- 生成器
 Value VM::generatorNext(GeneratorObj* g) {
     if (g->done) throw RuntimeError("StopIteration");
+    ProgScope progScope(prog, g->fn ? g->fn->ownerProg : nullptr);
     const IRFunc& irf = *g->fn->fn;
     Frame frame;
     frame.fn = &irf;
@@ -1350,7 +1367,9 @@ void VM::setGlobal(const std::string& name, const Value& v, Frame* frame) {
 Value VM::doCompile(const std::string& src, const std::string& filename,
                     const std::string& mode) {
     Compiler c;
-    auto progPtr = std::make_shared<IRProgram>(c.compileSource(src, filename));
+    // eval 模式：表达式须变成 return，doExec 才能拿到求值结果
+    std::string actualSrc = (mode == "eval") ? "return (" + src + ")" : src;
+    auto progPtr = std::make_shared<IRProgram>(c.compileSource(actualSrc, filename));
     auto* code = new CodeObj();
     code->prog = progPtr;
     code->funcIdx = progPtr->main_func;
@@ -1373,6 +1392,7 @@ Value VM::doExec(const Value& codeV, ModuleObj* globals) {
     try {
         Frame frame;
         frame.fn = &prog->funcs[code->funcIdx];
+        frame.progRef = code->prog;   // 保持动态程序存活
         frame.module = mod;
         frame.locals.resize(frame.fn->n_locals);
         for (size_t i = 0; i < frame.fn->n_cells; i++)

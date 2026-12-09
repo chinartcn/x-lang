@@ -17,6 +17,7 @@ struct Frame {
     std::vector<Value> stack;
     size_t ip = 0;
     ModuleObj* module = nullptr;
+    std::shared_ptr<const IRProgram> progRef;  // 保持动态编译程序存活（跨 exec 调用）
     Frame* prev = nullptr;
     GeneratorObj* gen = nullptr;  // 非空：属于该生成器（YIELD 时保存状态）
     std::vector<std::pair<Value, CallArgs>> defers;   // defer 列表（LIFO）
