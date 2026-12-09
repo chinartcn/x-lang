@@ -51,7 +51,7 @@ LAX_JIT_TRACE=1 ./build/lax run tests/full_test.x
 | `src/obj.{h,cpp}` | 对象结构、引用计数、内建类型方法、运算与索引 |
 | `src/vm.{h,cpp}` | `Frame`、`execute()` 主循环、调用、生成器、模块 |
 | `src/jit.{h,cpp}` | `JitEngine`、支持性检查、慢速路径辅助函数 |
-| `src/jit_backends*.cpp` | 各架构 `Assembler` 实现 |
+| `src/jit_sljit.cpp` | 唯一 JIT 后端：基于 SLJIT 的 `Assembler` 实现（全架构） |
 | `src/builtins.cpp` | 内置函数与内置模块注册 |
 | `src/ext_api.cpp`、`abi.h` | 扩展 ABI |
 | `src/main.cpp` | CLI 与打包逻辑 |
@@ -95,7 +95,7 @@ LAX_JIT_TRACE=1 ./build/lax run tests/full_test.x
 ## 7. 扩展与平台适配
 
 - 扩展 ABI 见 [扩展 ABI 文档](api/EXTENSION.md)；示例见 `extensions/demo.cpp`。
-- 新增 JIT 平台需要实现 `Assembler` 抽象接口（见 `jit.h`），并在 `jit_backends.cpp` 的 `createAssembler()` 中加入条件编译分支。
+- 新增 JIT 平台优先在 SLJIT 上游确认支持；本仓库只需在 `src/jit_sljit.cpp` 的 `createAssembler()` 中处理特殊配置（如 32 位目标因寄存器预算不足禁用 JIT）。不要把 `Assembler` 拆回多份手写汇编后端。
 - 交叉编译时，`main.cpp` 的 `compileExtension()` 会按目标平台选择 `aarch64-linux-gnu-g++` 等编译器。
 
 ## 8. 文档规范

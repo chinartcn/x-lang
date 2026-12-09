@@ -29,7 +29,7 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
                                                                ▼
                                                       ┌────────────────────┐
                                                       │ JitEngine → 本地代码│
-                                                      │ （四平台汇编后端）  │
+                                                      │ （SLJIT 单后端，四架构）  │
                                                       └────────────────────┘
 ```
 
@@ -101,16 +101,24 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 
 ### 4.3 JIT
 
-`JitEngine` 采用调用计数触发：
+JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 `SljitAssembler` 实现覆盖 x86-64 / x86-32 / arm64 / arm32，不再有平台专属的手写汇编后端。
 
-- `recordCall(fn)` 统计调用次数，达到 `THRESHOLD = 8` 后尝试编译；
-- `jitSupports(fn)` 检查函数字节码是否落在可编译子集；
-- `compileWithConsts()` 由平台 `Assembler` 生成机器码，`allocExec()` 用 `mmap(PROT_READ|WRITE|EXEC)` 分配可执行内存；
-- 生成的 `JitFn` 签名为 `int (*)(VM*, Frame*, Value*)`，返回 0 正常、1 错误、2 不支持（回退解释执行）；
-- 整数/浮点标量运算走内联快速路径，其余通过 `lax_jit_binary` / `lax_jit_compare` 等 `extern "C"` 辅助函数走慢速路径；
-- 生成器函数、goroutine 内、平台不支持时禁用 JIT，保证正确性优先。
+触发与缓存：
 
-四平台后端：`jit_backends.cpp`（x86-64）、`jit_backends2.cpp`（x86-32 / arm64 / arm32），通过 `createAssembler()` 按编译目标平台选择。
+- `recordCall(fn)` 统计调用次数；**含向后跳转（循环）的函数首次调用即编译**，其余达到可配置阈值（默认 8，`--jit-threshold N` 可调）后编译；
+- `jitSupports(fn)` 检查函数字节码是否落在可编译子集（含 `OP_CALL`/`OP_CALL_METHOD`/`OP_LOAD_GLOBAL`/`OP_STORE_GLOBAL`；不含 `CALL_EXPAND`、对象操作等）；
+- 热路径通过 `resolve()` 的 `thread_local` 无锁缓存命中，未编译函数不碰互斥锁；
+- `compileWithConsts()` 由 `SljitAssembler` 生成机器码，`sljit_generate_code()` 分配可执行内存，`JitEngine` 析构时统一释放；
+- 生成的 `JitFn` 签名为 `int (*)(VM*, Frame*, Value*)`，返回 0 正常、1 错误、2 回退解释执行。
+
+代码生成：
+
+- 整数/浮点标量运算、比较走 SLJIT 内联快速路径（有符号比较用 `SLJIT_SIG_*`，浮点比较用 `SLJIT_ORDERED_*` 保证 NaN 语义与解释器一致）；
+- 其余类型/对象操作通过 `lax_jit_binary` / `lax_jit_compare` 等 `extern "C"` 助手走慢速路径；
+- 出错时通过 `frame->ip` 查行表生成与解释器一致的回溯；
+- 32 位目标因寄存器预算不足自动禁用 JIT（回退纯解释器）；goroutine 内、生成器函数同样禁用，保证正确性优先。
+
+语义一致性由 `make test` 的「JIT 三模式一致性」保证：同一脚本在强制 JIT（`--jit-threshold 1`）、默认、禁用 JIT 下输出必须逐字节相同。审计细节见 [JIT-AUDIT.md](Achieve/JIT-AUDIT.md)。
 
 ## 5. 并发模型
 
@@ -163,7 +171,7 @@ common.h ──▶ lexer.h ──▶ parser.h ──▶ ast.h
                         │        ├──▶ compiler.h（AST → IR）
                         │        │
                         ▼        ▼
-                     vm.h ──▶ jit.h ──▶ jit_backends*.cpp
+                     vm.h ──▶ jit.h ──▶ jit_sljit.cpp ──▶ sljit/
                         │
                         ├──▶ builtins.cpp
                         ├──▶ ext_api.cpp
@@ -175,5 +183,5 @@ common.h ──▶ lexer.h ──▶ parser.h ──▶ ast.h
 - `ir.h`：字节码与程序结构
 - `lexer/parser/ast`：前端
 - `compiler`：中端
-- `vm/jit/jit_backends`：后端
+- `vm/jit/jit_sljit.cpp`：SLJIT 单后端（third_party/sljit/）
 - `builtins/ext_api/main`：外围设施

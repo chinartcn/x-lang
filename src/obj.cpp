@@ -2611,11 +2611,14 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
                   out = Value(r); return true; }
             case OP_BINARY_POW:
                 if (bothInt && b.u.i >= 0 && b.u.i < 62) {
-                    int64_t r = 1, base = a.u.i;
+                    __int128 r = 1, base = (__int128)a.u.i;
                     int64_t k = b.u.i;
                     while (k) { if (k & 1) r *= base; base *= base; k >>= 1; }
-                    out = Value(r);
-                    return true;
+                    // 中间结果若超出 int64，退化为浮点，与常量折叠一致。
+                    if (r >= (__int128)INT64_MIN && r <= (__int128)INT64_MAX) {
+                        out = Value((int64_t)r);
+                        return true;
+                    }
                 }
                 out = Value(pow(x, y)); return true;
             case OP_BINARY_LSHIFT:

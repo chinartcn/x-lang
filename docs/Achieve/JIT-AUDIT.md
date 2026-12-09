@@ -94,3 +94,13 @@ struct Value { uint64_t tag; union { bool b; int64_t i; double d; Obj* obj; } u;
 - `make test` 的「JIT 一致性」目标：`lax run tests/regression.x` 与 `lax run --no-jit tests/regression.x` 输出必须完全一致。
 - 历史 bug 不得回归：`None` 常量、`%` / `//`、一元负号。
 - 新增覆盖：负数比较、NaN 比较、布尔常量 tag、除零、负位移量、字符串 `+`。
+
+## 4. ASAN / UBSan 验证（2026-12-08）
+
+- ASAN（`detect_leaks=1`）：JIT 与 `--no-jit` 均报 **15238 bytes / 141 allocations** 的泄漏，
+  数量完全一致 → 属于编译器/Module 生命周期的既有问题，与 JIT 无关。
+- ASAN（`detect_leaks=0`）：无任何 heap-buffer-overflow / use-after-free / SEGV。
+- UBSan：发现 `src/compiler.cpp:121` 常量折叠 `base *= base` 有符号溢出。
+  根因：解释器 `numericOp` 的 POW 限定 `0 <= k < 62`，而 `foldBinOp` 只检查 `nb >= 0`，
+  导致编译期折叠与运行期语义不一致且触发 UB。修复：折叠侧补齐 `< 62` 上界，
+  并用 `__int128` 做中间乘积，超出 int64 则回退 `pow(double,double)`。

@@ -116,10 +116,17 @@ static bool foldBinOp(int64_t op, const FieldValue& a, const FieldValue& b, Fiel
             { double r = fmod(da, db);
               if (r != 0 && ((r < 0) != (db < 0))) r += db;
               out = r; return true; }
-        case Pow: if (bothInt && nb >= 0) {
-                int64_t r = 1, base = na;
-                for (int64_t k = nb; k; k >>= 1) { if (k & 1) r *= base; base *= base; }
-                out = r; return true;
+        case Pow: if (bothInt && nb >= 0 && nb < 62) {
+                // 与运行时 numericOp 的 POW 语义保持一致（指数必须 < 62），
+                // 且用 __int128 做中间乘积，避免 base*=base 在 int64 上溢出。
+                __int128 r = 1, base = (__int128)na;
+                for (int64_t k = nb; k; k >>= 1) {
+                    if (k & 1) r *= base;
+                    base *= base;
+                }
+                if (r >= (__int128)INT64_MIN && r <= (__int128)INT64_MAX) {
+                    out = (int64_t)r; return true;
+                }
               }
               out = pow(da, db); return true;
         case LShift: if (bothInt && nb >= 0 && nb < 63) { out = na << nb; return true; } return false;

@@ -1,8 +1,8 @@
 # x-lang
 
-**x-lang** 是一门 Python 风格、图灵完备的脚本语言。本项目（`lax`）是它的完整实现：一个用 C++17 编写的编译器与运行时，包含词法分析、语法分析、AST、字节码编译器、寄存器/栈式混合 IR、虚拟机、四平台 JIT、标准库、C/C++ 扩展 ABI，以及将脚本打包为独立可执行文件的能力。
+**x-lang** 是一门 Python 风格、图灵完备的脚本语言。本项目（`lax`）是它的完整实现：一个用 C++17 编写的编译器与运行时，包含词法分析、语法分析、AST、字节码编译器、寄存器/栈式混合 IR、虚拟机、基于 SLJIT 的四平台 JIT、标准库、C/C++ 扩展 ABI，以及将脚本打包为独立可执行文件的能力。
 
-整个运行时不依赖第三方库，仅使用 C++ 标准库与 POSIX 接口（`dlopen`、`mmap`），编译产物为单个可执行文件 `build/lax`。
+运行时唯一第三方依赖是内嵌的 SLJIT（BSD-2-Clause，`third_party/sljit/`），用于 JIT 代码生成；其余仅用 C++ 标准库与 POSIX 接口（`dlopen`、`mmap`），编译产物为单个可执行文件 `build/lax`。
 
 ## 特性速览
 
@@ -10,7 +10,7 @@
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
 - **标准库**：约 50 个内置函数与类型，10 个内置模块（`os`、`sys`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`）。
-- **执行引擎**：栈式 VM + 热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构。
+- **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译。
 - **工程能力**：IR 可序列化为二进制，`lax build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌。
 
 完整清单见 [特性总览](docs/FEATURES.md)。
@@ -22,18 +22,18 @@
 make
 
 # 查看版本与帮助
-./build/lax version
-./build/lax help
+./build/native/lax version
+./build/native/lax help
 
 # 运行脚本
 
 
 # 查看 AST（JSON）或 IR 反汇编
-./build/lax ast tests/smoke.x
-./build/lax ast tests/smoke.x --disasm
+./build/native/lax ast tests/smoke.x
+./build/native/lax ast tests/smoke.x --disasm
 
 # 打包为独立可执行文件
-./build/lax build /tmp/hello.x -o /tmp/hello
+./build/native/lax build /tmp/hello.x -o /tmp/hello
 /tmp/hello
 ```
 
@@ -52,8 +52,8 @@ print(fib(10))   # 输出 55
 
 
 ```bash
-./build/lax run hello.x          # 解释执行（含 JIT）
-./build/lax build hello.x -o hello
+./build/native/lax run hello.x          # 解释执行（含 JIT）
+./build/native/lax build hello.x -o hello
 ./hello                          # 独立运行，无需 lax
 ```
 
@@ -66,13 +66,13 @@ print(fib(10))   # 输出 55
 | `lax build <file.x> [-o out] [--ext e.cpp]` | 打包为独立可执行文件           |
 | `lax version`                               | 版本与平台信息              |
 
-`run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。详细接口见 [CLI 文档](docs/api/CLI.md)。
+`run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--jit-threshold N`（热点阈值，1 表示首调即编译，用于测试）、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。详细接口见 [CLI 文档](docs/api/CLI.md)。
 
 ## 项目结构
 
 ```
 x-lang/
-├── Makefile               # 构建脚本：src/*.cpp → build/*.o → build/lax
+├── Makefile               # 构建脚本：src/*.cpp → build/<target>/ → lax；含交叉编译目标
 ├── src/
 │   ├── common.h           # 基础定义、错误类型、工具函数
 │   ├── lexer.{h,cpp}      # 词法分析
@@ -83,13 +83,14 @@ x-lang/
 │   ├── value.h            # 运行时值表示（tagged union）
 │   ├── obj.{h,cpp}        # 对象模型、内建类型方法
 │   ├── vm.{h,cpp}         # 虚拟机主循环、调用、模块、生成器
-│   ├── jit.{h,cpp}        # JIT 引擎框架、慢速路径辅助函数
-│   ├── jit_backends.cpp   # x86-64 汇编后端
-│   ├── jit_backends2.cpp  # x86-32 / arm64 / arm32 汇编后端
+│   ├── jit.{h,cpp}        # JIT 引擎框架、SLJIT 翻译层、慢速路径助手
+│   ├── jit_sljit.cpp      # 唯一后端：SLJIT Assembler 实现（全平台）
 │   ├── builtins.cpp       # 内置函数与内置模块
 │   ├── ext_api.cpp        # 扩展 ABI（C 接口 + dlopen）
 │   ├── abi.h              # 对外暴露的扩展头文件
 │   └── main.cpp           # CLI 入口与打包逻辑
+├── third_party/sljit/     # vendored SLJIT（BSD-2-Clause，四架构 JIT 后端）
+├── crosstool/             # crosstool-NG 交叉工具链构建脚本与说明
 ├── tests/                 # .x 测试脚本与 C++ 单元测试
 ├── extensions/demo.cpp    # C++ 扩展示例（mathx 模块）
 ├── docs/                  # 文档中心
@@ -98,7 +99,7 @@ x-lang/
 │   ├── CONTRIBUTING.md    # 贡献者文档
 │   ├── api/               # API 接口文档（只描述接口与用法）
 │   └── Achieve/           # API 实现文档（具体设计与实现）
-└── build/                 # 编译产物（lax、.o、.d）
+└── build/                 # 编译产物，按 target 分目录（native / arm / arm64 / x86-32）
 ```
 
 ## 文档
@@ -115,22 +116,41 @@ x-lang/
 ## 测试
 
 ```bash
-make test        # 完整测试：单元测试 + 功能测试 + JIT/解释器一致性
+make test        # 完整测试：单元测试 + 功能测试 + JIT/解释器三模式一致性
 make test-unit   # 仅 C++ 单元测试
 make test-san    # TSAN 线程安全检测（需重新编译）
+make arm / arm64 / x86-32   # 交叉编译（见下方"交叉编译"）
+make crosstool   # 用 crosstool-NG 构建交叉工具链（见 crosstool/README.md）
 ```
 
 单独运行某个 `.x` 脚本：
 
 ```bash
-./build/lax run tests/new_features.x      # 新特性
-./build/lax run tests/advanced_features.x # 高级特性
-./build/lax run tests/full_test.x         # 综合测试
-./build/lax run tests/regression.x        # 可靠性回归（并发/类型/JIT）
-./build/lax run tests/smoke.x             # 全语法冒烟测试（解析用，含未定义名）
+./build/native/lax run tests/new_features.x      # 新特性
+./build/native/lax run tests/advanced_features.x # 高级特性
+./build/native/lax run tests/full_test.x         # 综合测试
+./build/native/lax run tests/regression.x        # 可靠性回归（并发/类型/JIT）
+./build/native/lax run tests/smoke.x             # 全语法冒烟测试（解析用，含未定义名）
 ```
 
 `tests/smoke.x` 用于覆盖语法解析，其中故意保留了未定义标识符，不适合作为运行时通过性测试。
+
+## 交叉编译
+
+项目使用内嵌的 [SLJIT](https://github.com/zherczeg/sljit) 作为唯一 JIT 后端，一套代码覆盖 x86-64 / x86-32 / arm64 / arm32。native 之外可通过 Makefile 目标切换：
+
+```bash
+make arm        # 输出 build/arm/lax       （arm-linux-gnueabihf-g++）
+make arm64      # 输出 build/arm64/lax     （aarch64-linux-gnu-g++）
+make x86-32     # 输出 build/x86-32/lax    （i686-linux-gnu-g++）
+make crosstool  # 用 crosstool-NG 构建上述工具链（默认镜像源）
+```
+
+交叉工具链可用系统包直接安装，也可由 `make crosstool` 通过 crosstool-NG 构建。详见 [crosstool/README.md](crosstool/README.md)。在 32 位目标上 JIT 自动禁用（寄存器预算不足），回退纯解释器以保证正确性。Windows 平台暂不支持。
+
+## 许可
+
+本项目使用 [MIT License](LICENSE)；内嵌的 SLJIT 使用 BSD-2-Clause（见 `third_party/sljit/LICENSE`）。
 
 ## 并发速览
 
