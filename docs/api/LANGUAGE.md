@@ -84,7 +84,7 @@ obj = Object { name: "test", nested: [1, 2] }
 | `dict` | 字典（保序） | `{"a": 1}` |
 | `range` | 整数序列 | `range(5)`、`range(1, 10, 2)` |
 
-用 `type(x)` 获取类型对象，`isinstance(x, T)` 判断类型。
+用 `type(x)` 获取类型名（返回 `"<class 'int'>"` 形式的字符串），`typeof(x)` 返回短名（`"int"`），`isinstance(x, T)` 判断类型。
 
 ## 3. 运算符与优先级
 
@@ -101,7 +101,7 @@ obj = Object { name: "test", nested: [1, 2] }
 | 位与 | `&` |
 | 位异或 | `^` |
 | 位或 | `\|` |
-| 比较 | `==` `!=` `<` `<=` `>` `>=` `is` `is not` `in` `not in` |
+| 比较 | `==` `!=` `<` `<=` `>` `>=` `is` `is not` `in` `not in`（支持链式比较 `0 <= x < 10`，中间值只求值一次） |
 | 布尔与 | `and` |
 | 布尔或 | `or` |
 | 条件/λ | `x if cond else y`、`lambda ...: ...` |
@@ -170,7 +170,13 @@ match value:
         print(other)
 ```
 
-支持值模式、单例模式、序列模式、映射模式、类模式、`as` 绑定、`|` 或模式、通配符 `_`。
+支持值模式、单例模式、序列模式（同时匹配 list 与 tuple）、映射模式、类模式、`as` 绑定、`|` 或模式、通配符 `_`。
+
+**类模式**：`case Point(x=0, y=yy)` 按属性名匹配（先 `isinstance` 检查，再取属性比对）；
+`case Point(x, y)` 中的 `x` / `y` 同样是属性名，匹配成功后把属性值绑定到同名变量。
+字面量位置参数（`case Point(1, 2)`）暂不支持。
+
+**`as` 绑定**：`case [a, b] as pair:` 先按内部模式匹配，再把被匹配对象整体绑定到 `pair`。
 
 ### 4.4 switch
 
@@ -222,6 +228,10 @@ greet(name="Bob", n=2)
 def f(*args, **kwargs):   # 可变位置/关键字参数
     ...
 ```
+
+- `*args` 收集多余位置参数，打包为**元组**（没有多余实参时是空元组）；
+- `**kwargs` 收集未被形参命中的关键字参数，装进**字典**；
+- 两者都只能出现在参数列表末尾，且不支持仅关键字参数（`def f(a, *, k=1)`）。
 
 ### 5.2 lambda 与闭包
 
@@ -347,7 +357,7 @@ b = obj instanceof MyClass       # 类型判断
 u = typeof 42                    # 类型查询 → "int"
 n = value!                       # 非空断言
 
-type MyInt = int                 # 类型别名
+type MyInt = int                 # 类型别名（编译期展开，不产生运行时名字）
 constexpr LIMIT = 10 * 10        # 编译期常量
 
 concept Numeric:
@@ -372,7 +382,7 @@ from os import getcwd, listdir
 print(os.getcwd(), argv, m.sqrt(4))
 ```
 
-- 内置模块：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`
+- 内置模块（28 个）：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`
 - 文件模块：`import mymodule` 会在当前目录（及编译搜索目录）查找 `mymodule.x`
 
 ## 9. 并发
@@ -402,8 +412,8 @@ class Counter:
 ch = make(chan int, 4)         # 缓冲大小为 4 的通道
 ch <- 10                       # 发送
 v = <-ch                       # 接收
-ch.try_send(20)                # 非阻塞发送
-ok, val = ch.try_recv()        # 非阻塞接收（示意）
+ch.try_send(20)                # 非阻塞发送，成功返回 True
+val = ch.try_recv()             # 非阻塞接收：空通道返回 False
 
 def cleanup():
     print("bye")
@@ -426,3 +436,6 @@ def run():
 ```
 
 错误信息含文件名、行号与列号。
+
+x-lang 目前**没有** `try` / `except` / `raise` 语法（见 [特性总览](../FEATURES.md) 的"已知限制"）；
+需要在脚本内做"尽力而为"的调用时，可用 `compile` + `exec` 单独执行代码片段。

@@ -22,6 +22,7 @@
 | 算术 | `+` `-` `*` `/` `//` `%` `**` |
 | 位运算 | `<<` `>>` `&` `\|` `^` `~` |
 | 比较 | `==` `!=` `<` `<=` `>` `>=` `is` `is not` `in` `not in` |
+| 链式比较 | `0 <= x < 10`（Python 语义：逐段短路，中间值只求值一次） |
 | 布尔 | `and` `or` `not` |
 | 增强赋值 | `+=` `-=` `*=` `/=` `//=` `%=` `**=` `<<=` `>>=` `&=` `\|=` `^=` |
 | 下标/切片 | `a[i]`、`a[1:]`、`a[::2]`、`a[1:5:2]` |
@@ -31,7 +32,7 @@
 - 标量：`int`（64 位）、`float`（double）、`bool`、`None`
 - 容器：`str`、`list`、`tuple`、`set`、`dict`（保序）、`range`
 - 对象字面量：`Object { name: "test", nested: [1, 2] }`
-- 切片对象：由 `low:high:step` 构造，作为下标传给容器
+- 切片表达式：`a[lower:upper:step]`（三段均可省略，支持负步长，如 `a[::-1]`）
 
 ## 2. 控制流
 
@@ -47,7 +48,7 @@
 
 ## 3. 函数与作用域
 
-- `def` 定义函数，支持默认参数、关键字参数、`*args`、类型注解、返回注解
+- `def` 定义函数，支持默认参数、关键字参数、`*args`（打包为元组）、`**kwargs`（收集为字典）、类型注解、返回注解
 - `lambda` 匿名函数
 - 闭包：内层函数捕获外层变量，由编译器 `cell` / `free` 机制实现
 - `global` / `nonlocal` 声明
@@ -55,6 +56,7 @@
 - 装饰器：`@decorator`、`@decorator2(arg=1)`
 - 文档字符串：函数/类首条字符串表达式作为 `doc` 元数据
 - 推导式：`[x*x for x in range(5)]`、`{k: k*2 for k in keys}`、`{x for x in xs if ...}`
+- 条件表达式：`a if cond else b`（等价于 Python 三元表达式）
 
 ## 4. 面向对象
 
@@ -73,10 +75,10 @@
 | 泛型 | `def identity<T>(value: T) -> T:` |
 | 类型转换 | `s = n as string` |
 | 运行时检查 | `n satisfies int`、`obj instanceof Class` |
-| 类型查询 | `typeof n` |
+| 类型查询 | `typeof n` → `"int"` / `"float"` / `"str"` / `"bool"` / `"NoneType"` / `"list"` / `"tuple"` / `"dict"` / `"set"` |
 | 非空断言 | `u = n!` |
 | 联合/可选类型 | `z: int \| string = 1`、`T?` |
-| 类型别名 | `type MyInt = int` |
+| 类型别名 | `type MyInt = int`（**编译期展开**：可用于注解，不是运行时名字） |
 | 高级类型 | `keyof`、`infer`、条件类型、映射类型、类型模板（AST/反射层） |
 | 概念约束 | `concept Numeric:` + `def f<T: Numeric>(x: T)` |
 | 常量 | `constexpr LIMIT = 10 * 10`、`constexpr def ...` |
@@ -95,7 +97,7 @@
 | 同步原语 | `Lock()` 提供 `acquire()` / `release()` / `try_acquire()`，保护 goroutine 间共享可变状态 |
 | 通道 | `ch = make(chan int, 4)`、`ch <- v`、`<-ch` |
 | 非阻塞收发 | `ch.try_send(v)`、`ch.try_recv()` |
-| 多路选择 | `select` + `case ch <- v:` / `case v <- ch:` |
+| 多路选择 | `select` + `case ch <- v:`（发送）/ `case v := <-ch:`（接收并绑定）/ `case <-ch:`（接收不绑定）/ `default:` |
 | 延迟执行 | `defer f()` — 函数返回前按 LIFO 执行 |
 
 **线程安全**：对象引用计数为原子操作；全局命名空间 `ModuleObj.attrs` 加锁保护；JIT 引擎状态加锁；goroutine 标志为 `thread_local`。共享可变对象由使用者通过 `Lock` 显式同步。
@@ -103,8 +105,8 @@
 ## 7. 模块与 I/O
 
 - `import os`、`from sys import argv`、`import urllib.parse`
-- **24 个内置模块**（满血版，见 [标准库](api/STDLIB.md)）：
-  - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`
+- **28 个内置模块**（满血版，见 [标准库](api/STDLIB.md)）：
+  - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`（共 28 个：基础 10 + 编码/哈希 5 + 数据结构 6 + 函数式与文本 7）
   - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib.parse`
   - 数据结构与算法：`struct`、`csv`、`pathlib`、`collections`、`heapq`、`bisect`
   - 函数式与文本：`itertools`、`functools`、`statistics`、`string`、`textwrap`、`datetime`、`shutil`
@@ -116,9 +118,9 @@
 - 类型转换：`int`、`float`、`str`、`bool`、`list`、`tuple`、`set`、`dict`、`range`、`object`
 - 数学：`abs`、`round`、`pow`、`min`、`max`、`sum`
 - 序列：`sorted`、`reversed`、`enumerate`、`zip`、`map`、`filter`、`iter`、`next`、`all`、`any`
-- 反射：`type`、`isinstance`、`issubclass`、`hasattr`、`getattr`、`setattr`、`delattr`、`dir`、`callable`、`len`、`hash`、`repr`、`id`
+- 反射：`type`（返回 `"<class 'int'>"` 形式的类型名）、`isinstance`、`issubclass`、`hasattr`、`getattr`、`setattr`、`delattr`、`dir`、`callable`、`len`、`hash`、`repr`、`id`
 - 字符串：`chr`、`ord`、`hex`、`oct`、`bin`、`format`
-- 元编程：`compile`、`exec`、`eval`、`locals`、`globals`、`ast.parse/dump/walk`、`tokenize.tokenize`
+- 元编程：`compile`、`exec`、`eval`、`locals`（当前帧局部变量快照字典）、`globals`（当前模块全局命名空间快照字典）、`ast.parse/dump/walk`、`tokenize.tokenize`
 - 其他：`open`、`input`、`make`、`sleep1ms`
 
 完整签名见 [内置函数](api/BUILTINS.md)、[标准库](api/STDLIB.md)、[内建类型方法](api/TYPES.md)。
@@ -137,3 +139,16 @@
 | 调试 | `--trace` 执行跟踪、`LAX_JIT_TRACE` JIT 跟踪、`--jit-threshold N` 阈值调节、`LAX_JIT_DUMP` 编译诊断 |
 
 详见 [架构文档](ARCHITECTURE.md)。
+
+## 10. 已知限制
+
+以下能力**尚未实现**，文档中不再作为可用特性描述：
+
+| 限制 | 说明 |
+|------|------|
+| 异常处理 | 没有 `try` / `except` / `finally` / `raise`；运行时错误只能由宿主捕获（`exec` 可单独执行代码片段） |
+| `super()` | 子类无法直接调用父类方法；可写作 `Base.method(self, ...)` |
+| 仅关键字参数 | 不支持 `def f(a, *, k=1)` 语法 |
+| 类型别名 | `type X = int` 只在编译期展开，不产生运行时名字 |
+| 类模式位置参数 | `case Point(x, y)` 按属性名匹配；`case Point(1, 2)` 这样的字面量位置参数不支持 |
+| 模块级前向引用 | 模块级函数在使用点之后定义不可见（无提升） |

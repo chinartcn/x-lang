@@ -132,11 +132,11 @@ if not t.done():
 ```python
 lock = Lock()
 lock.acquire()
-try:
-    shared.n = shared.n + 1
-finally:
-    lock.release()
+shared.n = shared.n + 1
+lock.release()
 ```
+
+> x-lang 目前没有 `try` / `finally` 语法，共享状态需自行确保 `release()` 被调用。
 
 ## 7. 数值
 

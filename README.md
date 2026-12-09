@@ -9,7 +9,7 @@
 - **语法**：缩进块、`if/elif/else`、`for/while`、`break/continue`（含标签 break）、`match/case` 模式匹配、`switch/case`、列表/字典/集合推导式、`lambda`、闭包、生成器、`global/nonlocal`、装饰器。
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
-- **标准库**：约 50 个内置函数与类型，**24 个内置模块**（满血版）。除基础模块 `os` `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
+- **标准库**：约 50 个内置函数与类型，**28 个内置模块**（满血版）。除基础模块 `os` `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
 - **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译。
 - **工程能力**：IR 可序列化为二进制，`lax build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌。
 
@@ -130,10 +130,16 @@ make crosstool   # 用 crosstool-NG 构建交叉工具链（见 crosstool/README
 ./build/native/lax run tests/advanced_features.x # 高级特性
 ./build/native/lax run tests/full_test.x         # 综合测试
 ./build/native/lax run tests/regression.x        # 可靠性回归（并发/类型/JIT）
-./build/native/lax run tests/smoke.x             # 全语法冒烟测试（解析用，含未定义名）
+./build/native/lax run tests/smoke.x             # 全语法冒烟测试
+./build/native/lax run tests/language_core.x      # 语言核心（字面量/运算符/控制流/函数）
+./build/native/lax run tests/patterns_features.x  # 模式匹配（match/switch/类模式）
+./build/native/lax run tests/oop_types.x          # 面向对象与类型系统
+./build/native/lax run tests/stdlib_api.x         # 标准库 API 覆盖
+./build/native/lax run tests/concurrency_api.x    # 并发（协程/goroutine/通道/defer/Lock）
 ```
 
-`tests/smoke.x` 用于覆盖语法解析，其中故意保留了未定义标识符，不适合作为运行时通过性测试。
+以上 `.x` 脚本全部纳入 `make test`：既跑运行时通过性（输出 `PASSED` 标记），也跑
+JIT / 解释器 / 强制预热三种模式的一致性比对。
 
 ## 交叉编译
 

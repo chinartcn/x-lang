@@ -106,6 +106,17 @@ assert h.hexdigest() == "90015098...f72"
 
 `quote(s)` `unquote(s)` `urlencode(dict)`。`import urllib.parse` 绑定名为 `urllib`，也可用 `from urllib.parse import quote`。
 
+与 Python 一致的语义：
+
+| 函数 | 空格编码 | `+` 处理 |
+|------|----------|-----------|
+| `quote(s)` | `%20` | `+` 编码为 `%2B` |
+| `unquote(s)` | — | `+` **保持原样**（不解码为空格） |
+| `quote_plus(s)` | `+` | `+` 编码为 `%2B` |
+| `unquote_plus(s)` | — | `+` 解码为空格 |
+
+`urlencode(dict)` 是表单编码（空格用 `+`，键值对用 `&` 连接）。
+
 ## 12. `struct` — 二进制打包
 
 `pack(fmt, ...)` `unpack(fmt, buffer)` `calcsize(fmt)`。格式码：`b B h H i I l L q Q f d s c ?`；字节序前缀 `< > ! = @`，重复次数前缀如 `2s`、`3i`。
@@ -126,7 +137,7 @@ assert struct.unpack(">hi", struct.pack(">hi", 258, 16909060)) == [258, 16909060
 
 ## 15. `collections` — 集合工具
 
-- `Counter(iterable)`：`get(k[,default])` `keys()` `values()` `items()` `most_common([n])` `total()`
+- `Counter(iterable)`：`get(k[,default])` `keys()` `values()` `items()` `most_common([n])` `total()`；也支持下标 `cnt[k]`（缺失时为 0）
 - `deque([iterable][,maxlen])`：`append` `appendleft` `pop` `popleft` `clear` `to_list()`
 
 ## 16. `itertools` — 迭代工具
