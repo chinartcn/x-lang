@@ -30,7 +30,7 @@
 ### 1.3 数据结构
 
 - 标量：`int`（64 位）、`float`（double）、`bool`、`None`
-- 容器：`str`、`list`、`tuple`、`set`、`dict`（保序）、`range`
+- 容器：`str`、`list`、`tuple`、`set`、`dict`（保序）、`range`、`bytearray` / `bytes`（字节数组）
 - 对象字面量：`Object { name: "test", nested: [1, 2] }`
 - 切片表达式：`a[lower:upper:step]`（三段均可省略，支持负步长，如 `a[::-1]`）
 
@@ -190,7 +190,7 @@ Exception
 
 ## 8. 内置函数与反射
 
-- 类型转换：`int`、`float`、`str`、`bool`、`list`、`tuple`、`set`、`dict`、`range`、`object`
+- 类型转换：`int`、`float`、`str`、`bool`、`list`、`tuple`、`set`、`dict`、`range`、`bytearray`、`bytes`、`object`
 - 数学：`abs`、`round`、`pow`、`min`、`max`、`sum`
 - 序列：`sorted`、`reversed`、`enumerate`、`zip`、`map`、`filter`、`iter`、`next`、`all`、`any`
 - 反射：`type`（返回 `"<class 'int'>"` 形式的类型名）、`isinstance`、`issubclass`、`hasattr`、`getattr`、`setattr`、`delattr`、`dir`、`callable`、`len`、`hash`、`repr`、`id`

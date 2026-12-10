@@ -51,6 +51,15 @@ struct TupleObj : Obj {
     TupleObj() : Obj(ObjType::Tuple) {}
 };
 
+// 字节数组：bytearray（可变）/ bytes（frozen=true）。用 uint8_t 存，
+// 不走 Value（Value 每元素 16 字节），适合 visited / loot_mask 这类大数组。
+struct ByteArrayObj : Obj {
+    static const ObjType TYPE = ObjType::ByteArray;
+    std::vector<uint8_t> d;
+    bool frozen = false;
+    ByteArrayObj() : Obj(ObjType::ByteArray) {}
+};
+
 struct DictObj : Obj {
     static const ObjType TYPE = ObjType::Dict;
     std::vector<std::pair<Value, Value>> entries;                       // 保序
@@ -462,5 +471,7 @@ Value makeRegexMatch(PatternObj* p, const std::string& subj, int mode = 0);
 // 迭代
 bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue);
 Value makeIterator(VM& vm, const Value& v);
+// 把 str / bytearray / bytes / 整数可迭代对象追加到字节向量（bytearray() / extend 共用）
+void appendBytesFrom(VM& vm, std::vector<uint8_t>& out, const Value& src, const char* who);
 
 } // namespace lax

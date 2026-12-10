@@ -84,6 +84,8 @@ obj = Object { name: "test", nested: [1, 2] }
 | `set` | 集合 | `{1, 2}` |
 | `dict` | 字典（保序） | `{"a": 1}` |
 | `range` | 整数序列 | `range(5)`、`range(1, 10, 2)` |
+| `bytearray` | 字节数组（可变，元素 `0..255`） | `bytearray(8)`、`bytearray("hi")` |
+| `bytes` | 字节序列（不可变） | `bytes([65, 66])` |
 
 用 `type(x)` 获取类型名（返回 `"<class 'int'>"` 形式的字符串），`typeof(x)` 返回短名（`"int"`），`isinstance(x, T)` 判断类型。
 

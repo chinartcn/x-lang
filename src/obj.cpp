@@ -48,6 +48,8 @@ std::string typeNameOf(const Value& v) {
                 case ObjType::Task: return "task";
                 case ObjType::Lock: return "lock";
                 case ObjType::Random: return "random.Random";
+                case ObjType::ByteArray:
+                    return v.as<ByteArrayObj>()->frozen ? "bytes" : "bytearray";
             }
             return "object";
         }
@@ -70,6 +72,7 @@ bool Value::isTrue() const {
                 case ObjType::Tuple: return static_cast<TupleObj*>(u.obj)->items.size() > 0;
                 case ObjType::Dict: return static_cast<DictObj*>(u.obj)->entries.size() > 0;
                 case ObjType::Set: return static_cast<SetObj*>(u.obj)->items.size() > 0;
+                case ObjType::ByteArray: return static_cast<ByteArrayObj*>(u.obj)->d.size() > 0;
                 default: return true;
             }
         }
@@ -94,6 +97,9 @@ bool equalValue(const Value& a, const Value& b) {
                 }
                 switch (x->type) {
                     case ObjType::Str: return a.as<StrObj>()->s == b.as<StrObj>()->s;
+                    case ObjType::ByteArray:
+                        // bytes 与 bytearray 内容相同即相等（Python 语义）
+                        return a.as<ByteArrayObj>()->d == b.as<ByteArrayObj>()->d;
                     case ObjType::List: {
                         auto& xi = a.as<ListObj>()->items;
                         auto& yi = b.as<ListObj>()->items;
@@ -193,6 +199,11 @@ uint64_t hashValue(const Value& v) {
                     }
                     return h;
                 }
+                case ObjType::ByteArray: {
+                    auto& d = v.as<ByteArrayObj>()->d;
+                    if (!d.empty()) mix(d.data(), d.size());
+                    return h;
+                }
                 default: {
                     uint64_t u = (uint64_t)(uintptr_t)o;
                     return u * 0x9e3779b97f4a7c15ULL;
@@ -226,6 +237,28 @@ static void reprString(const std::string& s, std::string& out) {
         }
     }
     out += useSingle ? "'" : "\"";
+}
+
+// bytes / bytearray 的字面量：b'...'，不可打印字节写成 \xNN
+static void reprBytesLiteral(const std::vector<uint8_t>& d, std::string& out) {
+    out += "b'";
+    for (uint8_t c : d) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '\'': out += "\\'"; break;
+            case '\n': out += "\\n"; break;
+            case '\t': out += "\\t"; break;
+            case '\r': out += "\\r"; break;
+            default:
+                if (c >= 0x20 && c < 0x7f) out += (char)c;
+                else {
+                    char buf[8];
+                    snprintf(buf, sizeof buf, "\\x%02x", c);
+                    out += buf;
+                }
+        }
+    }
+    out += "'";
 }
 
 static void reprInto(const Value& v, std::string& out, int depth) {
@@ -279,6 +312,13 @@ static void reprInto(const Value& v, std::string& out, int depth) {
                     }
                     if (items.size() == 1) out += ",";
                     out += ")";
+                    return;
+                }
+                case ObjType::ByteArray: {
+                    auto* b = v.as<ByteArrayObj>();
+                    if (!b->frozen) out += "bytearray(";
+                    reprBytesLiteral(b->d, out);
+                    if (!b->frozen) out += ")";
                     return;
                 }
                 case ObjType::Set: {
@@ -701,6 +741,44 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
         }
         vm.runtimeError("TypeError: 元组下标必须是整数或切片");
     }
+    if (container.isObj() && container.u.obj->type == ObjType::ByteArray) {
+        auto* ba = container.as<ByteArrayObj>();
+        auto& d = ba->d;
+        if (idx.isInt()) {
+            size_t i;
+            if (!normalizeIndex(idx.u.i, d.size(), i))
+                vm.runtimeError(strfmt("IndexError: ", typeNameOf(container),
+                                       " 下标越界: ", idx.u.i));
+            out = Value((int64_t)d[i]);
+            return true;
+        }
+        if (idx.isObj() && idx.u.obj->type == ObjType::Slice) {
+            auto* sl = idx.as<SliceObj>();
+            int64_t len = (int64_t)d.size();
+            int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
+            if (step == 0) vm.runtimeError("ValueError: 切片步长不能为 0");
+            int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i
+                          : (sl->lower.tag == TAG_NONE ? (step > 0 ? 0 : len - 1) : -1);
+            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i
+                         : (sl->upper.tag == TAG_NONE ? (step > 0 ? len : -len - 1) : -1);
+            auto fix = [&](int64_t x) {
+                if (x < 0) x += len;
+                if (x < 0) x = step > 0 ? 0 : -1;
+                if (x > len) x = step > 0 ? len : len - 1;
+                return x;
+            };
+            start = fix(start); stop = fix(stop);
+            auto* r = new ByteArrayObj();
+            r->frozen = ba->frozen;
+            if (step > 0)
+                for (int64_t i = start; i < stop; i += step) r->d.push_back(d[i]);
+            else
+                for (int64_t i = start; i > stop; i += step) r->d.push_back(d[i]);
+            out = Value(r);
+            return true;
+        }
+        vm.runtimeError(strfmt("TypeError: ", typeNameOf(container), " 下标必须是整数或切片"));
+    }
     if (container.isObj() && container.u.obj->type == ObjType::Dict) {
         if (!container.as<DictObj>()->get(idx, out))
             vm.runtimeError(strfmt("KeyError: ", reprValue(idx)));
@@ -740,7 +818,70 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
     vm.runtimeError(strfmt("类型 '", typeNameOf(container), "' 不支持下标访问"));
 }
 
+void appendBytesFrom(VM& vm, std::vector<uint8_t>& out, const Value& src, const char* who) {
+    if (src.isNone()) return;
+    if (src.isObj() && src.u.obj->type == ObjType::ByteArray) {
+        auto& d = src.as<ByteArrayObj>()->d;
+        out.insert(out.end(), d.begin(), d.end());
+        return;
+    }
+    if (src.isObj() && src.u.obj->type == ObjType::Str) {
+        auto& s = src.as<StrObj>()->s;
+        out.insert(out.end(), s.begin(), s.end());
+        return;
+    }
+    Value it = makeIterator(vm, src);
+    Value item;
+    bool has = false;
+    while (iterNext(vm, it, item, has)) {
+        int64_t b;
+        if (item.isInt()) b = item.u.i;
+        else if (item.isBool()) b = item.u.b ? 1 : 0;
+        else vm.runtimeError(strfmt("TypeError: ", who, " 需要 0..255 的整数元素，得到 ",
+                                    typeNameOf(item)));
+        if (b < 0 || b > 255) vm.runtimeError(strfmt("ValueError: 字节值超出范围: ", b));
+        out.push_back((uint8_t)b);
+    }
+}
+
 void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v) {
+    if (container.isObj() && container.u.obj->type == ObjType::ByteArray) {
+        auto* ba = container.as<ByteArrayObj>();
+        if (ba->frozen) vm.runtimeError("TypeError: bytes 对象不可修改");
+        auto& d = ba->d;
+        if (idx.isInt()) {
+            size_t i;
+            if (!normalizeIndex(idx.u.i, d.size(), i))
+                vm.runtimeError(strfmt("IndexError: bytearray 下标越界: ", idx.u.i));
+            int64_t b = v.isInt() ? v.u.i : (v.isBool() ? (v.u.b ? 1 : 0) : -1);
+            if (b < 0 || b > 255) {
+                if (!v.isInt() && !v.isBool())
+                    vm.runtimeError(strfmt("TypeError: 字节值必须是整数，得到 ", typeNameOf(v)));
+                vm.runtimeError(strfmt("ValueError: 字节值超出范围: ", b));
+            }
+            d[i] = (uint8_t)b;
+            return;
+        }
+        if (idx.isObj() && idx.u.obj->type == ObjType::Slice) {
+            auto* sl = idx.as<SliceObj>();
+            int64_t len = (int64_t)d.size();
+            int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
+            if (step != 1) vm.runtimeError("ValueError: bytearray 切片赋值仅支持步长 1");
+            int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i : 0;
+            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i : len;
+            if (start < 0) start += len;
+            if (stop < 0) stop += len;
+            if (start < 0) start = 0;
+            if (stop > len) stop = len;
+            if (stop < start) stop = start;
+            std::vector<uint8_t> repl;
+            appendBytesFrom(vm, repl, v, "bytearray 切片赋值");
+            d.erase(d.begin() + start, d.begin() + stop);
+            d.insert(d.begin() + start, repl.begin(), repl.end());
+            return;
+        }
+        vm.runtimeError("TypeError: bytearray 下标必须是整数或切片");
+    }
     if (container.isObj() && container.u.obj->type == ObjType::List) {
         auto* list = container.as<ListObj>();
         if (idx.isInt()) {
@@ -1421,6 +1562,154 @@ const std::unordered_map<std::string, NativeMethod>& tupleMethods() {
     return m;
 }
 
+// ---------------------------------------------------------------- 字节数组方法表
+// bytes（frozen）只读：改动类方法统一先过 byteArrayMutGuard。
+static void byteArrayMutGuard(VM& vm, const Value& self, const char* who) {
+    if (self.as<ByteArrayObj>()->frozen)
+        vm.runtimeError(strfmt("TypeError: bytes 不可修改（", who, "）"));
+}
+
+const std::unordered_map<std::string, NativeMethod>& byteArrayMethods() {
+    static const std::unordered_map<std::string, NativeMethod> m = {
+        {"append", [](VM& vm, Value self, CallArgs& a) -> Value {
+            byteArrayMutGuard(vm, self, "append");
+            Value x = a.get("item", 0, Value());
+            if (!x.isInt()) vm.runtimeError(strfmt("TypeError: append 需要整数，得到 ", typeNameOf(x)));
+            if (x.u.i < 0 || x.u.i > 255)
+                vm.runtimeError(strfmt("ValueError: 字节值超出范围: ", x.u.i));
+            self.as<ByteArrayObj>()->d.push_back((uint8_t)x.u.i);
+            return Value();
+        }},
+        {"extend", [](VM& vm, Value self, CallArgs& a) -> Value {
+            byteArrayMutGuard(vm, self, "extend");
+            appendBytesFrom(vm, self.as<ByteArrayObj>()->d, a.get("iterable", 0, Value()), "extend");
+            return Value();
+        }},
+        {"insert", [](VM& vm, Value self, CallArgs& a) -> Value {
+            byteArrayMutGuard(vm, self, "insert");
+            auto& d = self.as<ByteArrayObj>()->d;
+            Value iv = a.get("index", 0, Value(0));
+            int64_t idx = iv.isInt() ? iv.u.i : 0;
+            Value x = a.get("item", 1, Value());
+            if (!x.isInt()) vm.runtimeError("TypeError: insert 需要整数");
+            if (x.u.i < 0 || x.u.i > 255) vm.runtimeError(strfmt("ValueError: 字节值超出范围: ", x.u.i));
+            if (idx < 0) idx += (int64_t)d.size();
+            if (idx < 0) idx = 0;
+            if (idx > (int64_t)d.size()) idx = (int64_t)d.size();
+            d.insert(d.begin() + idx, (uint8_t)x.u.i);
+            return Value();
+        }},
+        {"pop", [](VM& vm, Value self, CallArgs& a) -> Value {
+            byteArrayMutGuard(vm, self, "pop");
+            auto& d = self.as<ByteArrayObj>()->d;
+            if (d.empty()) vm.runtimeError("IndexError: pop from empty bytearray");
+            int64_t idx = -1;
+            Value iv = a.get("index", 0, Value());
+            if (iv.isInt()) idx = iv.u.i;
+            if (idx < 0) idx += (int64_t)d.size();
+            if (idx < 0 || idx >= (int64_t)d.size())
+                vm.runtimeError("IndexError: pop index out of range");
+            uint8_t b = d[(size_t)idx];
+            d.erase(d.begin() + idx);
+            return Value((int64_t)b);
+        }},
+        {"clear", [](VM& vm, Value self, CallArgs&) -> Value {
+            byteArrayMutGuard(vm, self, "clear");
+            self.as<ByteArrayObj>()->d.clear();
+            return Value();
+        }},
+        {"reverse", [](VM& vm, Value self, CallArgs&) -> Value {
+            byteArrayMutGuard(vm, self, "reverse");
+            auto& d = self.as<ByteArrayObj>()->d;
+            std::reverse(d.begin(), d.end());
+            return Value();
+        }},
+        {"count", [](VM&, Value self, CallArgs& a) -> Value {
+            Value x = a.get("item", 0, Value());
+            if (!x.isInt()) return Value((int64_t)0);
+            auto& d = self.as<ByteArrayObj>()->d;
+            int64_t n = 0;
+            for (uint8_t b : d) if (b == (uint8_t)x.u.i) n++;
+            return Value(n);
+        }},
+        {"index", [](VM& vm, Value self, CallArgs& a) -> Value {
+            auto& d = self.as<ByteArrayObj>()->d;
+            Value x = a.get("item", 0, Value());
+            if (!x.isInt()) vm.runtimeError("ValueError: index 需要整数");
+            int64_t start = a.get("start", 1, Value(0)).isInt() ? a.get("start", 1, Value(0)).u.i : 0;
+            if (start < 0) start += (int64_t)d.size();
+            if (start < 0) start = 0;
+            for (int64_t i = start; i < (int64_t)d.size(); i++)
+                if (d[(size_t)i] == (uint8_t)x.u.i) return Value(i);
+            vm.runtimeError(strfmt("ValueError: 字节 ", x.u.i, " 不在 bytearray 中"));
+        }},
+        {"find", [](VM&, Value self, CallArgs& a) -> Value {
+            auto& d = self.as<ByteArrayObj>()->d;
+            std::vector<uint8_t> sub;
+            Value sv = a.get("sub", 0, Value());
+            if (sv.isInt()) sub.push_back((uint8_t)sv.u.i);
+            else if (sv.isObj() && sv.u.obj->type == ObjType::ByteArray)
+                sub = sv.as<ByteArrayObj>()->d;
+            else if (sv.isObj() && sv.u.obj->type == ObjType::Str) {
+                auto& s = sv.as<StrObj>()->s;
+                sub.assign(s.begin(), s.end());
+            } else return Value((int64_t)-1);
+            if (sub.empty()) return Value((int64_t)0);
+            auto it = std::search(d.begin(), d.end(), sub.begin(), sub.end());
+            if (it == d.end()) return Value((int64_t)-1);
+            return Value((int64_t)(it - d.begin()));
+        }},
+        {"startswith", [](VM&, Value self, CallArgs& a) -> Value {
+            auto& d = self.as<ByteArrayObj>()->d;
+            std::vector<uint8_t> pre;
+            Value sv = a.get("prefix", 0, Value());
+            if (sv.isObj() && sv.u.obj->type == ObjType::ByteArray) pre = sv.as<ByteArrayObj>()->d;
+            else if (sv.isObj() && sv.u.obj->type == ObjType::Str) {
+                auto& s = sv.as<StrObj>()->s;
+                pre.assign(s.begin(), s.end());
+            }
+            if (pre.size() > d.size()) return Value(false);
+            return Value(std::equal(pre.begin(), pre.end(), d.begin()));
+        }},
+        {"endswith", [](VM&, Value self, CallArgs& a) -> Value {
+            auto& d = self.as<ByteArrayObj>()->d;
+            std::vector<uint8_t> suf;
+            Value sv = a.get("suffix", 0, Value());
+            if (sv.isObj() && sv.u.obj->type == ObjType::ByteArray) suf = sv.as<ByteArrayObj>()->d;
+            else if (sv.isObj() && sv.u.obj->type == ObjType::Str) {
+                auto& s = sv.as<StrObj>()->s;
+                suf.assign(s.begin(), s.end());
+            }
+            if (suf.size() > d.size()) return Value(false);
+            return Value(std::equal(suf.begin(), suf.end(), d.end() - (int64_t)suf.size()));
+        }},
+        {"hex", [](VM&, Value self, CallArgs&) -> Value {
+            static const char* H = "0123456789abcdef";
+            std::string out;
+            for (uint8_t b : self.as<ByteArrayObj>()->d) {
+                out += H[b >> 4];
+                out += H[b & 0xf];
+            }
+            return Value(makeStr(out));
+        }},
+        {"decode", [](VM&, Value self, CallArgs&) -> Value {
+            auto& d = self.as<ByteArrayObj>()->d;
+            return Value(makeStr(std::string(d.begin(), d.end())));
+        }},
+        {"copy", [](VM&, Value self, CallArgs&) -> Value {
+            auto* r = new ByteArrayObj();
+            r->d = self.as<ByteArrayObj>()->d;
+            return Value(r);
+        }},
+        {"to_list", [](VM&, Value self, CallArgs&) -> Value {
+            auto* r = new ListObj();
+            for (uint8_t b : self.as<ByteArrayObj>()->d) r->items.push_back(Value((int64_t)b));
+            return Value(r);
+        }},
+    };
+    return m;
+}
+
 // ---------------------------------------------------------------- 字典方法表
 const std::unordered_map<std::string, NativeMethod>& dictMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
@@ -1793,6 +2082,7 @@ const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t) {
     switch (t) {
         case ObjType::Str: return &strMethods();
         case ObjType::List: return &listMethods();
+        case ObjType::ByteArray: return &byteArrayMethods();
         case ObjType::Dict: return &dictMethods();
         case ObjType::Set: return &setMethods();
         case ObjType::Tuple: return &tupleMethods();
@@ -2113,6 +2403,7 @@ Value builtinTypeClass(ObjType t) {
         case ObjType::Tuple: c->name = "tuple"; break;
         case ObjType::Dict: c->name = "dict"; break;
         case ObjType::Set: c->name = "set"; break;
+        case ObjType::ByteArray: c->name = "bytearray"; break;
         case ObjType::Range: c->name = "range"; break;
         case ObjType::Func: c->name = "function"; break;
         case ObjType::Generator: c->name = "generator"; break;
@@ -2639,6 +2930,15 @@ bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) 
             out = Value(r);
             return true;
         }
+        if (a.isObj() && a.u.obj->type == ObjType::ByteArray &&
+            b.isObj() && b.u.obj->type == ObjType::ByteArray) {
+            auto* r = new ByteArrayObj();
+            r->d = a.as<ByteArrayObj>()->d;
+            auto& bd = b.as<ByteArrayObj>()->d;
+            r->d.insert(r->d.end(), bd.begin(), bd.end());
+            out = Value(r);
+            return true;
+        }
     }
     if (op == OP_BINARY_MUL) {
         // str * int / list * int
@@ -2673,6 +2973,16 @@ bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) 
             auto* r = new TupleObj();
             for (int64_t i = 0; i < n; i++)
                 for (auto& x : a.as<TupleObj>()->items) r->items.push_back(x);
+            out = Value(r);
+            return true;
+        }
+        if (a.isObj() && a.u.obj->type == ObjType::ByteArray && b.isInt()) {
+            int64_t n = b.u.i;
+            if (n < 0) n = 0;
+            auto* r = new ByteArrayObj();
+            auto& d = a.as<ByteArrayObj>()->d;
+            r->d.reserve(d.size() * (size_t)n);
+            for (int64_t i = 0; i < n; i++) r->d.insert(r->d.end(), d.begin(), d.end());
             out = Value(r);
             return true;
         }
@@ -2872,6 +3182,14 @@ bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm)
                 }
             } else if (b.isObj() && b.u.obj->type == ObjType::Set) {
                 found = b.as<SetObj>()->contains(a);
+            } else if (b.isObj() && b.u.obj->type == ObjType::ByteArray) {
+                auto& d = b.as<ByteArrayObj>()->d;
+                if (a.isInt())
+                    found = std::find(d.begin(), d.end(), (uint8_t)a.u.i) != d.end();
+                else if (a.isObj() && a.u.obj->type == ObjType::ByteArray) {
+                    auto& sub = a.as<ByteArrayObj>()->d;
+                    found = std::search(d.begin(), d.end(), sub.begin(), sub.end()) != d.end();
+                }
             } else if (b.isObj() && b.u.obj->type == ObjType::Str &&
                        a.isObj() && a.u.obj->type == ObjType::Str) {
                 found = b.as<StrObj>()->s.find(a.as<StrObj>()->s) != std::string::npos;
@@ -2953,6 +3271,11 @@ Value makeIterator(VM& vm, const Value& v) {
                 return Value(it);
             }
             case ObjType::Tuple: {
+                auto* it = new IteratorObj(IteratorObj::ListIt);
+                it->src = v;
+                return Value(it);
+            }
+            case ObjType::ByteArray: {
                 auto* it = new IteratorObj(IteratorObj::ListIt);
                 it->src = v;
                 return Value(it);
@@ -3055,6 +3378,13 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
                 auto& items = src.as<TupleObj>()->items;
                 if (it->index >= items.size()) return false;
                 out = items[it->index++];
+                hasValue = true;
+                return true;
+            }
+            if (src.isObj() && src.u.obj->type == ObjType::ByteArray) {
+                auto& d = src.as<ByteArrayObj>()->d;
+                if (it->index >= d.size()) return false;
+                out = Value((int64_t)d[it->index++]);
                 hasValue = true;
                 return true;
             }

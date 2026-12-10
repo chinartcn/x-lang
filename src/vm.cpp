@@ -1190,6 +1190,24 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                     if (r->step == 0) throw RuntimeError("range() 步长不能为 0");
                     return Value(r);
                 }
+                if (n == "bytearray" || n == "bytes") {
+                    // bytearray(n) → n 个零字节；bytearray(s) → s 的字节；
+                    // 其余按可迭代的 0..255 整数序列处理
+                    auto* b = new ByteArrayObj();
+                    b->frozen = (n == "bytes");
+                    if (args.pos.empty() || arg.isNone()) return Value(b);
+                    if (arg.isInt()) {
+                        if (arg.u.i < 0) throw RuntimeError("ValueError: 长度不能为负");
+                        b->d.assign((size_t)arg.u.i, 0);
+                        return Value(b);
+                    }
+                    if (arg.isObj() && arg.u.obj->type == ObjType::ByteArray) {
+                        b->d = arg.as<ByteArrayObj>()->d;
+                        return Value(b);
+                    }
+                    appendBytesFrom(*this, b->d, arg, n.c_str());
+                    return Value(b);
+                }
                 throw RuntimeError(strfmt("无法构造 ", n));
             }
             // 内建异常类：直接构造轻量异常对象（带类型名与消息）

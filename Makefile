@@ -164,7 +164,7 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	          tests/smoke.x tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
-	          tests/random_module.x; do \
+	          tests/random_module.x tests/bytearray.x; do \
 		out=$$($(BUILD)/lax run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -185,7 +185,7 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	          tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
-	          tests/random_module.x; do \
+	          tests/random_module.x tests/bytearray.x; do \
 		$(BUILD)/lax run --jit-threshold 1 $$t > /tmp/lax_jit_hot.txt 2>&1; \
 		$(BUILD)/lax run $$t > /tmp/lax_jit_on.txt 2>&1; \
 		$(BUILD)/lax run --no-jit $$t > /tmp/lax_jit_off.txt 2>&1; \

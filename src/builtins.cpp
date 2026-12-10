@@ -81,6 +81,7 @@ void registerBuiltins(VM& vm) {
                 case ObjType::Tuple: return Value((int64_t)v.as<TupleObj>()->items.size());
                 case ObjType::Dict: return Value((int64_t)v.as<DictObj>()->entries.size());
                 case ObjType::Set: return Value((int64_t)v.as<SetObj>()->items.size());
+                case ObjType::ByteArray: return Value((int64_t)v.as<ByteArrayObj>()->d.size());
                 case ObjType::Module: return Value((int64_t)v.as<ModuleObj>()->attrs.size());
                 case ObjType::Instance: {
                     Value m;
@@ -115,6 +116,12 @@ void registerBuiltins(VM& vm) {
                     return Value(c);
                 }
                 return builtinTypeClass(ObjType::Instance);
+            }
+            if (v.u.obj->type == ObjType::ByteArray) {
+                // bytes / bytearray 共用同一 ObjType，按 frozen 区分报哪个类名
+                const char* n = v.as<ByteArrayObj>()->frozen ? "bytes" : "bytearray";
+                auto it = vm2.builtins.find(n);
+                if (it != vm2.builtins.end()) return it->second;
             }
             return builtinTypeClass(v.u.obj->type);
         }
@@ -160,6 +167,13 @@ void registerBuiltins(VM& vm) {
                     return Value(obj.isObj() && obj.u.obj->type == ObjType::Dict);
                 case (int)ObjType::Set:
                     return Value(obj.isObj() && obj.u.obj->type == ObjType::Set);
+                case (int)ObjType::ByteArray: {
+                    if (!obj.isObj() || obj.u.obj->type != ObjType::ByteArray) return Value(false);
+                    // bytes 与 bytearray 互不 isinstance（Python 里 bytes 是 bytearray 的"子类"，
+                    // 但两者内容类型不同，这里按可变性严格区分更不容易踩坑）
+                    return Value(target->name == "bytes" ? obj.as<ByteArrayObj>()->frozen
+                                                          : !obj.as<ByteArrayObj>()->frozen);
+                }
                 case (int)ObjType::Func:
                     return Value(obj.isObj() && obj.u.obj->type == ObjType::Func);
                 case (int)ObjType::Module:
@@ -651,6 +665,18 @@ void registerBuiltins(VM& vm) {
     vm.builtins["set"] = builtinTypeClass(ObjType::Set);
     vm.builtins["dict"] = builtinTypeClass(ObjType::Dict);
     vm.builtins["range"] = builtinTypeClass(ObjType::Range);
+
+    // bytearray（可变）/ bytes（不可变）：共用 ByteArrayObj，靠 frozen 区分。
+    // 两者各有一个类型对象，`type(x)` / `isinstance(x, bytes)` 才能分清。
+    auto makeBytesClass = [&](const char* name) {
+        auto* c = new ClassObj();
+        c->name = name;
+        c->isBuiltin = true;
+        c->builtinType = (int)ObjType::ByteArray;
+        vm.builtins[name] = Value(c);
+    };
+    makeBytesClass("bytearray");
+    makeBytesClass("bytes");
 
     // 同步原语：Lock() 返回互斥锁对象，配合 acquire/release 保护共享状态
     vm.registerBuiltin("Lock", [](VM&, CallArgs&) -> Value {

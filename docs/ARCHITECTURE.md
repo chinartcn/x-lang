@@ -97,7 +97,7 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 
 运行时值 `Value` 是 16 字节的 tagged union：`tag`（`NONE/BOOL/INT/FLOAT/OBJ`）+ 8 字节载荷（bool / int64 / double / `Obj*`）。标量直接内联，对象通过侵入式引用计数管理。
 
-`ObjType` 定义了 str、list、tuple、dict、set、range、func、class、instance、bound method、cell、generator、iterator、file、module、code、slice、pattern、regex match、exception、token、ast node、arg parser、channel 等对象类型。容器方法以静态表形式注册（`obj.cpp`），属性访问走统一路径。
+`ObjType` 定义了 str、list、tuple、dict、set、range、func、class、instance、bound method、cell、generator、iterator、file、module、code、slice、pattern、regex match、exception、token、ast node、arg parser、channel、bytearray/bytes（`ByteArrayObj`，`uint8_t` 连续存储）等对象类型。容器方法以静态表形式注册（`obj.cpp`），属性访问走统一路径。
 
 ### 4.3 JIT
 

@@ -74,7 +74,35 @@ xs.pop()          # 4
 | `count(x)` / `index(x[, start])` | 计数/定位 |
 | `__len__()` | 长度 |
 
-## 4. 字典 `dict`
+## 4. 字节数组 `bytearray` / `bytes`
+
+`bytearray(n)` 创建 n 个零字节；`bytearray(str | iterable)` 按字节展开（字符串按 UTF-8 原始字节）。
+`bytes(...)` 参数相同，但构造出的是**不可变**对象：元素赋值、`append` 等一律抛 `TypeError`。
+元素是 `0..255` 的 `int`，`len` / 迭代 / `in` / `+` / `*` / 切片都按字节语义工作。
+
+| 方法 | 说明 |
+|------|------|
+| `append(b)` / `extend(iterable)` | 追加一个字节 / 追加多个（元素须在 0..255） |
+| `insert(i, b)` | 在 i 处插入（下标越界自动夹到两端） |
+| `pop([i])` | 移除并返回字节（默认末尾） |
+| `clear()` / `reverse()` | 清空 / 原地反转 |
+| `count(b)` / `index(b[, start])` | 计数 / 首次出现位置（找不到抛 `ValueError`） |
+| `find(sub)` | 子序列首次出现位置，找不到返回 `-1` |
+| `startswith(p)` / `endswith(s)` | 前缀 / 后缀判断（参数可为 `str` 或 `bytes`） |
+| `hex()` / `decode()` | 十六进制串 / 按 UTF-8 解码为 `str` |
+| `copy()` / `to_list()` | 拷贝 / 转成 `list[int]` |
+
+```python
+mask = bytearray(9)              # 9 个 0
+mask[4] = 1
+print(len(mask), mask[4], sum(mask))   # 9 1 1
+print(bytearray("hi").hex())          # 6869
+print(bytes([65, 66]))                # b'AB'
+```
+
+`del b[i]` 不支持（与 Python 一致）；要删字节用切片赋值 `b[i:j] = bytearray()`。
+
+## 5. 字典 `dict`
 
 | 方法 | 说明 |
 |------|------|
@@ -95,7 +123,7 @@ d.setdefault("b", 2)
 list(d.items())   # [("a", 1), ("b", 2)]
 ```
 
-## 5. 集合 `set`
+## 6. 集合 `set`
 
 | 方法 | 说明 |
 |------|------|
@@ -106,7 +134,7 @@ list(d.items())   # [("a", 1), ("b", 2)]
 | `update(other)` | 并集更新 |
 | `__len__()` | 元素数 |
 
-## 6. 任务 `task` 与锁 `lock`
+## 7. 任务 `task` 与锁 `lock`
 
 ### 任务（由 `go f()` 返回）
 
@@ -138,7 +166,7 @@ lock.release()
 
 > x-lang 目前没有 `try` / `finally` 语法，共享状态需自行确保 `release()` 被调用。
 
-## 7. 数值
+## 8. 数值
 
 | 类型 | 方法 | 说明 |
 |------|------|------|
@@ -146,7 +174,7 @@ lock.release()
 | `int` | `to_bytes(length[, byteorder])` | 转字节序列 |
 | `float` | `is_integer()` | 是否为整数值 |
 
-## 8. 通道 `chan`
+## 9. 通道 `chan`
 
 由 `make(chan T[, cap])` 创建。
 
@@ -167,7 +195,7 @@ ch.try_send(2)
 ch.recv()
 ```
 
-## 9. 文件对象
+## 10. 文件对象
 
 由 `open(path[, mode])` 创建。
 
@@ -180,7 +208,7 @@ ch.recv()
 | `tell()` / `seek(offset[, whence])` | 位置查询/设置 |
 | `__iter__()` | 按行迭代 |
 
-## 10. 正则匹配对象
+## 11. 正则匹配对象
 
 由 `re.match/search/fullmatch` 返回。
 
@@ -191,7 +219,7 @@ ch.recv()
 | `start([n])` / `end([n])` | 第 n 组的起止位置 |
 | `__len__()` | 捕获组数量 |
 
-## 11. 参数命名空间
+## 12. 参数命名空间
 
 由 `argparse` 的 `parse_args()` 返回。
 
@@ -206,12 +234,12 @@ args.name          # 属性访问
 args.get("name")
 ```
 
-## 12. 生成器与迭代器
+## 13. 生成器与迭代器
 
 - 生成器由含 `yield` 的函数调用产生，可通过 `for` 迭代或由 `await` 驱动到完成。
 - 迭代器由 `iter()`、`map()`、`filter()`、`zip()`、`enumerate()`、`reversed()` 及部分容器方法返回，用 `next(it)` 取下一项，耗尽时抛 `StopIteration`。
 
-## 13. 用户定义类型
+## 14. 用户定义类型
 
 实例可通过 `class` 定义属性与方法；`__init__` 在构造时调用；`__add__`、`__eq__` 等特殊方法用于运算符重载；`__len__` 供 `len()` 调用。
 
