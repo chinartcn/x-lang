@@ -595,4 +595,15 @@ if [[ -n "$EXPECT_COMMIT" && "$REMOTE_COMMIT" != "$EXPECT_COMMIT"* ]]; then
     echo "提示: 该构建对应 ${REMOTE_COMMIT:0:7}，源码为 ${EXPECT_COMMIT:0:7}"
     echo "      源码比构建新（CI 可能仍在构建），出包后重跑本脚本即可"
 fi
+# 自检：装好的二进制自报的 commit 是否与包内 BUILD_INFO 一致。
+# BUILD_INFO 说什么是一回事，文件有没有真被换掉是另一回事（BIN_PATH 指错、
+# 旧文件没覆盖、或 PATH 上还有另一个 lax 时，这一行立刻暴露）。
+SELF_COMMIT="$("$BIN_PATH" --version 2>/dev/null | sed -n 's/^构建: \([0-9a-f]\{7,40\}\).*/\1/p' | head -1)"
+if [[ -n "$SELF_COMMIT" && -n "$REMOTE_COMMIT" ]]; then
+    if [[ "$REMOTE_COMMIT" == "$SELF_COMMIT"* ]]; then
+        echo "自检: 二进制自报构建 ${SELF_COMMIT} ✓"
+    else
+        echo "⚠ 自检异常: 二进制自报 ${SELF_COMMIT}，包内记录 ${REMOTE_COMMIT:0:7}" >&2
+    fi
+fi
 "$BIN_PATH" version 2>/dev/null || true

@@ -13,6 +13,11 @@ using namespace lax;
 
 namespace lax { const char* embeddedAbiHeader(); }
 
+static void printSourceLine(const std::string& filename, int targetLine, int targetCol,
+                            bool caret);
+// 运行时错误输出：消息 + 出错那一行源码 + 回溯（顺序固定，方便对照）
+static void printRuntimeError(VM& vm, const char* kind, const std::string& msg);
+
 // 编译 C/C++ 扩展为 .so（build --ext）
 static std::string compileExtension(const std::string& srcPath, const std::string& outSo) {
     // 写出内嵌 abi.h 供扩展 include "abi.h"
@@ -142,11 +147,7 @@ static int runProgram(const IRProgram& prog, std::vector<std::string> args,
         vm.loadEmbeddedExtensions(prog.extensions);
         vm.run(prog);
     } catch (XError& e) {
-        fprintf(stderr, "错误: %s\n", e.what());
-        std::string bt = vm.backtrace();
-        if (!bt.empty()) {
-            fprintf(stderr, "回溯 (最近调用在上):\n%s", bt.c_str());
-        }
+        printRuntimeError(vm, "错误", e.what());
         return 1;
     }
     return 0;
@@ -155,35 +156,50 @@ static int runProgram(const IRProgram& prog, std::vector<std::string> args,
 // 编译错误定位：把出错那一行原文和脱字符打印出来。
 // 行号/列号来自 lexer（列按字节计），中文注释之后的行列可能偏一点，
 // 但对「报错位置到底在哪」这个最常见困惑足够。
-static void printSourceContext(const lax::XError& e) {
-    if (e.filename.empty() || e.line <= 0) return;
-    std::ifstream f(e.filename);
+// caret=false：运行时错误没有列号，只显示源码行。
+static void printSourceLine(const std::string& filename, int targetLine, int targetCol,
+                            bool caret) {
+    if (filename.empty() || targetLine <= 0) return;
+    std::ifstream f(filename);
     if (!f) return;
     std::string line, last;
     int ln = 0;
     bool exact = false;
     while (std::getline(f, line)) {
         ++ln;
-        if (ln == e.line) { exact = true; break; }
+        if (ln == targetLine) { exact = true; break; }
         last = line;
     }
     if (!exact) {
         if (last.empty()) return;
         line = last;          // 行号越界（如文件末尾缺内容）：显示最后一行
-        ln = e.line;
+        ln = targetLine;
     }
-    if (ln != e.line) return;
+    if (ln != targetLine) return;
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    std::string num = std::to_string(e.line);
+    std::string num = std::to_string(targetLine);
     std::string pad(num.size(), ' ');
     fprintf(stderr, "  %s | %s\n", num.c_str(), line.c_str());
-    int col = exact ? e.col : (int)line.size() + 1;   // 越界（EOF）时指向行尾
+    if (!caret) return;
+    int col = exact ? targetCol : (int)line.size() + 1;   // 越界（EOF）时指向行尾
     if (col > 0) {
         std::string sp;
         for (int i = 0; i < col - 1 && i < (int)line.size(); i++)
             sp += (line[i] == '\t' ? '\t' : ' ');
         fprintf(stderr, "  %s | %s^\n", pad.c_str(), sp.c_str());
     }
+}
+
+static void printSourceContext(const lax::XError& e) {
+    printSourceLine(e.filename, e.line, e.col, true);
+}
+
+static void printRuntimeError(VM& vm, const char* kind, const std::string& msg) {
+    // 先取回溯：顺带把「最内层帧的文件/行」记到 vm.lastErrorFile/Line
+    std::string bt = vm.lastBacktrace.empty() ? vm.backtrace() : vm.lastBacktrace;
+    fprintf(stderr, "%s: %s\n", kind, msg.c_str());
+    printSourceLine(vm.lastErrorFile, vm.lastErrorLine, 0, false);
+    if (!bt.empty()) fprintf(stderr, "回溯 (最近调用在上):\n%s", bt.c_str());
 }
 
 int main(int argc, char** argv) {
@@ -213,6 +229,14 @@ int main(int argc, char** argv) {
 
     if (cmd == "version" || cmd == "--version" || cmd == "-V") {
         printf("x-lang 1.0.0 (lax)\n");
+        // 构建时由 Makefile 注入：一眼看出跑的是不是最新源码（避免"改了没生效"的误会）
+#ifdef LAX_COMMIT
+        printf("构建: %s", LAX_COMMIT);
+#ifdef LAX_BUILD_DATE
+        printf(" (%s)", LAX_BUILD_DATE);
+#endif
+        printf("\n");
+#endif
         printf("VM + JIT (x86-64/x86-32/arm64/arm32)\n");
         return 0;
     }
@@ -274,14 +298,10 @@ int main(int argc, char** argv) {
             vm.loadEmbeddedExtensions(prog.extensions);
             vm.run(prog);
         } catch (UncaughtException& e) {
-            fprintf(stderr, "未捕获的异常: %s\n", e.what());
-            std::string bt = vm.lastBacktrace.empty() ? vm.backtrace() : vm.lastBacktrace;
-            if (!bt.empty()) fprintf(stderr, "回溯 (最近调用在上):\n%s", bt.c_str());
+            printRuntimeError(vm, "未捕获的异常", e.what());
             return 1;
         } catch (XError& e) {
-            fprintf(stderr, "运行时错误: %s\n", e.what());
-            std::string bt = vm.lastBacktrace.empty() ? vm.backtrace() : vm.lastBacktrace;
-            if (!bt.empty()) fprintf(stderr, "回溯 (最近调用在上):\n%s", bt.c_str());
+            printRuntimeError(vm, "运行时错误", e.what());
             return 1;
         }
         return 0;

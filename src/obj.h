@@ -87,6 +87,9 @@ struct SliceObj : Obj {
 struct ModuleObj : Obj {
     static const ObjType TYPE = ObjType::Module;
     std::string name;
+    // 源码路径（文件模块 / 主脚本），供回溯显示"错在哪个文件"。
+    // 内置模块为空（它们没有帧，不会出现在回溯里）。
+    std::string path;
     std::unordered_map<std::string, Value> attrs;
     // 全局命名空间可被 goroutine 并发读写（OP_LOAD_GLOBAL / OP_STORE_GLOBAL），
     // 用锁保护 attrs，避免 map rehash 与 find 的数据竞争。

@@ -15,7 +15,7 @@ lax <command> [options] [arguments]
 | `lax run <file.x> [args...]` | 编译并运行脚本（VM + JIT） |
 | `lax ast <file.x> [--disasm]` | 输出 AST（JSON）或 IR 反汇编 |
 | `lax build <file.x> [-o out]` | 打包为独立可执行文件 |
-| `lax version` | 打印版本与支持的 JIT 平台 |
+| `lax version` | 打印版本、构建 commit 与支持的 JIT 平台 |
 
 ## 1. `lax run`
 
@@ -131,8 +131,11 @@ lax build app.x --ext extensions/demo.cpp -o app   # 内嵌 mathx 模块
 
 ```text
 x-lang 1.0.0 (lax)
+构建: 926e1da (2026-12-10T12:14:36Z)
 VM + JIT (x86-64/x86-32/arm64/arm32)
 ```
+
+第二行是编译时注入的源码 commit 与 UTC 构建时间（`make` 从 `git rev-parse` 取），用来快速判断「跑的是不是最新代码」：改完源码忘了 `make`、或者 `build/native/lax` 与 `~/.local/bin/lax` 不是同一个文件时，这一行会立刻暴露。
 
 ## 环境变量
 

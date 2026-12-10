@@ -99,6 +99,9 @@ public:
     bool dispatchException(Frame& frame, const Value& exc);
     std::string backtrace();
     std::string lastBacktrace;   // 最内层异常回溯（顶层打印）
+    // 出错位置（最内层帧的文件 / 行），供顶层打印源码行原文
+    std::string lastErrorFile;
+    int lastErrorLine = 0;
 
     const IRProgram* prog = nullptr;
     std::vector<std::string> argv;        // 命令行参数（sys.argv）

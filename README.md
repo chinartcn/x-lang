@@ -65,7 +65,7 @@ print(fib(10))   # 输出 55
 | `lax run <file.x> [args...]`                | 编译并执行（VM + JIT）      |
 | `lax ast <file.x> [--disasm]`               | 输出 AST（JSON）或 IR 反汇编 |
 | `lax build <file.x> [-o out] [--ext e.cpp]` | 打包为独立可执行文件           |
-| `lax version`                               | 版本与平台信息              |
+| `lax version`                               | 版本、构建 commit 与平台信息   |
 
 `run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--jit-threshold N`（热点阈值，1 表示首调即编译，用于测试）、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。详细接口见 [CLI 文档](docs/api/CLI.md)。
 
@@ -109,6 +109,22 @@ GitHub Actions 在每次推送时构建六个平台，测试通过后发布到 [
 ```
 
 脚本根据 `uname -m` 自动选择构建，并在 Termux / Android 下自动改选 `*-bionic` 版本（glibc 二进制在 Android 上会被 seccomp 以 `Bad system call` 杀掉），对 `.tar.gz` 做 SHA256 校验后才覆盖。也可以手动从 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest) 下载对应平台的包解压使用。
+
+### 改动没生效？先看构建 commit
+
+`lax version` 会打印编译时注入的源码 commit：
+
+```text
+$ lax version
+x-lang 1.0.0 (lax)
+构建: 926e1da (2026-12-10T12:14:36Z)
+VM + JIT (x86-64/x86-32/arm64/arm32)
+```
+
+这一行和 `git log -1 --oneline` 一致，才说明跑的是当前源码。两个常见原因：
+
+- **源码树里的 `build/native/lax` 是旧的**：`git pull` 之后要再 `make`（只拉源码不会重编二进制）；
+- **跑的不是同一个文件**：`update.sh` 装到 `~/.local/bin/lax`，源码树的产物在 `build/native/lax`，用 `which lax` / `./build/native/lax version` 确认自己到底在执行哪个。
 
 **构建与源码一致性校验（防 CDN 缓存旧包）**：release 资产是「同名覆盖」的，
 `github.com/.../releases/download/latest/...` 会 302 到 CDN，中途任何一层都可能缓存着

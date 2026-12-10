@@ -98,7 +98,14 @@ SRCS := $(wildcard src/*.cpp)
 OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o)
 DEPS := $(OBJS:.o=.d)
 
-ALL_CXXFLAGS := $(CXXFLAGS) $(ARCH_CXXFLAGS)
+# 构建标识：`lax --version` 会打印出来，用来区分「源码已更新但二进制还是旧的」
+LAX_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
+LAX_BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+ifneq ($(LAX_COMMIT),)
+BUILD_INFO_FLAGS := -DLAX_COMMIT='"$(LAX_COMMIT)"' -DLAX_BUILD_DATE='"$(LAX_BUILD_DATE)"'
+endif
+
+ALL_CXXFLAGS := $(CXXFLAGS) $(ARCH_CXXFLAGS) $(BUILD_INFO_FLAGS)
 
 all: $(BUILD)/lax
 
@@ -138,6 +145,9 @@ arm64-bionic:
 # 编译单元测试（复用所有源码 .o，排除含 main 的 main.o）
 UNIT_SRCS := $(filter-out src/main.cpp,$(SRCS))
 UNIT_OBJS := $(UNIT_SRCS:src/%.cpp=$(BUILD)/test_%.o)
+# 单元测试的 .o 同样要跟踪头文件，否则改了 .h 只重编部分 .o，
+# 两份结构体布局不一致 → 链接出来的测试二进制会以莫名其妙的方式崩（如 SIGFPE）。
+UNIT_DEPS := $(UNIT_OBJS:.o=.d)
 
 $(BUILD)/test_%.o: src/%.cpp | $(BUILD)
 	$(TOOL_CXX) $(ALL_CXXFLAGS) $(SLJIT_INC) -MMD -MP -c -o $@ $<
@@ -159,6 +169,14 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
 	done
+	@echo "== 错误定位 =="
+	@# 子模块里的运行时错误必须报出子模块文件名 + 出错那行源码。
+	@# 过去回溯一律显示主脚本名，导致"报错指向第 N 行，而那行是空行"的误导。
+	@out=$$($(BUILD)/lax run tests/traceback/main.x 2>&1 || true); \
+	if echo "$$out" | grep -q 'File "tests/traceback/helper.x", line 3, in boom' \
+	   && echo "$$out" | grep -q '3 |     return items\[3\]'; then \
+		echo "  [PASS] 回溯文件名与源码行"; \
+	else echo "  [FAIL] 回溯文件名与源码行: $$out"; exit 1; fi
 	@echo "== JIT 一致性 =="
 	@# 三种模式必须逐字节一致：默认阈值 / 强制首调即编译（--jit-threshold 1，
 	@# 让每个函数都真正走 JIT 代码路径）/ 纯解释器。
@@ -234,6 +252,6 @@ crosstool:
 	@TARGET=$(TARGET) CROSSTOOL_DIR=$(CROSSTOOL_DIR) TOOLCHAIN_DIR=$(TOOLCHAIN_DIR) \
 		sh crosstool/build-toolchain.sh
 
--include $(DEPS)
+-include $(DEPS) $(UNIT_DEPS)
 
 .PHONY: all clean test test-unit test-san test-asan crosstool arm arm64 x86-32 arm-bionic arm64-bionic

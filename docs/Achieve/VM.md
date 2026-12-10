@@ -147,7 +147,13 @@ Value doEval(expr, globals);            // 编译为表达式并取结果
 - `XError`（含文件/行/列）用于编译期错误；`RuntimeError` 用于运行时；
 - `VM::callStack` 是 `thread_local vector<Frame*>`，每帧入栈/出栈；
 - `backtrace()` 从栈顶到栈底生成 `File "x", line N, in func` 格式文本；
-- 异常传播时捕获并把最内层回溯存入 `lastBacktrace`，供 CLI 打印；
+  - **文件名取帧所属模块的 `ModuleObj::path`**，不是主脚本名：子模块里的函数
+    过去一律显示主脚本，导致「报错指向 `agent.x` 第 105 行，而那一行是空行」
+    这类误导（行号来自子模块，文件名却来自主脚本）；
+  - 主脚本的 `path` 是 `IRProgram::source_name`；绝对路径落在当前工作目录下时
+    显示成相对路径（`world.x` 而不是 `/home/me/box/world.x`）。
+- 异常传播时捕获并把最内层回溯存入 `lastBacktrace`，同时把最内层帧的文件/行
+  记入 `lastErrorFile` / `lastErrorLine`，供 CLI 在错误消息下面直接打印那一行源码；
 - `runtimeError(msg)` 抛出 `RuntimeError`，位置信息取当前帧的 `lineTable`。
 
 ## 9. 扩展与统计

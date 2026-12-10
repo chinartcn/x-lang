@@ -2,6 +2,7 @@
 #include "vm.h"
 #include "compiler.h"
 #include <cmath>
+#include <unistd.h>   // getcwd（回溯里把绝对路径显示成相对路径）
 
 namespace lax {
 
@@ -68,8 +69,22 @@ void VM::runtimeError(const std::string& msg) {
     throw RuntimeError(msg);
 }
 
+// 回溯里的路径：绝对路径且在当前工作目录下时显示相对路径，
+// 与用户传进来的 "agent.x" 风格一致（"world.x" 而不是 "/home/me/box/world.x"）。
+static std::string displayPath(const std::string& p) {
+    if (p.empty() || p[0] != '/') return p;
+    char buf[4096];
+    if (!getcwd(buf, sizeof buf)) return p;
+    std::string cwd(buf);
+    if (cwd == "/" || cwd.empty()) return p;
+    if (p.size() > cwd.size() + 1 && p.compare(0, cwd.size(), cwd) == 0 && p[cwd.size()] == '/')
+        return p.substr(cwd.size() + 1);
+    return p;
+}
+
 std::string VM::backtrace() {
     std::string out;
+    bool innermost = true;
     for (auto it = callStack.rbegin(); it != callStack.rend(); ++it) {
         Frame* f = *it;
         if (!f || !f->fn) continue;
@@ -84,7 +99,13 @@ std::string VM::backtrace() {
             }
             if (best) lineNo = (int)best;
         }
-        out += strfmt("  File \"", prog ? prog->source_name : "?",
+        // 帧所属模块自带源码路径：子模块里的函数过去一律显示主脚本名，
+        // 导致「报错指向 agent.x 第 105 行，而那一行是空行」这种误导。
+        std::string file = prog ? prog->source_name : "?";
+        if (f->module && !f->module->path.empty()) file = f->module->path;
+        file = displayPath(file);
+        if (innermost) { lastErrorFile = file; lastErrorLine = lineNo; innermost = false; }
+        out += strfmt("  File \"", file,
                       "\", line ", std::to_string(lineNo),
                       ", in ", fnName, "\n");
     }
@@ -1491,6 +1512,7 @@ ModuleObj* VM::loadModule(uint32_t idx) {
         return loadedModules[idx].as<ModuleObj>();
     }
     auto* mod = new ModuleObj(m.name);
+    mod->path = m.path;   // 回溯里据此显示"错在哪个文件"
     // 模块自省（Python 惯例）：__name__ 为模块名，__file__ 为源码路径。
     // 否则 `if __name__ == "__main__":` 这类惯用法在被导入的模块里会 NameError。
     mod->setGlobal("__name__", Value(makeStr(m.name)));
@@ -1591,6 +1613,7 @@ void VM::run(const IRProgram& program) {
     for (auto& [cname, cmethods] : program.concepts)
         conceptMethods[cname] = cmethods;
     auto* mainMod = new ModuleObj(program.source_name);
+    mainMod->path = program.source_name;
     // 主脚本按 Python 惯例是 __main__：`if __name__ == "__main__": main()` 才能生效。
     mainMod->setGlobal("__name__", Value(makeStr("__main__")));
     if (!program.source_name.empty())
