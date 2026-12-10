@@ -134,6 +134,9 @@ public:
     // 那一份语义（VM::opXxx），所以两边行为逐字节一致。
     // 返回新 sp；<0 表示出错（跳 helperL）。ipOff 用于出错时的行号。
     virtual void auxOp(uint32_t op, uint64_t operand, uint32_t ipOff, size_t helperL) = 0;
+    // 同上，但直接调用指定的助手函数（fn 签名与 lax_jit_op 相同）。
+    // 属性/下标这类高频指令走这里，省掉 lax_jit_op 里的 switch 分派。
+    virtual void auxCall(void* fn, uint64_t operand, uint32_t ipOff, size_t helperL) = 0;
     // for 循环：lax_jit_for_iter 返回 (newsp<<1)|hasMore，-1 出错；
     // hasMore==0 时跳 exitL（迭代器已被助手弹出）。
     virtual void forIter(uint32_t ipOff, size_t exitL, size_t helperL) = 0;

@@ -277,6 +277,19 @@ public:
         op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
     }
 
+    // 直连助手：fn 是 (VM*, Frame*, sp, operand) → newsp 的 C 函数
+    void auxCall(void* fn, uint64_t operand, uint32_t ipOff, size_t helperL) override {
+        if (!c) return;
+        storeImm(R_FRAME, (sljit_sw)g_ipOff, (sljit_sw)ipOff);
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
+        op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
+        op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM, (sljit_sw)(int64_t)operand);
+        callC(fn, SLJIT_ARGS4(W, W, W, W, W));
+        jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
+        op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
+    }
+
     // for 循环：返回值 = (newsp << 1) | hasMore，-1 出错
     void forIter(uint32_t ipOff, size_t exitL, size_t helperL) override {
         if (!c) return;

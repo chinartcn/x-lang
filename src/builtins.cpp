@@ -987,20 +987,20 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             return Value(m2);
         };
 
-        vm.registerBuiltinInModule(m, "match", [ensurePattern](VM&, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+        vm.registerBuiltinInModule(m, "match", [ensurePattern](VM& v, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(v, a.pos[0]);
             return makeRegexMatch(p, strValue(a.pos[1]), 1);
         });
-        vm.registerBuiltinInModule(m, "search", [ensurePattern](VM&, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+        vm.registerBuiltinInModule(m, "search", [ensurePattern](VM& v, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(v, a.pos[0]);
             return makeRegexMatch(p, strValue(a.pos[1]), 0);
         });
-        vm.registerBuiltinInModule(m, "fullmatch", [ensurePattern](VM&, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+        vm.registerBuiltinInModule(m, "fullmatch", [ensurePattern](VM& v, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(v, a.pos[0]);
             return makeRegexMatch(p, strValue(a.pos[1]), 2);
         });
-        vm.registerBuiltinInModule(m, "findall", [ensurePattern](VM&, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+        vm.registerBuiltinInModule(m, "findall", [ensurePattern](VM& v, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(v, a.pos[0]);
             std::string subj = strValue(a.pos[1]);
             auto* r = new ListObj();
             auto* re = static_cast<std::regex*>(p->regex);
@@ -1021,8 +1021,8 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             }
             return Value(r);
         });
-        vm.registerBuiltinInModule(m, "finditer", [ensurePattern](VM&, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+        vm.registerBuiltinInModule(m, "finditer", [ensurePattern](VM& v, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(v, a.pos[0]);
             std::string subj = strValue(a.pos[1]);
             auto* r = new ListObj();
             auto* re = static_cast<std::regex*>(p->regex);
@@ -1041,8 +1041,8 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             }
             return Value(r);
         });
-        vm.registerBuiltinInModule(m, "sub", [ensurePattern](VM&, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+        vm.registerBuiltinInModule(m, "sub", [ensurePattern](VM& v, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(v, a.pos[0]);
             std::string repl = strValue(a.pos[1]);
             std::string subj = strValue(a.pos[2]);
             // 替换中 \1 组引用（简化：$1 或 \1）
@@ -1074,8 +1074,8 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             result += subj.substr(last);
             return Value(new StrObj(result));
         });
-        vm.registerBuiltinInModule(m, "split", [ensurePattern](VM&, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(*(VM*)nullptr, a.pos[0]);
+        vm.registerBuiltinInModule(m, "split", [ensurePattern](VM& v, CallArgs& a) -> Value {
+            PatternObj* p = ensurePattern(v, a.pos[0]);
             std::string subj = strValue(a.pos[1]);
             auto* r = new ListObj();
             auto begin = std::sregex_token_iterator(subj.begin(), subj.end(),

@@ -79,6 +79,8 @@ struct FrameHold {
 
 // 活动帧（每线程独立——goroutine 支持）
 thread_local std::vector<Frame*> VM::callStack;
+// 当前程序（每线程独立——见 vm.h 的说明）
+thread_local const IRProgram* VM::prog = nullptr;
 // goroutine 标志（每线程独立）；主线程初值 false，子线程在入口置 true
 thread_local bool VM::inGoroutine = false;
 
@@ -1125,9 +1127,13 @@ Value VM::execute(Frame& frame) {
                         // 共享状态由 shared_ptr 持有，句柄丢弃也不影响任务完成。
                         auto state = std::make_shared<TaskState>();
                         auto* task = new TaskObj(state);
-                        task->thread = std::thread([this, callable, args, state]() mutable {
+                        // prog 是 thread_local：必须在创建线程里取出当前值，
+                        // 再带进子线程（见 vm.h）。
+                        const IRProgram* spawnProg = prog;
+                        task->thread = std::thread([this, callable, args, state, spawnProg]() mutable {
                             // 每线程独立标志：子线程禁用 JIT，避免并发写 JIT 引擎
                             inGoroutine = true;
+                            prog = spawnProg;   // 子线程的"当前程序"从这里起步
                             Value result;
                             std::string error;
                             Value raised;

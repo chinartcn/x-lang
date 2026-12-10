@@ -94,6 +94,8 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 - 异常经 `XError` / `RuntimeError` 抛出，`callStack`（`thread_local`）记录活动帧用于回溯；
 - `OP_RETURN` 前按 LIFO 执行 `defer` 列表。
 
+**帧复用。** 每次调用都新建 `Frame` 意味着 4 个 vector 的分配与释放。`callFunction` 改为从线程本地空闲帧池取帧，归还时只 `clear()`、保留 capacity（`FrameHold` 用 RAII 保证 bindArgs 抛错、JIT 报错、执行中抛异常等所有路径都会归还）。安全性依赖 `execute()` 在所有出口都把 `&frame` 从 `callStack` 弹出——帧归还时不可能还有指针指向它。
+
 ### 4.2 对象模型
 
 运行时值 `Value` 是 16 字节的 tagged union：`tag`（`NONE/BOOL/INT/FLOAT/OBJ`）+ 8 字节载荷（bool / int64 / double / `Obj*`）。标量直接内联，对象通过侵入式引用计数管理。
@@ -103,6 +105,17 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 **名字 id。** 实例属性表与模块全局表的键不是 `std::string`，而是 `internUid(name)` 得到的 32 位整数。名字在编译期就知道，`IRProgram::nameIds` 在构建/反序列化时一次性翻译，运行期 `LOAD_ATTR` / `STORE_ATTR` / `LOAD_GLOBAL` 只碰整数——不再每次重算字符串哈希、不再比较字符串。这是属性/全局访问的主要成本所在，采样证实占原运行时间 10% 以上。慢路径（反射、`getattr`、内建模块注册）仍按字符串调用，内部 intern 一次。
 
 **内建方法的单例派发。** `lst.append` 这类方法在"方法调用"语义下（`LOAD_METHOD`）不分配绑定对象：`loadAttr` 回传 `(派发函数, self)`，`CALL_METHOD` 把 `self` 作为第 0 个位置参数压入，派发函数取回后转调真实实现。派发函数按 `(类型, 方法)` 在全局开放寻址表里缓存（键是主表 `NativeMethod` 节点的地址，读路径无锁），一次分配、永久复用。值的取值语义（`x.append` 存下来再调用）仍走每次分配的 `BoundMethod`。
+
+**实例布局：隐藏类（Shape）。** 实例不是哈希表，而是 `Shape* + 值槽数组`：
+
+- `Shape` 不可变、全进程唯一（同一组字段、同一顺序只有一个 `Shape` 对象），字段名 id → 槽下标的映射一次算好；因此「`Shape` 指针相同 ⇒ 布局相同」，可以直接拿指针当缓存键。
+- 加字段沿 `Shape` 的转移边换一个新 `Shape`，转移边按 `(父 Shape, uid)` 缓存；删字段重建一个不含该字段的 `Shape`（罕见，按内容 intern 复用）。
+- 槽查找前有线程本地 inline cache（形状 + 字段名 → 槽，两次比较即命中），`self.x` 最终落到一次数组下标。
+- **不变量**：实例布局完全由它的 `Shape` 决定，任何字段增删都必须换成新 `Shape`，绝不原地改字段集合——否则同名不同布局的实例会共用 `Shape`，属性读写错位。`__dict__` / `dir()` / 反射按 `shape->uids` + `slots` 重建。
+
+`ClassObj::methods` / `attrs` 的键同样是名字 id：方法解析是「先查实例槽、未命中再查类」的第二跳，每次方法调用都要走一遍。
+
+**小对象分配器（`alloc.cpp`）。** 同一份脚本一次运行有千万级 `new/delete`，其中 ≤64 字节占八成。分配器起步 `mmap` 1GiB 虚拟地址（`MAP_NORESERVE`，物理页按需提交），按 64KiB 切 chunk，每个 chunk 只服务一个尺寸类，chunk 首字节记下类编号——释放时用「地址 & ~(64K-1)」直接取回，**不需要对象头**，也就不会给每个对象多付 16 字节。每线程每尺寸类一条侵入式空闲链表，分配 = 弹链表 / 指针加法，释放 = 压链表，全程无锁无系统调用。区域外的指针一律交回 `free()`，所以大对象和区域耗尽后的退路（普通 malloc）不会被误判。sanitizer 构建（ASAN/TSAN）下自动关闭，否则它们看不到真实的 malloc/free。
 
 **字符串常量缓存。** `IRProgram::strCache` 为每个字符串常量留一个 `void*` 槽（元素是 `StrObj*`），首次推送时 `new` 并在槽内用 CAS 发布；缓存持有一份常驻引用，所以已发布对象永不释放，goroutine 并发读也安全。
 
@@ -152,7 +165,11 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 | `await` | `OP_AWAIT` 驱动生成器执行到完成，取最后一个 `yield` 值；非生成器直接返回 |
 | `defer` | 调用与参数压入当前帧的 `defers`，`OP_RETURN` 时逆序执行 |
 
-线程安全方面：对象引用计数默认走**非原子**加减（单线程程序的成本与 CPython 相同），`OP_GO` 在创建线程之前把 `g_sharedRefs` 置位，此后所有 incref/decref 切换到原子路径，且永不回退——所以切换不会丢失任何一次计数修改。`callStack` 与 `inGoroutine` 为 `thread_local`；`ModuleObj.attrs` 与 `JitEngine` 状态均加锁保护；模块加载使用 `modMutex`；用户级共享可变状态通过 `Lock()` 同步原语显式保护。
+线程安全方面：对象引用计数默认走**非原子**加减（单线程程序的成本与 CPython 相同），`OP_GO` 在创建线程之前把 `g_sharedRefs` 置位，此后所有 incref/decref 切换到原子路径，且永不回退——所以切换不会丢失任何一次计数修改。`callStack`、`inGoroutine`、`prog` 均为 `thread_local`；`ModuleObj.attrs` 与 `JitEngine` 状态均加锁保护；模块加载使用 `modMutex`；用户级共享可变状态通过 `Lock()` 同步原语显式保护。
+
+**「当前程序」（`VM::prog`）为什么必须是 `thread_local`。** `exec`/`eval` 会动态编译新程序，被调用的函数可能属于另一个 `IRProgram`，于是 `callFunction` 用 `ProgScope` 在调用期间切换「当前程序」以取对常量池/名字池。它原本是 VM 的普通成员，goroutine 线程里的 `ProgScope` 与主线程同时写同一字段，是 TSAN 直接报出的数据竞争（子线程可能读到主线程切换后的错误常量池）。改成每线程一份后，主线程与每个 goroutine 各有一份「当前程序」：子线程在入口继承创建者的值（`OP_GO` 里取出 `prog` 再带进新线程），此后各自的切换互不可见。
+
+注意 `counter += 1` 是「读-改-写」三步，语言不提供原子自增，跨 goroutine 的共享累加必须显式 `Lock()`——`tests/concurrency_api.x` 早期就因此随机失败。
 
 ## 6. 模块与扩展
 

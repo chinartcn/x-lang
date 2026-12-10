@@ -180,7 +180,17 @@ public:
     std::string lastErrorFile;
     int lastErrorLine = 0;
 
-    const IRProgram* prog = nullptr;
+    // 「当前正在执行的程序」（常量池/名字池/模块表的来源）。
+    //
+    // 必须是 thread_local，不能是普通成员：exec/eval 会动态编译新程序，
+    // 被调用的函数可能属于另一个 IRProgram，于是 callFunction 用 ProgScope
+    // 在调用期间切换它。goroutine 是真线程，如果 prog 是 VM 的普通成员，
+    // 子线程的 ProgScope 就会和主线程同时写同一个字段 —— TSAN 报的正是
+    // 这条数据竞争（会导致子线程读到主线程切换后的错误常量池）。
+    //
+    // 变成每线程一份以后：主线程有主线程的"当前程序"，每个 goroutine
+    // 线程进入时继承创建者的程序，之后各自的切换互不可见。
+    static thread_local const IRProgram* prog;
     std::vector<std::string> argv;        // 命令行参数（sys.argv）
     // 活动帧（回溯）——thread_local：goroutine 线程各自独立
     static thread_local std::vector<Frame*> callStack;

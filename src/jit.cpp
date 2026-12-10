@@ -258,10 +258,13 @@ struct SpScope {
 };
 }   // namespace
 
-extern "C" int64_t lax_jit_op(VM* vm, Frame* f, int64_t sp, int64_t opAndOperand) {
+// 同一个函数体按指令特化成独立实例：直连版本（lax_jit_load_attr 等）调用时
+// OP 是编译期常量，整个 switch 会被折叠掉一条分支都不剩；通用入口
+// lax_jit_op 仍然保留，给不常用的指令用。
+template <uint32_t OP>
+static inline int64_t jitAux(VM* vm, Frame* f, int64_t sp, uint32_t operand) {
+
     try {
-        const uint32_t op = (uint32_t)(opAndOperand & 0xFF);
-        const uint32_t operand = (uint32_t)((uint64_t)opAndOperand >> 8);
         const size_t cap = f->stack.size();
         const int64_t spN = sp / 16;
         if (spN < 0 || (size_t)spN > cap) {
@@ -269,7 +272,7 @@ extern "C" int64_t lax_jit_op(VM* vm, Frame* f, int64_t sp, int64_t opAndOperand
             return -1;
         }
         SpScope scope(f, spN);
-        switch (op) {
+        switch (OP) {
             case OP_PUSH_CONST: vm->opPushStrConst(*f, operand); break;
             case OP_LOAD_ATTR: vm->opLoadAttr(*f, operand); break;
             case OP_STORE_ATTR: vm->opStoreAttr(*f, operand); break;
@@ -283,7 +286,7 @@ extern "C" int64_t lax_jit_op(VM* vm, Frame* f, int64_t sp, int64_t opAndOperand
             case OP_GET_ITER: vm->opGetIter(*f); break;
             case OP_BUILD_LIST: case OP_BUILD_TUPLE:
             case OP_BUILD_SET: case OP_BUILD_DICT:
-                vm->opBuildContainer(*f, (uint8_t)op, (uint16_t)operand);
+                vm->opBuildContainer(*f, (uint8_t)OP, (uint16_t)operand);
                 break;
             case OP_UNPACK_SEQUENCE: vm->opUnpack(*f, (uint16_t)operand); break;
             // operand 这里是"指令起始偏移"：nDefaults/nFree 是变长操作数，
@@ -320,6 +323,50 @@ extern "C" int64_t lax_jit_op(VM* vm, Frame* f, int64_t sp, int64_t opAndOperand
     } catch (XError& e) {
         g_jitError = e.what();
         return -1;
+    }
+}
+
+// 直连助手：属性/下标访问是 JIT 里最频繁的非标量指令，走这里可以省掉
+// lax_jit_op 的 switch 分派和操作数拆包。
+#define LAX_JIT_AUX_ENTRY(name, opcode)                                     \
+    extern "C" int64_t name(VM * vm, Frame * f, int64_t sp, int64_t operand) { \
+        return jitAux<opcode>(vm, f, sp, (uint32_t)(uint64_t)operand);       \
+    }
+LAX_JIT_AUX_ENTRY(lax_jit_load_attr, OP_LOAD_ATTR)
+LAX_JIT_AUX_ENTRY(lax_jit_store_attr, OP_STORE_ATTR)
+LAX_JIT_AUX_ENTRY(lax_jit_load_method, OP_LOAD_METHOD)
+LAX_JIT_AUX_ENTRY(lax_jit_load_index, OP_LOAD_INDEX)
+LAX_JIT_AUX_ENTRY(lax_jit_store_index, OP_STORE_INDEX)
+LAX_JIT_AUX_ENTRY(lax_jit_get_iter, OP_GET_ITER)
+#undef LAX_JIT_AUX_ENTRY
+
+extern "C" int64_t lax_jit_op(VM* vm, Frame* f, int64_t sp, int64_t opAndOperand) {
+    const uint32_t op = (uint32_t)(opAndOperand & 0xFF);
+    const uint32_t operand = (uint32_t)((uint64_t)opAndOperand >> 8);
+    switch (op) {
+        case OP_PUSH_CONST: return jitAux<OP_PUSH_CONST>(vm, f, sp, operand);
+        case OP_LOAD_ATTR: return jitAux<OP_LOAD_ATTR>(vm, f, sp, operand);
+        case OP_STORE_ATTR: return jitAux<OP_STORE_ATTR>(vm, f, sp, operand);
+        case OP_LOAD_METHOD: return jitAux<OP_LOAD_METHOD>(vm, f, sp, operand);
+        case OP_LOAD_INDEX: return jitAux<OP_LOAD_INDEX>(vm, f, sp, operand);
+        case OP_STORE_INDEX: return jitAux<OP_STORE_INDEX>(vm, f, sp, operand);
+        case OP_LOAD_CELL: return jitAux<OP_LOAD_CELL>(vm, f, sp, operand);
+        case OP_STORE_CELL: return jitAux<OP_STORE_CELL>(vm, f, sp, operand);
+        case OP_LOAD_DEREF: return jitAux<OP_LOAD_DEREF>(vm, f, sp, operand);
+        case OP_STORE_DEREF: return jitAux<OP_STORE_DEREF>(vm, f, sp, operand);
+        case OP_GET_ITER: return jitAux<OP_GET_ITER>(vm, f, sp, operand);
+        case OP_BUILD_LIST: return jitAux<OP_BUILD_LIST>(vm, f, sp, operand);
+        case OP_BUILD_TUPLE: return jitAux<OP_BUILD_TUPLE>(vm, f, sp, operand);
+        case OP_BUILD_SET: return jitAux<OP_BUILD_SET>(vm, f, sp, operand);
+        case OP_BUILD_DICT: return jitAux<OP_BUILD_DICT>(vm, f, sp, operand);
+        case OP_UNPACK_SEQUENCE: return jitAux<OP_UNPACK_SEQUENCE>(vm, f, sp, operand);
+        case OP_MAKE_FUNCTION: return jitAux<OP_MAKE_FUNCTION>(vm, f, sp, operand);
+        case OP_DUP2: return jitAux<OP_DUP2>(vm, f, sp, operand);
+        case OP_DELETE_INDEX: return jitAux<OP_DELETE_INDEX>(vm, f, sp, operand);
+        case OP_DELETE_ATTR: return jitAux<OP_DELETE_ATTR>(vm, f, sp, operand);
+        default:
+            g_jitError = "内部错误：JIT 不支持的辅助指令";
+            return -1;
     }
 }
 
@@ -742,11 +789,28 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             }
             case OP_NOP: break;
             // ---- 通用辅助指令（语义 = VM::opXxx，与解释器同一份实现）----
-            case OP_LOAD_ATTR: case OP_STORE_ATTR: case OP_LOAD_METHOD:
+            // 高频指令：直连专用助手（省掉 lax_jit_op 的分派）
+            case OP_LOAD_ATTR:
+                a->auxCall((void*)&lax_jit_load_attr, d.u32a, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_STORE_ATTR:
+                a->auxCall((void*)&lax_jit_store_attr, d.u32a, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_LOAD_METHOD:
+                a->auxCall((void*)&lax_jit_load_method, d.u32a, (uint32_t)(ip + 1), a->errLabel);
+                break;
             case OP_DELETE_ATTR:
                 a->auxOp(d.op, d.u32a, (uint32_t)(ip + 1), a->errLabel);
                 break;
-            case OP_LOAD_INDEX: case OP_STORE_INDEX: case OP_GET_ITER:
+            case OP_LOAD_INDEX:
+                a->auxCall((void*)&lax_jit_load_index, 0, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_STORE_INDEX:
+                a->auxCall((void*)&lax_jit_store_index, 0, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_GET_ITER:
+                a->auxCall((void*)&lax_jit_get_iter, 0, (uint32_t)(ip + 1), a->errLabel);
+                break;
             case OP_DUP2: case OP_DELETE_INDEX:
                 a->auxOp(d.op, 0, (uint32_t)(ip + 1), a->errLabel);
                 break;

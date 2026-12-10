@@ -53,10 +53,16 @@ lock.release()
 assert lock.try_acquire() == True
 lock.release()
 
+# counter += 1 是「读-改-写」三步，四个 goroutine 并发执行时必然可能丢更新
+# （语言本身不提供原子自增），所以这里用 Lock 显式同步 —— 否则这条断言
+# 会随机失败，被测的其实是"调度运气"而不是并发能力。
 counter = 0
+clock = Lock()
 def bump():
     global counter
+    clock.acquire()
     counter += 1
+    clock.release()
 tasks = []
 for i in range(4):
     tasks.append(go bump())
