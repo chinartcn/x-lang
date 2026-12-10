@@ -1,0 +1,263 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "x-lang",
+  "scopeName": "source.xlang",
+  "fileTypes": ["x"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#decorators" },
+    { "include": "#strings" },
+    { "include": "#constants" },
+    { "include": "#keywords" },
+    { "include": "#type-keywords" },
+    { "include": "#builtin-functions" },
+    { "include": "#builtin-types" },
+    { "include": "#definition-names" },
+    { "include": "#annotations" },
+    { "include": "#numbers" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.xlang",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "decorators": {
+      "patterns": [
+        {
+          "name": "meta.decorator.xlang",
+          "match": "^(\\s*)(@)([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)",
+          "captures": {
+            "2": { "name": "punctuation.definition.decorator.xlang" },
+            "3": { "name": "entity.name.function.decorator.xlang" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "include": "#fstring-triple-double" },
+        { "include": "#fstring-triple-single" },
+        { "include": "#string-triple-double" },
+        { "include": "#string-triple-single" },
+        { "include": "#fstring-double" },
+        { "include": "#fstring-single" },
+        { "include": "#raw-double" },
+        { "include": "#raw-single" },
+        { "include": "#string-double" },
+        { "include": "#string-single" }
+      ]
+    },
+    "string-escapes": {
+      "patterns": [
+        {
+          "name": "constant.character.escape.xlang",
+          "match": "\\\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|[abfnrtv\\\\'\"0])"
+        }
+      ]
+    },
+    "fstring-interpolation": {
+      "patterns": [
+        {
+          "name": "meta.embedded.expression.xlang",
+          "begin": "\\{",
+          "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.xlang" } },
+          "endCaptures": { "0": { "name": "punctuation.section.embedded.end.xlang" } },
+          "patterns": [
+            { "include": "#constants" },
+            { "include": "#keywords" },
+            { "include": "#builtin-functions" },
+            { "include": "#builtin-types" },
+            { "include": "#numbers" },
+            { "include": "#operators" }
+          ]
+        }
+      ]
+    },
+    "fstring-double": {
+      "name": "string.interpolated.xlang",
+      "begin": "\\bf\"",
+      "end": "\"",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.xlang" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.xlang" } },
+      "patterns": [
+        { "include": "#string-escapes" },
+        { "include": "#fstring-interpolation" }
+      ]
+    },
+    "fstring-single": {
+      "name": "string.interpolated.xlang",
+      "begin": "\\bf'",
+      "end": "'",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.xlang" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.xlang" } },
+      "patterns": [
+        { "include": "#string-escapes" },
+        { "include": "#fstring-interpolation" }
+      ]
+    },
+    "fstring-triple-double": {
+      "name": "string.interpolated.xlang",
+      "begin": "\\bf\"\"\"",
+      "end": "\"\"\"",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.xlang" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.xlang" } },
+      "patterns": [
+        { "include": "#string-escapes" },
+        { "include": "#fstring-interpolation" }
+      ]
+    },
+    "fstring-triple-single": {
+      "name": "string.interpolated.xlang",
+      "begin": "\\bf'''",
+      "end": "'''",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.xlang" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.xlang" } },
+      "patterns": [
+        { "include": "#string-escapes" },
+        { "include": "#fstring-interpolation" }
+      ]
+    },
+    "raw-double": {
+      "name": "string.raw.xlang",
+      "match": "\\br\"[^\"]*\""
+    },
+    "raw-single": {
+      "name": "string.raw.xlang",
+      "match": "\\br'[^']*'"
+    },
+    "string-triple-double": {
+      "name": "string.quoted.triple.double.xlang",
+      "begin": "\"\"\"",
+      "end": "\"\"\"",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.xlang" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.xlang" } },
+      "patterns": [ { "include": "#string-escapes" } ]
+    },
+    "string-triple-single": {
+      "name": "string.quoted.triple.single.xlang",
+      "begin": "'''",
+      "end": "'''",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.xlang" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.xlang" } },
+      "patterns": [ { "include": "#string-escapes" } ]
+    },
+    "string-double": {
+      "name": "string.quoted.double.xlang",
+      "begin": "\"",
+      "end": "\"",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.xlang" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.xlang" } },
+      "patterns": [ { "include": "#string-escapes" } ]
+    },
+    "string-single": {
+      "name": "string.quoted.single.xlang",
+      "begin": "'",
+      "end": "'",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.xlang" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.xlang" } },
+      "patterns": [ { "include": "#string-escapes" } ]
+    },
+    "constants": {
+      "name": "constant.language.xlang",
+      "match": "\\b(True|False|None)\\b"
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.import.xlang",
+          "match": "\\b(import|from|as)\\b"
+        },
+        {
+          "name": "keyword.control.conditional.xlang",
+          "match": "\\b(if|elif|else|match|case|switch)\\b"
+        },
+        {
+          "name": "keyword.control.loop.xlang",
+          "match": "\\b(for|while|break|continue|pass)\\b"
+        },
+        {
+          "name": "keyword.control.flow.xlang",
+          "match": "\\b(return|yield|global|nonlocal|lambda|assert)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.xlang",
+          "match": "\\b(and|or|not|in|is)\\b"
+        },
+        {
+          "name": "keyword.control.async.xlang",
+          "match": "\\b(async|await|go|defer|select|chan)\\b"
+        }
+      ]
+    },
+    "type-keywords": {
+      "patterns": [
+        {
+          "name": "storage.type.xlang",
+          "match": "\\b(def|class|interface|enum|concept|constexpr)\\b"
+        },
+        {
+          "name": "keyword.operator.type.xlang",
+          "match": "\\b(implements|satisfies|instanceof|Object)\\b"
+        }
+      ]
+    },
+    "builtin-functions": {
+      "name": "support.function.builtin.xlang",
+      "match": "\\b(abs|all|any|bin|callable|chr|compile|delattr|dir|enumerate|eval|exec|filter|format|getattr|globals|hasattr|hash|hex|id|input|int|isinstance|issubclass|iter|len|locals|Lock|make|map|max|min|next|object|oct|open|ord|pow|print|repr|reversed|round|setattr|sleep1ms|sorted|sum|type|zip)\\b(?=\\s*\\()"
+    },
+    "builtin-types": {
+      "name": "support.type.builtin.xlang",
+      "match": "\\b(int|float|str|bool|list|dict|set|tuple|bytes|range|object)\\b"
+    },
+    "definition-names": {
+      "patterns": [
+        {
+          "match": "\\b(def|class|interface|enum|concept)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": { "name": "storage.type.xlang" },
+            "2": { "name": "entity.name.type.xlang" }
+          }
+        }
+      ]
+    },
+    "annotations": {
+      "name": "meta.annotation.xlang",
+      "match": "\\b(as|satisfies|implements)\\s+([A-Za-z_][\\w.\\[\\], |]*)"
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.xlang",
+          "match": "\\b(0[xX][0-9A-Fa-f_]+|0[oO][0-7_]+|0[bB][01_]+)\\b"
+        },
+        {
+          "name": "constant.numeric.float.xlang",
+          "match": "\\b\\d[\\d_]*(\\.[\\d_]+)?([eE][+-]?\\d+)?\\b|\\B\\.[\\d_]+([eE][+-]?\\d+)?\\b"
+        }
+      ]
+    },
+    "operators": {
+      "name": "keyword.operator.xlang",
+      "match": "(<<=|>>=|\\*\\*=|//=|==|!=|<=|>=|\\*\\*|//|<<|>>|->|:=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|&&|\\|\\||[-+*/%<>=!~&|^])"
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.xlang",
+          "match": "[,;:]"
+        },
+        {
+          "name": "meta.brace.xlang",
+          "match": "[{}\\[\\]()]"
+        }
+      ]
+    }
+  }
+}

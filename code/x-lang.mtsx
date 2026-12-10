@@ -1,0 +1,173 @@
+// require MT >= 2.16.0
+// x-lang 语法高亮（MT 管理器）
+// 规则顺序遵循「更长/更具体在前」：三引号 > 单引号，f-string > raw > 普通字符串
+{
+    name: ["x-lang", ".x"]
+    hide: false
+    ignoreCase: false
+
+    styles: [
+        // keyword / keyword2 / type / string / number / operator 等为 MT 内置风格，直接使用
+        "xBuiltin", #0B7A4B, #7EC8A0                  // 内置函数
+        "xDeco",    #9C27B0, #CE93D8, @B              // 装饰器
+        "xDefName", #6A1B9A, #B39DDB                  // 定义名（def/class...）
+    ]
+
+    comment: {startsWith: "#"}
+    bracketPairs: ["{}", "[]", "()"]
+
+    defines: [
+        // 字符串转义
+        "esc": /\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|[abfnrtv\\'\"0])/
+        // f-string 插值内部可再高亮的关键字
+        "fexprKw": keywordsToRegex(
+            "True False None and or not in is"
+            "int float str bool list dict set tuple"
+        )
+    ]
+
+    contains: [
+
+        // ---------- f-string（插值字符串），最长前缀优先 ----------
+        {
+            start: {match: /\bf"""/}
+            end: {match: /"""/}
+            style: "string"
+            contains: [
+                {include: "esc"}
+                {
+                    match: /\{([^{}]*)\}/
+                    0: "meta"
+                    1: {match: include("fexprKw"), 0: "constant"}
+                    1: {match: /\d[\d_]*/, 0: "number"}
+                }
+            ]
+        }
+        {
+            start: {match: /\bf'''/}
+            end: {match: /'''/}
+            style: "string"
+            contains: [
+                {include: "esc"}
+                {
+                    match: /\{([^{}]*)\}/
+                    0: "meta"
+                    1: {match: include("fexprKw"), 0: "constant"}
+                    1: {match: /\d[\d_]*/, 0: "number"}
+                }
+            ]
+        }
+        {
+            start: {match: /\bf"/}
+            end: {match: /"/}
+            style: "string"
+            contains: [
+                {include: "esc"}
+                {
+                    match: /\{([^{}]*)\}/
+                    0: "meta"
+                    1: {match: include("fexprKw"), 0: "constant"}
+                    1: {match: /\d[\d_]*/, 0: "number"}
+                }
+            ]
+        }
+        {
+            start: {match: /\bf'/}
+            end: {match: /'/}
+            style: "string"
+            contains: [
+                {include: "esc"}
+                {
+                    match: /\{([^{}]*)\}/
+                    0: "meta"
+                    1: {match: include("fexprKw"), 0: "constant"}
+                    1: {match: /\d[\d_]*/, 0: "number"}
+                }
+            ]
+        }
+
+        // ---------- raw 字符串（r"..." / r'...'）----------
+        {match: /\br"[^"\r\n]*"/, 0: "string"}
+        {match: /\br'[^'\r\n]*'/, 0: "string"}
+
+        // ---------- 普通字符串（三引号优先）----------
+        {
+            start: {match: /"""/}
+            end: {match: /"""/}
+            style: "string"
+            contains: [ {include: "esc"} ]
+        }
+        {
+            start: {match: /'''/}
+            end: {match: /'''/}
+            style: "string"
+            contains: [ {include: "esc"} ]
+        }
+        {
+            start: {match: /"/}
+            end: {match: /"/}
+            style: "string"
+            contains: [ {include: "esc"} ]
+        }
+        {
+            start: {match: /'/}
+            end: {match: /'/}
+            style: "string"
+            contains: [ {include: "esc"} ]
+        }
+
+        // ---------- 装饰器 ----------
+        {match: /(?m)^[ \t]*@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*/, 0: "xDeco"}
+
+        // ---------- 常量 ----------
+        {match: /\b(True|False|None)\b/, 0: "constant"}
+
+        // ---------- 定义名：def / class / interface / enum / concept ----------
+        {
+            match: /\b(def|class|interface|enum|concept)\s+([A-Za-z_]\w*)/
+            1: "keyword2"
+            2: "xDefName"
+        }
+
+        // ---------- 内置函数（后跟左括号才高亮）----------
+        {
+            match: keywordsToRegex(
+                "abs all any bin callable chr compile delattr dir enumerate"
+                "eval exec filter format getattr globals hasattr hash hex id"
+                "input int isinstance issubclass iter len locals Lock make map"
+                "max min next object oct open ord pow print repr reversed round"
+                "setattr sleep1ms sorted sum type zip"
+            ) + /(?=\()/
+            0: "xBuiltin"
+        }
+
+        // ---------- 内置类型 ----------
+        {match: /\b(int|float|str|bool|list|dict|set|tuple|bytes|range|object)\b/, 0: "type"}
+
+        // ---------- 关键字 ----------
+        {match: keywordsToRegex("if elif else match case switch"), 0: "keyword"}
+        {match: keywordsToRegex("for while break continue pass return yield"), 0: "keyword"}
+        {match: keywordsToRegex("import from as global nonlocal lambda assert"), 0: "keyword"}
+        {match: keywordsToRegex("and or not in is"), 0: "keyword"}
+        {match: keywordsToRegex("async await go defer select chan"), 0: "keyword"}
+        // 声明与类型关键字
+        {match: keywordsToRegex("def class interface enum concept constexpr"), 0: "keyword2"}
+        {match: keywordsToRegex("implements satisfies instanceof Object"), 0: "keyword2"}
+
+        // ---------- 类型注解 ----------
+        {
+            match: /\b(as|satisfies|implements)\s+([A-Za-z_][\w.\[\], |]*)/
+            1: "keyword2"
+            2: "type"
+        }
+
+        // ---------- 数字（二进制/八进制/十六进制/十进制/浮点/科学计数/下划线）----------
+        {
+            number: "2|8|10|16|F|E|_"
+            style: "number"
+        }
+
+        // ---------- 运算符 ----------
+        {match: /<<=|>>=|\*\*=|\/\/=|==|!=|<=|>=|\*\*|\/\/|<<|>>|->|:=|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|&&|\|\||[-+*\/%<>=!~&|^]/, 0: "operator"}
+    ]
+}
