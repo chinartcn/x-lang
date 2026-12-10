@@ -492,7 +492,7 @@ static ModuleObj* modMath(VM& vm) {
     vm.registerBuiltinInModule(m, "hypot", [](VM&, CallArgs& a) -> Value {
         return Value(hypot(num(arg(a, 0, "x")), num(arg(a, 1, "y")))); });
     vm.registerBuiltinInModule(m, "fmod", [](VM&, CallArgs& a) -> Value {
-        return Value(fmod(num(arg(a, 0, "x")), num(arg(a, 1, "y")))); });
+        return Value(laxFmod(num(arg(a, 0, "x")), num(arg(a, 1, "y")))); });
     vm.registerBuiltinInModule(m, "trunc", [](VM&, CallArgs& a) -> Value {
         return Value((int64_t)trunc(num(arg(a, 0, "x")))); });
     vm.registerBuiltinInModule(m, "copysign", [](VM&, CallArgs& a) -> Value {
@@ -1668,7 +1668,7 @@ static ModuleObj* modDatetime(VM& vm) {
             auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->attrs[n] = Value(fn); };
         add("total_seconds", [secs](VM&, CallArgs&) -> Value { return Value(*secs); });
         inst->attrs["days"] = Value((int64_t)(*secs / 86400));
-        inst->attrs["seconds"] = Value((int64_t)fmod(*secs, 86400));
+        inst->attrs["seconds"] = Value((int64_t)laxFmod(*secs, 86400));
         return Value(inst);
     });
     return m;

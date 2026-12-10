@@ -1,6 +1,7 @@
 // common.h - x-lang 基础定义与工具
 #pragma once
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <cstdio>
 #include <cctype>
@@ -24,6 +25,19 @@
 #include <atomic>
 
 namespace lax {
+
+// 跨平台 fmod。
+// 32 位 x86 的 glibc 静态 libm.a 里没有 double 版 fmod 符号（只有 fmodl 与内部的
+// __ieee754_fmod），静态链接 i686 构建时会 undefined reference to `fmod'。
+// long double 精度不低于 double，用 fmodl 桥接在语义与结果上完全一致。
+inline double laxFmod(double x, double y) {
+#if defined(__i386__)
+    return (double)fmodl((long double)x, (long double)y);
+#else
+    return std::fmod(x, y);
+#endif
+}
+
 
 // 语言级错误（带位置信息）
 struct XError : std::runtime_error {

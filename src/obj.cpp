@@ -2771,7 +2771,7 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
                     out = Value(r);
                     return true;
                 }
-                { double r = fmod(x, y);
+                { double r = laxFmod(x, y);
                   if (r != 0 && ((r < 0) != (y < 0))) r += y;
                   out = Value(r); return true; }
             case OP_BINARY_POW:

@@ -119,7 +119,7 @@ static bool foldBinOp(int64_t op, const FieldValue& a, const FieldValue& b, Fiel
                 if (r != 0 && ((r < 0) != (nb < 0))) r += nb;
                 out = r; return true;
             }
-            { double r = fmod(da, db);
+            { double r = laxFmod(da, db);
               if (r != 0 && ((r < 0) != (db < 0))) r += db;
               out = r; return true; }
         case Pow: if (bothInt && nb >= 0 && nb < 62) {
