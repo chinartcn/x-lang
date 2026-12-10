@@ -47,11 +47,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # runner 镜像的 apt 索引偶发不同步（例如同一镜像上 g++-i686-linux-gnu
+      # 前一次能装、后一次 "Unable to locate package"），失败重试几次更稳。
       - name: Install cross toolchain
         if: matrix.packages != ''
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.packages }}
+          set -uo pipefail
+          pkgs="${{ matrix.packages }}"
+          for attempt in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=3 || true
+            if sudo apt-get install -y --no-install-recommends $pkgs; then
+              echo "已安装 $pkgs"
+              exit 0
+            fi
+            echo "::warning::第 $attempt 次安装 $pkgs 失败，15 秒后重试"
+            sleep 15
+          done
+          echo "::error::无法安装 $pkgs（apt 索引可能未同步，稍后重跑该 job）"
+          exit 1
 
       # NDK zip 缓存：r27c 约 600MB，缓存后后续构建秒级取用
       - name: Cache Android NDK
