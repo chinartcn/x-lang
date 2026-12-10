@@ -200,7 +200,10 @@ extern "C" int64_t lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, in
         if (st.size() <= n) { g_jitError = "内部错误：值栈未预分配"; return -1; }
         const std::string& name = vm->names()[(size_t)nameIdx];
         Value out;
-        if (frame->module && frame->module->getGlobal(name, out)) {
+        // 模块全局表的键是名字 id（编译期已算好）。这里若走 getGlobal(name)
+        // 会每次 intern 一遍 —— 一把全局互斥锁 + 一次字符串哈希，实测
+        // 4M 次调用，是整份脚本里最大的单项开销。
+        if (frame->module && frame->module->getGlobalUid(vm->nameIdOf((uint32_t)nameIdx), out)) {
             st[n] = std::move(out);
             return (int64_t)((n + 1) * 16);
         }
@@ -228,7 +231,7 @@ extern "C" int64_t lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, i
         if (!frame->module) { g_jitError = "内部错误：无模块上下文"; return -1; }
         Value v = std::move(st[n - 1]);
         st[n - 1] = Value();                 // 所有权已转移，清空槽
-        frame->module->setGlobal(vm->names()[(size_t)nameIdx], v);
+        frame->module->setGlobalUid(vm->nameIdOf((uint32_t)nameIdx), v);
         return (int64_t)((n - 1) * 16);
     } catch (RaisedException& e) {
         jitCatchRaised(e);

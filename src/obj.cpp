@@ -479,11 +479,11 @@ std::string strValue(const Value& v) {
             if (o->type == ObjType::Instance) {
                 auto* inst = v.as<InstanceObj>();
                 if (inst->cls && inst->cls->isException) {
-                    auto it = inst->attrs.find(internUid("message"));
-                    if (it != inst->attrs.end()) return strValue(it->second);
+                    if (Value* mv = inst->attr(internUid("message")))
+                        return strValue(*mv);
                 }
                 if (inst->cls) {
-                    auto it = inst->cls->methods.find("__str__");
+                    auto it = inst->cls->methods.find(internUid("__str__"));
                     if (it != inst->cls->methods.end()) {
                         // 需要 VM 调用——通过全局回退：简单实现 __str__ 不回调（避免依赖）
                     }
@@ -792,19 +792,19 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
         auto* inst = container.as<InstanceObj>();
         // 结构化绑定/通用键访问：Instance 的 attrs 作为下标目标
         if (idx.isObj() && idx.u.obj->type == ObjType::Str) {
-            auto it = inst->attrs.find(internUid(idx.as<StrObj>()->s));
-            if (it != inst->attrs.end()) { out = it->second; return true; }
+            if (Value* fv = inst->attr(internUid(idx.as<StrObj>()->s))) { out = *fv; return true; }
+
         }
         // __getitem__ 方法（类方法或实例属性上注册的）
         Value getter;
         bool hasGetter = false;
         if (inst->cls) {
-            auto it = inst->cls->methods.find("__getitem__");
+            auto it = inst->cls->methods.find(internUid("__getitem__"));
             if (it != inst->cls->methods.end()) { getter = it->second; hasGetter = true; }
         }
         if (!hasGetter) {
-            auto it = inst->attrs.find(internUid("__getitem__"));
-            if (it != inst->attrs.end()) { getter = it->second; hasGetter = true; }
+            if (Value* fv = inst->attr(internUid("__getitem__"))) { getter = *fv; hasGetter = true; }
+
         }
         if (hasGetter) {
             CallArgs a;
@@ -940,7 +940,7 @@ void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v) 
     if (container.isObj() && container.u.obj->type == ObjType::Instance) {
         auto* inst = container.as<InstanceObj>();
         if (inst->cls) {
-            auto it = inst->cls->methods.find("__setitem__");
+            auto it = inst->cls->methods.find(internUid("__setitem__"));
             if (it != inst->cls->methods.end()) {
                 CallArgs a;
                 a.pos.push_back(idx);
@@ -1001,7 +1001,7 @@ void delIndex(VM& vm, const Value& container, const Value& idx) {
     if (container.isObj() && container.u.obj->type == ObjType::Instance) {
         auto* inst = container.as<InstanceObj>();
         if (inst->cls) {
-            auto it = inst->cls->methods.find("__delitem__");
+            auto it = inst->cls->methods.find(internUid("__delitem__"));
             if (it != inst->cls->methods.end()) {
                 CallArgs a;
                 a.pos.push_back(idx);
@@ -2013,18 +2013,18 @@ const std::unordered_map<std::string, NativeMethod>& objMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
         {"get", [](VM&, Value self, CallArgs& a) -> Value {
             auto* inst = self.as<InstanceObj>();
-            auto it = inst->attrs.find(internUid(strValue(a.get("name", 0, Value()))));
-            if (it != inst->attrs.end()) return it->second;
+            if (Value* fv = inst->attr(internUid(strValue(a.get("name", 0, Value())))))
+                return *fv;
             return a.get("default", 1, Value());
         }},
         {"set", [](VM&, Value self, CallArgs& a) -> Value {
             auto* inst = self.as<InstanceObj>();
-            inst->attrs[internUid(strValue(a.get("name", 0, Value())))] = a.get("value", 1, Value());
+            inst->setAttr(internUid(strValue(a.get("name", 0, Value()))), a.get("value", 1, Value()));
             return Value();
         }},
         {"keys", [](VM&, Value self, CallArgs&) -> Value {
             auto* r = new ListObj();
-            for (auto& [k, v] : self.as<InstanceObj>()->attrs)
+            for (uint32_t k : self.as<InstanceObj>()->shape->uids)
                 r->items.push_back(Value(makeStr(uidName(k))));
             return Value(r);
         }},
@@ -2108,6 +2108,136 @@ const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t) {
         case ObjType::NoneType: return nullptr;
         default: return nullptr;
     }
+}
+
+// ---------------------------------------------------------------- 实例布局（隐藏类）
+// 见 obj.h 的说明。三个要点：
+//   1. Shape 不可变 + 全进程唯一：同一组字段、同一顺序只有一个 Shape 对象，
+//      于是「Shape 指针相同 ⇒ 布局相同」，可以直接拿指针当缓存键。
+//   2. 转移边按 (父 Shape, uid) 缓存：`self.x = v` 第一次走哈希表建新 Shape，
+//      之后同一条语句都命中缓存。
+//   3. 槽查找走线程本地 inline cache：形状 + 字段名 → 槽下标，两次比较就够。
+//      采样里属性访问是最大单项，省下这趟哈希表查找是主要收益。
+namespace {
+
+constexpr size_t kShapeBands = 256;   // 转移缓存的分段数（减少锁竞争用不到，仅散列）
+
+struct ShapeKey {
+    const Shape* parent;
+    uint32_t uid;
+    bool operator==(const ShapeKey& o) const { return parent == o.parent && uid == o.uid; }
+};
+struct ShapeKeyHash {
+    size_t operator()(const ShapeKey& k) const {
+        uint64_t x = (uint64_t)(uintptr_t)k.parent ^ ((uint64_t)k.uid * 0x9E3779B97F4A7C15ull);
+        x ^= x >> 29;
+        return (size_t)x;
+    }
+};
+
+std::mutex g_shapeMu;
+std::unordered_map<ShapeKey, Shape*, ShapeKeyHash> g_shapeTrans;      // (父, uid) → 子
+std::unordered_map<std::string, Shape*> g_shapeByContent;             // 删除重建用
+std::vector<Shape*> g_allShapes;                                      // 只增不减（进程级常量）
+Shape g_rootShape;
+
+std::string shapeContentKey(const std::vector<uint32_t>& uids) {
+    std::string k(reinterpret_cast<const char*>(uids.data()), uids.size() * sizeof(uint32_t));
+    return k;
+}
+
+// 线程本地 inline cache：形状 + 字段名 → 槽下标。
+// 形状不可变，所以「没找到」的结论也可以缓存（该形状永远不会再有这个字段）。
+struct ShapeICEntry {
+    const Shape* s = nullptr;
+    uint32_t uid = 0;
+    int32_t slot = -1;
+};
+constexpr size_t kICSize = 1024;
+thread_local ShapeICEntry g_shapeIC[kICSize];
+
+}   // namespace
+
+Shape* emptyShape() { return &g_rootShape; }
+
+// 槽查找：先在 IC 里试，未命中再查 Shape 自带的映射表
+static inline int32_t shapeSlotOf(const Shape* s, uint32_t uid) {
+    const size_t h = ((size_t)uid * 2654435761u) >> 22;
+    ShapeICEntry& e = g_shapeIC[h & (kICSize - 1)];
+    if (e.s == s && e.uid == uid) return e.slot;
+    const int32_t slot = s->find(uid);
+    e.s = s;
+    e.uid = uid;
+    e.slot = slot;
+    return slot;
+}
+
+Shape* shapeAddField(Shape* base, uint32_t uid, int32_t& slotOut) {
+    if (!base) base = &g_rootShape;
+    const int32_t have = shapeSlotOf(base, uid);
+    if (have >= 0) { slotOut = have; return base; }
+    const ShapeKey key{base, uid};
+    {
+        std::lock_guard<std::mutex> lk(g_shapeMu);
+        auto it = g_shapeTrans.find(key);
+        if (it != g_shapeTrans.end()) { slotOut = (int32_t)it->second->uids.size() - 1; return it->second; }
+        auto* sh = new Shape();
+        sh->uids = base->uids;
+        sh->uids.push_back(uid);
+        sh->idx = base->idx;
+        sh->idx.emplace(uid, (uint32_t)(sh->uids.size() - 1));
+        g_shapeTrans.emplace(key, sh);
+        g_allShapes.push_back(sh);
+        slotOut = (int32_t)sh->uids.size() - 1;
+        return sh;
+    }
+}
+
+Shape* shapeRemoveField(Shape* base, uint32_t uid, int32_t& removedOut) {
+    if (!base) base = &g_rootShape;
+    removedOut = shapeSlotOf(base, uid);
+    if (removedOut < 0) return base;   // 本来就没有
+    std::vector<uint32_t> uids;
+    uids.reserve(base->uids.size() ? base->uids.size() - 1 : 0);
+    for (size_t i = 0; i < base->uids.size(); i++)
+        if ((int32_t)i != removedOut) uids.push_back(base->uids[i]);
+    std::string ck = shapeContentKey(uids);
+    std::lock_guard<std::mutex> lk(g_shapeMu);
+    auto it = g_shapeByContent.find(ck);
+    if (it != g_shapeByContent.end()) return it->second;
+    auto* sh = new Shape();
+    sh->uids = std::move(uids);
+    for (size_t i = 0; i < sh->uids.size(); i++) sh->idx.emplace(sh->uids[i], (uint32_t)i);
+    g_shapeByContent.emplace(std::move(ck), sh);
+    g_allShapes.push_back(sh);
+    return sh;
+}
+
+Value* InstanceObj::attr(uint32_t uid) {
+    const int32_t slot = shapeSlotOf(shape, uid);
+    return slot < 0 ? nullptr : &slots[(size_t)slot];
+}
+
+bool InstanceObj::setAttr(uint32_t uid, const Value& v) {
+    const int32_t slot = shapeSlotOf(shape, uid);
+    if (slot >= 0) { slots[(size_t)slot] = v; return false; }
+    int32_t ns = -1;
+    Shape* next = shapeAddField(shape, uid, ns);
+    shape = next;
+    slots.push_back(v);            // 新字段的槽下标 == 原来的字段数
+    (void)ns;
+    return true;
+}
+
+bool InstanceObj::delAttrField(uint32_t uid) {
+    int32_t removed = -1;
+    Shape* next = shapeRemoveField(shape, uid, removed);
+    if (removed < 0) return false;
+    shape = next;
+    // 删掉一个槽：把后面的值往前挪，保持与 uids 平行（字段数一般很小）
+    for (size_t i = (size_t)removed; i + 1 < slots.size(); i++) slots[i] = std::move(slots[i + 1]);
+    if (!slots.empty()) slots.pop_back();
+    return true;
 }
 
 // ---------------------------------------------------------------- 名字表
@@ -2553,11 +2683,12 @@ Value builtinTypeClass(ObjType t) {
 bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out) {
     (void)vm;
     if (!obj.isObj()) return false;
+    const uint32_t uid = internUid(name);   // 类表键是名字 id
     Obj* o = obj.u.obj;
     if (o->type == ObjType::Instance) {
         auto* inst = static_cast<InstanceObj*>(o);
         std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-            auto it = c->methods.find(name);
+            auto it = c->methods.find(uid);
             if (it != c->methods.end()) {
                 auto* bm = new BoundMethodObj();
                 bm->self = obj;
@@ -2574,7 +2705,7 @@ bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out)
     if (o->type == ObjType::Class) {
         auto* cls = static_cast<ClassObj*>(o);
         std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-            auto it = c->methods.find(name);
+            auto it = c->methods.find(uid);
             if (it != c->methods.end()) { out = it->second; return true; }
             for (auto* b : c->bases)
                 if (find(b)) return true;
@@ -2694,11 +2825,11 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         case ObjType::Instance: {
             auto* inst = static_cast<InstanceObj*>(o);
             const uint32_t key = (uid != 0xFFFFFFFFu) ? uid : internUid(name);
-            auto it = inst->attrs.find(key);
-            if (it != inst->attrs.end()) { out = it->second; return true; }
+            const int32_t slot = shapeSlotOf(inst->shape, key);
+            if (slot >= 0) { out = inst->slots[(size_t)slot]; return true; }
             if (inst->cls) {
                 std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto mit = c->methods.find(name);
+                    auto mit = c->methods.find(uid);
                     if (mit != c->methods.end()) {
                         if (methodSelf) {
                             // 方法调用：直接 (func, self)，省掉一次 BoundMethod 分配
@@ -2712,7 +2843,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
                         out = Value(bm);
                         return true;
                     }
-                    auto ait = c->attrs.find(name);
+                    auto ait = c->attrs.find(uid);
                     if (ait != c->attrs.end()) { out = ait->second; return true; }
                     for (auto* b : c->bases)
                         if (find(b)) return true;
@@ -2747,9 +2878,9 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         }
         case ObjType::Class: {
             auto* cls = static_cast<ClassObj*>(o);
-            auto it = cls->attrs.find(name);
+            auto it = cls->attrs.find(uid);
             if (it != cls->attrs.end()) { out = it->second; return true; }
-            auto mit = cls->methods.find(name);
+            auto mit = cls->methods.find(uid);
             if (mit != cls->methods.end()) { out = mit->second; return true; }
             // 异常类：提供兼容的 __init__(self, msg)，子类里的 super().__init__(msg) 可用
             if (cls->isException && name == "__init__") {
@@ -2762,7 +2893,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
                         if (self.u.obj->type == ObjType::ExceptionObj)
                             self.as<ExceptionObj>()->message = strValue(msg);
                         else if (self.u.obj->type == ObjType::Instance)
-                            self.as<InstanceObj>()->attrs[internUid("message")] = Value(makeStr(strValue(msg)));
+                            self.as<InstanceObj>()->setAttr(internUid("message"), Value(makeStr(strValue(msg))));
                     }
                     return Value();
                 };
@@ -2897,8 +3028,9 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     }
     if (uid == kUidDict && o->type == ObjType::Instance) {
         auto* d = new DictObj();
-        for (auto& [k, v] : static_cast<InstanceObj*>(o)->attrs)
-            d->set(Value(makeStr(uidName(k))), v);
+        auto* inst = static_cast<InstanceObj*>(o);
+        for (size_t i = 0; i < inst->slots.size(); i++)
+            d->set(Value(makeStr(uidName(inst->shape->uids[i]))), inst->slots[i]);
         out = Value(d);
         return true;
     }
@@ -2924,17 +3056,17 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
 
 void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v,
                uint32_t uid) {
+    if (uid == 0xFFFFFFFFu) uid = internUid(name);
     if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
-        const uint32_t key = (uid != 0xFFFFFFFFu) ? uid : internUid(name);
-        obj.as<InstanceObj>()->attrs[key] = v;
+        obj.as<InstanceObj>()->setAttr(uid, v);
         return;
     }
     if (obj.isObj() && obj.u.obj->type == ObjType::Module) {
-        obj.as<ModuleObj>()->attrs[uid] = v;
+        obj.as<ModuleObj>()->setGlobalUid(uid, v);
         return;
     }
     if (obj.isObj() && obj.u.obj->type == ObjType::Class) {
-        obj.as<ClassObj>()->attrs[name] = v;
+        obj.as<ClassObj>()->setClassAttr(name, v);
         return;
     }
     vm.runtimeError(strfmt("类型 '", typeNameOf(obj), "' 的属性不可赋值"));
@@ -2945,7 +3077,7 @@ void delAttr(VM& vm, const Value& obj, const std::string& name, uint32_t uid) {
         if (obj.u.obj->type == ObjType::Instance) {
             auto* inst = obj.as<InstanceObj>();
             const uint32_t key = (uid != 0xFFFFFFFFu) ? uid : internUid(name);
-            if (inst->attrs.erase(key)) return;
+            if (inst->delAttrField(key)) return;
             vm.runtimeError(strfmt("AttributeError: '", typeNameOf(obj),
                                    "' 没有属性 '", name, "'"));
         }
@@ -2957,8 +3089,8 @@ void delAttr(VM& vm, const Value& obj, const std::string& name, uint32_t uid) {
         if (obj.u.obj->type == ObjType::Class) {
             auto* cls = obj.as<ClassObj>();
             // 类属性 / 方法都可以删；基类上的不算（与 Python 一致）
-            if (cls->attrs.erase(name)) return;
-            if (cls->methods.erase(name)) return;
+            if (cls->attrs.erase(internUid(name))) return;
+            if (cls->methods.erase(internUid(name))) return;
             vm.runtimeError(strfmt("AttributeError: 类 '", cls->name,
                                    "' 没有属性 '", name, "'"));
         }
@@ -2978,10 +3110,10 @@ std::vector<std::string> dirOf(const Value& v) {
     switch (o->type) {
         case ObjType::Instance: {
             auto* inst = v.as<InstanceObj>();
-            for (auto& [k, x] : inst->attrs) out.push_back(uidName(k));
+            for (uint32_t k : inst->shape->uids) out.push_back(uidName(k));
             std::function<void(ClassObj*)> walk = [&](ClassObj* c) {
-                for (auto& [k, x] : c->methods) out.push_back(k);
-                for (auto& [k, x] : c->attrs) out.push_back(k);
+                for (auto& [k, x] : c->methods) out.push_back(uidName(k));
+                for (auto& [k, x] : c->attrs) out.push_back(uidName(k));
                 for (auto* b : c->bases) walk(b);
             };
             if (inst->cls) walk(inst->cls);
@@ -2989,10 +3121,10 @@ std::vector<std::string> dirOf(const Value& v) {
         }
         case ObjType::Class: {
             auto* cls = v.as<ClassObj>();
-            for (auto& [k, x] : cls->methods) out.push_back(k);
-            for (auto& [k, x] : cls->attrs) out.push_back(k);
+            for (auto& [k, x] : cls->methods) out.push_back(uidName(k));
+            for (auto& [k, x] : cls->attrs) out.push_back(uidName(k));
             for (auto* b : cls->bases)
-                for (auto& [k, x] : b->methods) out.push_back(k);
+                for (auto& [k, x] : b->methods) out.push_back(uidName(k));
             break;
         }
         case ObjType::Module: {
@@ -3021,8 +3153,8 @@ static bool unboxValue(const Value& v, Value& out) {
         if (inst->cls && inst->cls->isBuiltin &&
             (inst->cls->name == "Integer" || inst->cls->name == "Double" ||
              inst->cls->name == "Boolean" || inst->cls->name == "String")) {
-            auto it = inst->attrs.find(internUid("value"));
-            if (it != inst->attrs.end()) { out = it->second; return true; }
+            if (Value* fv = inst->attr(internUid("value"))) { out = *fv; return true; }
+
         }
     }
     return false;
@@ -3042,7 +3174,7 @@ bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) 
         const char* mm = overloadingMethod(op);
         if (mm) {
             Value m;
-            if (loadAttr(vm, a, mm, m)) {
+            if (loadAttr(vm, a, mm, m, nullptr, overloadingMethodUid(op))) {
                 CallArgs ca;
                 ca.pos.push_back(b);
                 out = vm.callValue(m, ca);
@@ -3284,7 +3416,7 @@ bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm)
         const char* mm = overloadingMethod(op);
         if (mm) {
             Value m;
-            if (loadAttr(vm, a, mm, m)) {
+            if (loadAttr(vm, a, mm, m, nullptr, overloadingMethodUid(op))) {
                 CallArgs ca;
                 ca.pos.push_back(b);
                 out = vm.callValue(m, ca);
@@ -3473,7 +3605,7 @@ Value makeIterator(VM& vm, const Value& v) {
                 Value fn;
                 if (inst->cls) {
                     std::function<Value(ClassObj*)> find = [&](ClassObj* c) -> Value {
-                        auto it2 = c->methods.find("__iter__");
+                        auto it2 = c->methods.find(internUid("__iter__"));
                         if (it2 != c->methods.end()) {
                             BoundMethodObj* bm = new BoundMethodObj();
                             bm->self = v;
@@ -3489,8 +3621,8 @@ Value makeIterator(VM& vm, const Value& v) {
                     fn = find(inst->cls);
                 }
                 if (fn.isNone()) {
-                    auto it3 = inst->attrs.find(internUid("__iter__"));
-                    if (it3 != inst->attrs.end()) fn = it3->second;
+                    if (Value* fv = inst->attr(internUid("__iter__"))) fn = *fv;
+
                 }
                 if (!fn.isNone()) {
                     CallArgs ca;
@@ -3681,7 +3813,7 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
             auto* inst = it->src.as<InstanceObj>();
             if (inst && inst->cls) {
                 std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto nit = c->methods.find("__next__");
+                    auto nit = c->methods.find(internUid("__next__"));
                     if (nit != c->methods.end()) {
                         BoundMethodObj* bm = new BoundMethodObj();
                         bm->self = it->src;
@@ -3928,8 +4060,8 @@ static bool typeCheckOne(VM& vm, const std::string& desc0In, const Value& v) {
         if (v.isObj() && v.u.obj->type == ObjType::Instance) {
             auto* bi = v.as<InstanceObj>();
             if (bi->cls && bi->cls->isBuiltin && bi->cls->name == desc) {
-                auto it = bi->attrs.find(internUid("value"));
-                if (it != bi->attrs.end()) return typeCheckOne(vm, desc, it->second);
+                if (Value* fv = bi->attr(internUid("value")))
+                    return typeCheckOne(vm, desc, *fv);
             }
         }
         if (desc == "Integer" && v.isInt()) return true;
@@ -3968,6 +4100,18 @@ const char* overloadingMethod(int op) {
         case OP_COMPARE_GE: return "__ge__";
         default: return nullptr;
     }
+}
+
+// 运算符重载方法名的 uid（一次算好；运算符派发在实例比较/算术上很热，
+// 每次都 intern 一遍等于每次一把全局互斥锁 + 一次字符串哈希）
+uint32_t overloadingMethodUid(int op) {
+    static const std::vector<uint32_t> t = [] {
+        std::vector<uint32_t> a(256, 0xFFFFFFFFu);
+        for (int i = 0; i < 256; i++)
+            if (const char* n = overloadingMethod(i)) a[(size_t)i] = internUid(n);
+        return a;
+    }();
+    return (op >= 0 && op < 256) ? t[(size_t)op] : 0xFFFFFFFFu;
 }
 
 // ==================== chan 元方法（lua 风格）====================
@@ -4170,8 +4314,8 @@ std::string exceptionToString(const Value& exc) {
     if (o->type == ObjType::Instance) {
         auto* inst = exc.as<InstanceObj>();
         std::string tn = inst->cls ? inst->cls->name : "Exception";
-        auto it = inst->attrs.find(internUid("message"));
-        std::string m = (it != inst->attrs.end()) ? strValue(it->second) : "";
+        Value* mv = inst->attr(internUid("message"));
+        std::string m = mv ? strValue(*mv) : "";
         return m.empty() ? tn : tn + ": " + m;
     }
     if (o->type == ObjType::Class) return exc.as<ClassObj>()->name;

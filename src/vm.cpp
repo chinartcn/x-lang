@@ -26,6 +26,57 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name);
 // YIELD 返回的值（跨 execute 边界传递）
 thread_local Value g_yieldedValue;
 
+// ---------------------------------------------------------------- 帧复用
+// 每次函数调用都新建一个 Frame 意味着 4 个 vector 的分配（locals / cells /
+// derefs / stack）+ 一次 tryStack，返回时再全部释放。采样里 malloc+free
+// 合计 7%，大头就在这里。
+//
+// 这里按线程维护一个空闲帧池：归还时只清空元素、**保留 capacity**，
+// 下次调用直接复用同一批缓冲区。帧不跨线程流转（thread_local），
+// 所以不需要任何同步。
+//
+// 安全性：execute() 在所有出口（正常返回 / 各类异常）都会把 &frame 从
+// callStack 弹出，因此帧归还时不会再有指针指向它。
+namespace {
+struct FramePool {
+    std::vector<Frame*> free;
+    Frame* get() {
+        if (free.empty()) return new Frame();
+        Frame* f = free.back();
+        free.pop_back();
+        return f;
+    }
+    void put(Frame* f) noexcept {
+        f->fn = nullptr;
+        f->locals.clear();      // clear 不动 capacity —— 这正是复用的意义
+        f->cells.clear();
+        f->derefs.clear();
+        f->stack.clear();
+        f->ip = 0;
+        f->insnIp = 0;
+        f->tryStack.clear();
+        f->curExc = Value();
+        f->module = nullptr;
+        f->progRef.reset();
+        f->gen = nullptr;
+        f->defers.clear();
+        f->spHint = -1;
+        free.push_back(f);
+    }
+};
+thread_local FramePool g_framePool;
+
+// RAII：保证 bindArgs 抛错、JIT 报错、执行中抛异常等所有路径都归还
+struct FrameHold {
+    Frame* f;
+    FrameHold() : f(g_framePool.get()) {}
+    ~FrameHold() { g_framePool.put(f); }
+    FrameHold(const FrameHold&) = delete;
+    FrameHold& operator=(const FrameHold&) = delete;
+    Frame& operator*() { return *f; }
+};
+}   // namespace
+
 // 活动帧（每线程独立——goroutine 支持）
 thread_local std::vector<Frame*> VM::callStack;
 // goroutine 标志（每线程独立）；主线程初值 false，子线程在入口置 true
@@ -186,14 +237,20 @@ bool VM::truthyOf(const Value& v) {
     if (!v.isObj() || v.u.obj->type != ObjType::Instance) return v.isTrue();
     auto* inst = v.as<InstanceObj>();
     // 实例：__bool__ → __len__ → 默认真
-    if (inst->attrs.empty() && !inst->cls) return true;
+    if (inst->attrCount() == 0 && !inst->cls) return true;
+    // 名字 id 缓存成函数内 static：真值判断在 `if obj:` 上极热，
+    // 每次 intern 一遍等于每次一把全局锁 + 一次字符串哈希。
+    static const uint32_t kUidBool = internUid("__bool__");
+    static const uint32_t kUidLen = internUid("__len__");
     Value fn;
-    if (loadAttr(*this, v, "__bool__", fn) && fn.isObj() && fn.u.obj->type != ObjType::NoneType) {
+    if (loadAttr(*this, v, "__bool__", fn, nullptr, kUidBool) &&
+        fn.isObj() && fn.u.obj->type != ObjType::NoneType) {
         CallArgs ca;
         return callValue(fn, ca).isTrue();
     }
     fn = Value();
-    if (loadAttr(*this, v, "__len__", fn) && fn.isObj() && fn.u.obj->type != ObjType::NoneType) {
+    if (loadAttr(*this, v, "__len__", fn, nullptr, kUidLen) &&
+        fn.isObj() && fn.u.obj->type != ObjType::NoneType) {
         CallArgs ca;
         return callValue(fn, ca).isTrue();
     }
@@ -294,7 +351,7 @@ void VM::opLoadAttr(Frame& f, uint32_t nameIdx) {
             auto* inst = obj.as<InstanceObj>();
             if (inst->cls) {
                 std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto it = c->methods.find("__getattr__");
+                    auto it = c->methods.find(internUid("__getattr__"));
                     if (it != c->methods.end()) {
                         BoundMethodObj* bm = new BoundMethodObj();
                         bm->self = obj;
@@ -743,9 +800,9 @@ Value VM::execute(Frame& frame) {
                         const std::string& nm = names[ni];
                         Value v = bodyFrame.locals[i];
                         if (v.isObj() && v.u.obj->type == ObjType::Func)
-                            cls->methods[nm] = v;
+                            cls->methods[internUid(nm)] = v;
                         else
-                            cls->attrs[nm] = v;
+                            cls->attrs[internUid(nm)] = v;
                     }
                     // implements（编译期记录）
                     for (auto& in : ic.interfaces) cls->interfaces.push_back(in);
@@ -773,7 +830,7 @@ Value VM::execute(Frame& frame) {
                     std::vector<Value> vals(n);
                     for (int i = n - 1; i >= 0; i--) vals[i] = pop();
                     for (uint16_t i = 0; i < n; i++)
-                        inst->attrs[internUid(names[nameIdx[i]])] = vals[i];
+                        inst->setAttr(internUid(names[nameIdx[i]]), vals[i]);
                     push(Value(inst));
                     break;
                 }
@@ -946,9 +1003,8 @@ Value VM::execute(Frame& frame) {
                         if (v.isObj() && v.u.obj->type == ObjType::Instance) {
                             auto* bi = v.as<InstanceObj>();
                             if (bi->cls && bi->cls->isBuiltin) {
-                                auto it = bi->attrs.find(internUid("value"));
-                                if (it != bi->attrs.end()) {
-                                    Value un = it->second;
+                                if (Value* vp = bi->attr(internUid("value"))) {
+                                    Value un = *vp;
                                     bool ok = typeCheckDesc(*this, desc, un);
                                     if (ok) { push(un); break; }
                                     if (desc == "string") { push(Value(new StrObj(strValue(un)))); break; }
@@ -1302,24 +1358,24 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                     inst->cls = cls;
                     Value arg = args.pos.empty() ? Value() : args.pos[0];
                     if (n == "Integer") {
-                        if (arg.isInt()) inst->attrs[internUid("value")] = arg;
-                        else if (arg.isFloat()) inst->attrs[internUid("value")] = Value((int64_t)arg.u.d);
-                        else if (arg.isBool()) inst->attrs[internUid("value")] = Value((int64_t)(arg.u.b ? 1 : 0));
+                        if (arg.isInt()) inst->setAttr(internUid("value"), arg);
+                        else if (arg.isFloat()) inst->setAttr(internUid("value"), Value((int64_t)arg.u.d));
+                        else if (arg.isBool()) inst->setAttr(internUid("value"), Value((int64_t)(arg.u.b ? 1 : 0)));
                         else if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
                             try {
-                                inst->attrs[internUid("value")] = Value((int64_t)stoll(arg.as<StrObj>()->s));
+                                inst->setAttr(internUid("value"), Value((int64_t)stoll(arg.as<StrObj>()->s)));
                             } catch (...) { throw RuntimeError("无法转换为 Integer"); }
                         } else throw RuntimeError("无法转换为 Integer");
                     } else if (n == "Double") {
-                        if (arg.isNum()) inst->attrs[internUid("value")] = Value(arg.isInt() ? (double)arg.u.i : arg.u.d);
+                        if (arg.isNum()) inst->setAttr(internUid("value"), Value(arg.isInt() ? (double)arg.u.i : arg.u.d));
                         else if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
-                            try { inst->attrs[internUid("value")] = Value(stod(arg.as<StrObj>()->s)); }
+                            try { inst->setAttr(internUid("value"), Value(stod(arg.as<StrObj>()->s))); }
                             catch (...) { throw RuntimeError("无法转换为 Double"); }
                         } else throw RuntimeError("无法转换为 Double");
                     } else if (n == "Boolean") {
-                        inst->attrs[internUid("value")] = Value(truthy(arg));
+                        inst->setAttr(internUid("value"), Value(truthy(arg)));
                     } else {
-                        inst->attrs[internUid("value")] = Value(new StrObj(strValue(arg)));
+                        inst->setAttr(internUid("value"), Value(new StrObj(strValue(arg))));
                     }
                     return Value(inst);
                 }
@@ -1375,7 +1431,7 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                 Value self(inst);
                 // 查找 __init__
                 std::function<bool(ClassObj*)> findInit = [&](ClassObj* c) -> bool {
-                    auto it = c->methods.find("__init__");
+                    auto it = c->methods.find(internUid("__init__"));
                     if (it != c->methods.end()) {
                         CallArgs a2;
                         a2.pos.push_back(self);
@@ -1387,17 +1443,17 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                     for (auto* b : c->bases) if (findInit(b)) return true;
                     return false;
                 };
-                if (cls->methods.count("__init__") || !cls->bases.empty()) findInit(cls);
+                if (cls->methods.count(internUid("__init__")) || !cls->bases.empty()) findInit(cls);
                 if (cls->isException) {
                     // 异常实例：暴露 message / args，方便 except ... as e 里读取
-                    if (!inst->attrs.count(internUid("message"))) {
+                    if (!inst->attr(internUid("message"))) {
                         std::string m = args.pos.empty() ? std::string() : strValue(args.pos[0]);
-                        inst->attrs[internUid("message")] = Value(makeStr(m));
+                        inst->setAttr(internUid("message"), Value(makeStr(m)));
                     }
-                    if (!inst->attrs.count(internUid("args"))) {
+                    if (!inst->attr(internUid("args"))) {
                         auto* argl = new ListObj();
                         for (auto& x : args.pos) argl->items.push_back(x);
-                        inst->attrs[internUid("args")] = Value(argl);
+                        inst->setAttr(internUid("args"), Value(argl));
                     }
                 }
                 return self;
@@ -1409,7 +1465,7 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
             Value out;
             if (inst->cls) {
                 std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto it = c->methods.find("__call__");
+                    auto it = c->methods.find(internUid("__call__"));
                     if (it != c->methods.end()) {
                         BoundMethodObj* bm = new BoundMethodObj();
                         bm->self = callable;
@@ -1508,7 +1564,8 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
         syncCellParams(g->locals, g->cells, irf);
         return Value(g);
     }
-    Frame frame;
+    FrameHold frameHold;
+    Frame& frame = *frameHold;
     frame.fn = &irf;
     frame.module = fn->module;
     frame.locals.resize(irf.n_locals);

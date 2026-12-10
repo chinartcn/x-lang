@@ -257,7 +257,7 @@ void registerBuiltins(VM& vm) {
             return Value(true);
         if (v.isObj() && v.u.obj->type == ObjType::Instance) {
             auto* inst = v.as<InstanceObj>();
-            if (inst->cls && inst->cls->methods.count("__call__")) return Value(true);
+            if (inst->cls && inst->cls->methods.count(internUid("__call__"))) return Value(true);
         }
         return Value(false);
     });
@@ -643,11 +643,11 @@ void registerBuiltins(VM& vm) {
             if (a.pos.size() >= 2) {
                 Value self = a.pos[0];
                 if (self.isObj() && self.u.obj->type == ObjType::Instance)
-                    self.as<InstanceObj>()->attrs[internUid("value")] = a.pos[1];
+                    self.as<InstanceObj>()->setAttr(internUid("value"), a.pos[1]);
             }
             return Value();
         };
-        c->methods["__init__"] = Value(initFn);
+        c->methods[internUid("__init__")] = Value(initFn);
         vm.builtins[name] = Value(c);
     };
     makeBoxClass("Integer", ObjType::Int);
@@ -1236,8 +1236,8 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
                 }
                 return Value();
             };
-            visitorCls->methods["visit"] = Value(visitFn);
-            visitorCls->methods["generic_visit"] = Value(genericFn);
+            visitorCls->methods[internUid("visit")] = Value(visitFn);
+            visitorCls->methods[internUid("generic_visit")] = Value(genericFn);
             setMod(m, "NodeVisitor", Value(visitorCls));
         }
         // AST 基类（标记用）

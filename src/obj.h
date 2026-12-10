@@ -180,8 +180,11 @@ struct ClassObj : Obj {
     static const ObjType TYPE = ObjType::Class;
     std::string name;
     std::vector<ClassObj*> bases;
-    std::unordered_map<std::string, Value> methods;   // 方法（函数）
-    std::unordered_map<std::string, Value> attrs;     // 类属性
+    // 键是 internUid(名字)：实例方法解析在 LOAD_METHOD 里是「先查实例槽、
+    // 未命中再查类」的第二跳，每次方法调用都要走一遍，字符串哈希在这里
+    // 是纯浪费 —— 类一旦建好，方法集合基本不再变。
+    std::unordered_map<uint32_t, Value> methods;   // 方法（函数）
+    std::unordered_map<uint32_t, Value> attrs;     // 类属性
     bool isInterface = false;
     bool isEnum = false;
     bool isException = false;     // 内建/用户定义的异常类（可被 raise / except）
@@ -194,20 +197,52 @@ struct ClassObj : Obj {
     std::vector<std::string> varAnnotsKeys;           // 类级注解（反射）
     std::vector<std::string> varAnnotsVals;
     ClassObj() : Obj(ObjType::Class) {}
+    void setMethod(const std::string& n, const Value& v) { methods[internUid(n)] = v; }
+    void setClassAttr(const std::string& n, const Value& v) { attrs[internUid(n)] = v; }
 };
+
+// ---------------------------------------------------------------- 实例布局（隐藏类）
+// 实例的字段集合与顺序由 Shape 唯一决定：
+//   · Shape 不可变，字段名 → 槽下标的映射一次算好、全进程共享
+//   · 加字段 = 沿 Shape 的转移边换一个新 Shape（转移边按 (父 Shape, uid) 缓存）
+//   · 删字段 = 重建一个不含该字段的 Shape（罕见，走内容 intern）
+// 实例自身只有「Shape* + 值槽数组」，`obj.x` 落到一次数组下标。
+//
+// 不变量（重要）：实例的布局完全由它的 Shape 决定。任何字段增删都必须
+// 经 shapeAddField / shapeRemoveField 换成新 Shape，绝不原地改字段集合——
+// 否则同名不同布局的实例会共用 Shape，属性读写错位。
+struct Shape {
+    std::vector<uint32_t> uids;                  // 槽 i 的字段名 id
+    std::unordered_map<uint32_t, uint32_t> idx;  // uid → 槽下标
+    int32_t find(uint32_t uid) const {
+        auto it = idx.find(uid);
+        return it == idx.end() ? -1 : (int32_t)it->second;
+    }
+    size_t size() const { return uids.size(); }
+};
+
+Shape* emptyShape();                                   // 零字段的根 Shape（单例）
+// 返回带 uid 的 Shape；slotOut 收到该字段的槽下标。已存在则原样返回 base。
+Shape* shapeAddField(Shape* base, uint32_t uid, int32_t& slotOut);
+// 返回去掉 uid 的 Shape；removedOut 收到被删字段原来的槽下标（-1 = 本来没有）
+Shape* shapeRemoveField(Shape* base, uint32_t uid, int32_t& removedOut);
 
 struct InstanceObj : Obj {
     static const ObjType TYPE = ObjType::Instance;
     ClassObj* cls = nullptr;
-    // 键是全局名字 id（internUid），不是字符串：实例属性读写是整条
-    // 解释/JIT 热路径上最高频的操作。
-    std::unordered_map<uint32_t, Value> attrs;
-    InstanceObj() : Obj(ObjType::Instance) {}
-    // 慢路径便捷接口（内部 intern 一次）；热路径直接把 uid 传下去。
-    Value* findAttr(const std::string& n) {
-        auto it = attrs.find(internUid(n));
-        return it == attrs.end() ? nullptr : &it->second;
-    }
+    Shape* shape = nullptr;
+    std::vector<Value> slots;   // 与 shape->uids 严格平行
+
+    InstanceObj() : Obj(ObjType::Instance), shape(emptyShape()) {}
+
+    // ---- 字段访问（热路径，uid 由调用方预计算）----
+    Value* attr(uint32_t uid);                    // 不存在返回 nullptr
+    bool setAttr(uint32_t uid, const Value& v);   // true = 新增了字段
+    bool delAttrField(uint32_t uid);
+    size_t attrCount() const { return shape->size(); }
+
+    // 慢路径便捷接口（内部 intern 一次）
+    Value* findAttr(const std::string& n) { return attr(internUid(n)); }
 };
 
 struct BoundMethodObj : Obj {
@@ -507,6 +542,7 @@ Value builtinTypeClass(ObjType t);   // 内建类型类对象（单例，返回�
 bool typeCheckDesc(VM& vm, const std::string& desc, const Value& v);
 // 运算符重载魔术方法名（OP_BINARY_ADD → "__add__" 等）
 const char* overloadingMethod(int op);
+uint32_t overloadingMethodUid(int op);   // 同上，但返回名字 id（热路径用）
 // 正则匹配创建（subject 存入对象成员，smatch 指向该持久副本）
 // mode: 0=search, 1=match(锚定开头), 2=fullmatch；失败返回 None
 Value makeRegexMatch(PatternObj* p, const std::string& subj, int mode = 0);
