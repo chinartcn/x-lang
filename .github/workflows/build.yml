@@ -13,7 +13,11 @@ jobs:
   # 每个平台独立构建，产物上传为 GitHub Actions artifact
   build:
     name: build ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    # 交叉工具链（armhf/i686）在 ubuntu-latest 滚动到 26.04 后从仓库里消失了
+    # （Ubuntu 从 25.10 起不再支持 armhf），runner 池又混着 24.04 与 26.04，
+    # 于是同一个 job 时而能装、时而 "Unable to locate package"。
+    # 需要 apt 装交叉工具链的 job 固定到 24.04，其余仍用 latest。
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -22,28 +26,36 @@ jobs:
             target: native
             packages: ""
             libc: glibc
+            os: ubuntu-latest
           - name: linux-aarch64
             target: arm64
             packages: g++-aarch64-linux-gnu
             libc: glibc
+            os: ubuntu-24.04
           - name: linux-armv7
             target: arm
             packages: g++-arm-linux-gnueabihf
+            alt_packages: crossbuild-essential-armhf
             libc: glibc
+            os: ubuntu-24.04
           - name: linux-i686
             target: x86-32
             packages: g++-i686-linux-gnu
+            alt_packages: crossbuild-essential-i386
             libc: glibc
+            os: ubuntu-24.04
           # bionic 版供 Termux / Android：glibc 二进制在 Android 上被 seccomp
           # 以 SIGSYS(Bad system call) 杀掉，静态/动态都不行，必须 bionic。
           - name: linux-aarch64-bionic
             target: arm64-bionic
             packages: ""
             libc: bionic
+            os: ubuntu-latest
           - name: linux-armv7-bionic
             target: arm-bionic
             packages: ""
             libc: bionic
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -54,10 +66,16 @@ jobs:
         run: |
           set -uo pipefail
           pkgs="${{ matrix.packages }}"
+          alts="${{ matrix.alt_packages }}"
           for attempt in 1 2 3; do
             sudo apt-get update -o Acquire::Retries=3 || true
             if sudo apt-get install -y --no-install-recommends $pkgs; then
               echo "已安装 $pkgs"
+              exit 0
+            fi
+            # 同义包名兜底：新旧发行版里交叉工具链的打包名并不一致
+            if [ -n "$alts" ] && sudo apt-get install -y --no-install-recommends $alts; then
+              echo "已安装 $alts（替代 $pkgs）"
               exit 0
             fi
             echo "::warning::第 $attempt 次安装 $pkgs 失败，15 秒后重试"
