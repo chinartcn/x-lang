@@ -3029,7 +3029,10 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     if (uid == kUidDict && o->type == ObjType::Instance) {
         auto* d = new DictObj();
         auto* inst = static_cast<InstanceObj*>(o);
-        for (size_t i = 0; i < inst->slots.size(); i++)
+        // slots 与 shape->uids 严格平行；取 min 只是为了在极端情况下（不该
+        // 发生）不越界，而不是兜底某种合法状态。
+        const size_t n = std::min(inst->slots.size(), inst->shape->uids.size());
+        for (size_t i = 0; i < n; i++)
             d->set(Value(makeStr(uidName(inst->shape->uids[i]))), inst->slots[i]);
         out = Value(d);
         return true;
