@@ -756,6 +756,83 @@ void Compiler::emitWithExit(Gen& g, int mgrSlot) {
     emit(g, OP_POP);
 }
 
+// super().method(args) → Base.method(self, args)
+// 编译期完成改写：不需要运行时的 __class__ 单元格，也不引入新的对象类型。
+// 限制：只支持单一具名基类（`class C(Base)`），多继承请显式写 Base.method(self, ...)。
+// 判定 `super` / `super()` 这两种零参引用形式
+bool Compiler::isSuperRef(AST* n) {
+    if (auto* nm = dynamic_cast<Name*>(n)) return nm->id == "super";
+    if (auto* cl = dynamic_cast<Call*>(n)) {
+        if (auto* f = dynamic_cast<Name*>(cl->func))
+            return f->id == "super" && cl->kw_names.empty() && cl->args.size() <= 2;
+    }
+    return false;
+}
+
+void Compiler::genSuperCall(AST* callNode, AST* attrNode, Gen& g, bool needValue) {
+    auto* call = dynamic_cast<Call*>(callNode);
+    auto* attr = dynamic_cast<Attribute*>(attrNode);
+    // 0) 显式两参形式 super(Base, self).method(...)：直接按给定的基类与 self 展开
+    auto* refCall = dynamic_cast<Call*>(attr->value);
+    if (refCall && refCall->args.size() == 2) {
+        int line2 = call->line;
+        genExpr(refCall->args[0], g, true);              // 基类值
+        emit(g, OP_LOAD_ATTR); emitU32(g, prog.addName(attr->attr));
+        genExpr(refCall->args[1], g, true);              // self
+        for (auto* a : call->args) genExpr(a, g, true);
+        for (auto* k : call->kw_values) genExpr(k, g, true);
+        emit(g, OP_CALL);
+        emitU16(g, (uint16_t)(call->args.size() + 1));
+        emitU16(g, (uint16_t)call->kw_names.size());
+        for (auto& k : call->kw_names) emitU32(g, prog.addName(k));
+        if (!needValue) emit(g, OP_POP);
+        (void)line2;
+        return;
+    }
+    // 1) 所在类（方法 → 类体的 FnCtx）
+    FnCtx* clsCtx = nullptr;
+    for (FnCtx* c = g.ctx; c; c = c->parent)
+        if (c->isClassBody) { clsCtx = c; break; }
+    if (!clsCtx) err("super() 只能出现在类的方法中", call->line);
+    auto* cd = clsCtx->node ? dynamic_cast<ClassDef*>(clsCtx->node) : nullptr;
+    if (!cd) err("super(): 内部错误：找不到类定义", call->line);
+    if (cd->bases.empty())
+        err(strfmt("super(): 类 ", cd->name, " 没有基类"), call->line);
+    auto* baseName = dynamic_cast<Name*>(cd->bases[0]);
+    if (!baseName)
+        err("super(): 目前只支持单一具名基类，多继承请显式写 Base.method(self, ...)", call->line);
+
+    // 2) self 参数名：必须是本方法的形参（嵌套函数里的 self 是闭包变量，
+    //    名字解析在 AST 阶段完成，改写生成的引用拿不到 cell，故直接报错）
+    FnCtx* fnCtx = nullptr;
+    for (FnCtx* c = g.ctx; c && c != clsCtx; c = c->parent)
+        if (dynamic_cast<FunctionDef*>(c->node) || dynamic_cast<Lambda*>(c->node)) { fnCtx = c; break; }
+    if (!fnCtx || fnCtx->parent != clsCtx)
+        err("super() 只能直接写在方法体里（嵌套函数内请改用 super(Base, self)", call->line);
+    std::string selfName;
+    AST* fnNode = fnCtx->node;
+    AST* argList = nullptr;
+    if (auto* fd = dynamic_cast<FunctionDef*>(fnNode)) argList = fd->args;
+    else if (auto* lm = dynamic_cast<Lambda*>(fnNode)) argList = lm->args;
+    if (auto* ag = argList ? dynamic_cast<arguments*>(argList) : nullptr)
+        if (!ag->args.empty())
+            if (auto* a0 = dynamic_cast<arg*>(ag->args[0])) selfName = a0->name;
+    if (selfName.empty()) err("super(): 方法没有 self 参数", call->line);
+
+    // 3) Base.method + self + 其余实参 → 普通函数调用（未绑定方法）
+    int line = call->line;
+    emitLoadName(g, baseName->id, line);
+    emit(g, OP_LOAD_ATTR); emitU32(g, prog.addName(attr->attr));
+    emitLoadName(g, selfName, line);
+    for (auto* a : call->args) genExpr(a, g, true);
+    for (auto* k : call->kw_values) genExpr(k, g, true);
+    emit(g, OP_CALL);
+    emitU16(g, (uint16_t)(call->args.size() + 1));
+    emitU16(g, (uint16_t)call->kw_names.size());
+    for (auto& k : call->kw_names) emitU32(g, prog.addName(k));
+    if (!needValue) emit(g, OP_POP);
+}
+
 // with 的字节码布局（多个条目按嵌套展开，与 Python 一致：先进入的后退出）：
 //
 //   <ctx>  STORE_LOCAL mgr
@@ -1874,6 +1951,15 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
     }
 
     if (auto* call = dynamic_cast<Call*>(node)) {
+        // super().method(...) / super.method(...)：编译期改写为 Base.method(self, ...)
+        if (auto* attr = dynamic_cast<Attribute*>(call->func)) {
+            if (isSuperRef(attr->value)) {
+                genSuperCall(call, attr, g, needValue);
+                return;
+            }
+        } else if (auto* cf = dynamic_cast<Name*>(call->func); cf && cf->id == "super") {
+            err("super() 必须紧跟成员调用：super().method(...)", call->line);
+        }
         // constexpr 函数 + 全常量参数 → 编译期求值
         if (auto* fn = dynamic_cast<Name*>(call->func)) {
             auto it = constexprFuncs.find(fn->id);

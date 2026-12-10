@@ -120,6 +120,8 @@ private:
     // index = 当前条目的下标；slots[2*i] = 管理器槽，slots[2*i+1] = 异常槽
     void genWithItem(ast::AST* wnode, Gen& g, size_t index, const std::vector<int>& slots);
     void emitWithExit(Gen& g, int mgrSlot);
+    void genSuperCall(ast::AST* callNode, ast::AST* attrNode, Gen& g, bool needValue);
+    static bool isSuperRef(ast::AST* n);
     // 生成 except 子句的类型名（元组展开为多个）
     void collectExceptTypes(ast::AST* t, std::vector<std::string>& out, int line);
     // 离开 try（return/break/continue）时就地展开 finally 体

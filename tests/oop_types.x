@@ -127,4 +127,54 @@ def showlocals():
 assert showlocals() == 7
 assert globals()["gx"] == 42
 
+# ---------------------------------------------------------------- super()
+class Animal:
+    def __init__(self, name):
+        self.name = name
+    def speak(self):
+        return self.name + " ..."
+    def who(self):
+        return "Animal"
+
+class Dog(Animal):
+    def __init__(self, name, breed):
+        super().__init__(name)
+        self.breed = breed
+    def speak(self):
+        return super().speak() + " woof"
+    def who(self):
+        return "Dog<" + super().who() + ">"
+
+dg = Dog("Rex", "lab")
+assert dg.name == "Rex" and dg.breed == "lab"      # super().__init__ 初始化父类字段
+assert dg.speak() == "Rex ... woof"                # super().method() 调用父类实现
+assert dg.who() == "Dog<Animal>"
+
+# 三层继承：super() 指向直接基类
+class Puppy(Dog):
+    def speak(self):
+        return "baby " + super().speak()
+assert Puppy("Bit", "mix").speak() == "baby Bit ... woof"
+
+# 关键字参数与语句形式
+class Cat(Animal):
+    def __init__(self, name):
+        super().__init__(name=name)
+        super().speak()                             # 语句位置：结果丢弃
+assert Cat("Tom").name == "Tom"
+
+# 异常子类里调用父类构造
+class MyError(ValueError):
+    def __init__(self, msg):
+        super().__init__(msg)
+assert MyError("oops").message == "oops"
+
+# 嵌套函数里用显式两参形式
+class Bird(Animal):
+    def make(self):
+        def inner():
+            return super(Animal, self).who()
+        return inner()
+assert Bird("Tweety").make() == "Animal"
+
 print("OOP TYPES PASSED")

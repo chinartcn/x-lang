@@ -299,6 +299,29 @@ class Dog(Animal):
         return "woof"
 ```
 
+#### super()
+
+`super()` 在子类方法里调用父类实现，编译期被改写为 `Base.method(self, ...)`，
+没有运行时开销：
+
+```python
+class Puppy(Dog):
+    def __init__(self, name, breed):
+        super().__init__(name)        # 父类构造
+        self.breed = breed
+    def speak(self):
+        return super().speak() + " (baby)"
+```
+
+| 形式 | 说明 |
+|------|------|
+| `super().method(...)` | 目标类 = 直接基类（`class C(Base)` 的第一个基类） |
+| `super(Base, self).method(...)` | 显式指定基类与实例，嵌套函数内使用此形式 |
+| `super().__init__(msg)` | 异常子类同样可用（基类异常类提供兼容的 `__init__`） |
+
+限制：只按**直接基类**查找（不做 C3 线性化）；多继承请显式写 `Base.method(self, ...)`；
+`super()` 只能直接写在方法体内。
+
 ### 6.2 接口与实现检查
 
 ```python

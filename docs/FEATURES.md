@@ -133,6 +133,8 @@ Exception
 - `interface` 定义接口；`class C(I):` 的 `implements` 由编译器在编译期检查接口方法是否存在
 - `enum` 定义枚举，成员自动/显式赋值
 - 特殊方法：`__init__`、`__add__`、`__eq__` 等运算符重载
+- `super()` 调用父类实现：`super().__init__(...)`、`super().method(...)`（编译期改写为
+  `Base.method(self, ...)`，零运行时开销）；嵌套函数内可用显式两参形式 `super(Base, self)`
 - 参数属性：构造方法参数可标注 `private` / `public` / `readonly`，自动赋值给 `self`
 - 类变量注解与反射信息（`__annotations__` 风格）
 
@@ -215,7 +217,6 @@ Exception
 
 | 限制 | 说明 |
 |------|------|
-| `super()` | 子类无法直接调用父类方法；可写作 `Base.method(self, ...)` |
 | 仅关键字参数 | 不支持 `def f(a, *, k=1)` 语法 |
 | 类型别名 | `type X = int` 只在编译期展开，不产生运行时名字 |
 | 类模式位置参数 | `case Point(x, y)` 按属性名匹配；`case Point(1, 2)` 这样的字面量位置参数不支持 |

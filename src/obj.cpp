@@ -2250,6 +2250,24 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out) {
             if (it != cls->attrs.end()) { out = it->second; return true; }
             auto mit = cls->methods.find(name);
             if (mit != cls->methods.end()) { out = mit->second; return true; }
+            // 异常类：提供兼容的 __init__(self, msg)，子类里的 super().__init__(msg) 可用
+            if (cls->isException && name == "__init__") {
+                auto* nf = new FuncObj();
+                nf->name = "__init__";
+                nf->native = [](VM&, CallArgs& a) -> Value {
+                    Value self = a.get("self", 0, Value());
+                    Value msg = a.get("msg", 1, Value());
+                    if (!msg.isNone() && self.isObj()) {
+                        if (self.u.obj->type == ObjType::ExceptionObj)
+                            self.as<ExceptionObj>()->message = strValue(msg);
+                        else if (self.u.obj->type == ObjType::Instance)
+                            self.as<InstanceObj>()->attrs["message"] = Value(makeStr(strValue(msg)));
+                    }
+                    return Value();
+                };
+                out = Value(nf);
+                return true;
+            }
             // 反射元数据：类文档字符串与类级变量注解
             if (name == "__name__") { out = Value(makeStr(cls->name)); return true; }
             if (name == "__doc__") { out = Value(makeStr(cls->doc)); return true; }
