@@ -86,7 +86,7 @@ except ValueError as e:      # 命中
 | `hasattr(obj, name) -> bool` | 属性是否存在 |
 | `getattr(obj, name[, default]) -> value` | 读取属性 |
 | `setattr(obj, name, value) -> None` | 设置属性 |
-| `delattr(obj, name) -> None` | 删除属性 |
+| `delattr(obj, name) -> None` | 删除属性（等价 `del obj.name`，属性不存在抛 `AttributeError`） |
 | `dir([obj]) -> list` | 可用名字/属性列表 |
 | `callable(x) -> bool` | 是否可调用 |
 | `hash(x) -> int` | 哈希值 |
