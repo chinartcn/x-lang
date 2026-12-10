@@ -110,6 +110,14 @@ GitHub Actions 在每次推送时构建六个平台，测试通过后发布到 [
 
 脚本根据 `uname -m` 自动选择构建，并在 Termux / Android 下自动改选 `*-bionic` 版本（glibc 二进制在 Android 上会被 seccomp 以 `Bad system call` 杀掉），对 `.tar.gz` 做 SHA256 校验后才覆盖。也可以手动从 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest) 下载对应平台的包解压使用。
 
+**构建与源码一致性校验（防 CDN 缓存旧包）**：release 资产是「同名覆盖」的，
+`github.com/.../releases/download/latest/...` 会 302 到 CDN，中途任何一层都可能缓存着
+旧文件——**连 `.sha256` 也是旧的**，于是 SHA256 校验照样通过，装上去却是上一版。
+所以脚本下载后会读包里的 `BUILD_INFO.txt`，把 `commit` 与当前源码 `HEAD` 比对：
+不一致就带一次性参数（`?cb=<时间戳>-<随机>`）+ `Cache-Control: no-cache` 绕过缓存重下一次，
+仍然对不上则判定「服务端还没发布该提交的构建」（CI 通常 2~5 分钟出包），
+给出提示而不是假装已更新。
+
 **网络回退（带记忆）**：`git pull`、API 查询、构建下载都走同一套「按顺序试源」的逻辑——
 首次是「官方 → 超时/失败 → 镜像 → 失败」，**谁成功就把谁记进 `~/.cache/x-lang/source-cache`**，
 下次直接把它排在最前面，不会再为已知不通的官方源白等十几秒（默认记忆 6 小时，过期后

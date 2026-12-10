@@ -16,6 +16,10 @@
 #   以 SIGSYS 杀掉，静态/动态都跑不了）；其余平台下 glibc 构建。可用 LAX_LIBC
 #   =glibc|bionic 强制指定。
 #
+# 构建一致性：下载后比对包内 BUILD_INFO.txt 的 commit 与源码 HEAD。release 资产
+#   是同名覆盖的，CDN / 运营商代理可能缓存旧文件（连 .sha256 一起旧，校验仍通过），
+#   因此不一致时会带一次性参数绕过缓存重下；仍不一致则提示 CI 尚未出包。
+#
 # 源选择（带记忆）：首次运行按「官方 → 镜像」回退，谁成功就把谁记到
 #   ~/.cache/x-lang/source-cache；之后运行直接用它排在最前面，不再为已知不通
 #   的官方源白等十几秒。记忆默认 6 小时过期，过期后重新从官方源试起。
@@ -281,6 +285,47 @@ fetch_file() {
     return 1
 }
 
+# 绕过 CDN / 运营商代理缓存重新下载：URL 追加一次性参数 + no-cache 头。
+# 用于「服务端已发布新构建，本地却拿到旧文件」这种缓存穿透失败的情况。
+fetch_file_nocache() {
+    local url="$1" out="$2" desc="$3" src target log err sep cb
+    log="$(mktemp)"
+    for src in "${SOURCE_ORDER[@]}"; do
+        cb="cb=$(date +%s)-${RANDOM}"
+        target="$(source_url "$src" "$url")"
+        case "$target" in *"?"*) sep="&" ;; *) sep="?" ;; esac
+        target="${target}${sep}${cb}"
+        echo "  → $(source_label "$src")（已加缓存穿透参数）"
+        if curl -fL --connect-timeout "$CONNECT_TIMEOUT" \
+             --max-time "$(source_max_time "$src")" \
+             -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
+             -o "$out" "$target" >"$log" 2>&1; then
+            echo "  ✓ ${desc}下载成功（$(source_label "$src")）"
+            promote_source "$src"
+            rm -f "$log"
+            return 0
+        fi
+        err="$(short_err "$log")"
+        [[ "$DEBUG" == "1" ]] && err="${err} ｜ $(tail -n 1 "$log" 2>/dev/null)"
+        echo "  ✗ $(source_label "$src")不可用：${err}"
+        rm -f "$out"
+    done
+    rm -f "$log"
+    return 1
+}
+
+# 从构建包里读出编译时的 commit（不解压二进制）
+read_build_commit() {
+    local tgz="$1" dir
+    dir="$(mktemp -d)"
+    if ! tar -xzf "$tgz" -C "$dir" BUILD_INFO.txt 2>/dev/null; then
+        rm -rf "$dir"
+        return 0
+    fi
+    grep '^commit=' "$dir/BUILD_INFO.txt" 2>/dev/null | cut -d= -f2 || true
+    rm -rf "$dir"
+}
+
 # API 查询：优先 gh（有认证、不受匿名限流）→ 之后按源顺序
 fetch_json() {
     local url="$1" out="$2" api_path src target log err
@@ -492,14 +537,49 @@ fetch_file "${BASE_URL}/${ASSET}.tar.gz" "${TMPDIR}/${ASSET}.tar.gz" "构建包"
 fetch_file "${BASE_URL}/${ASSET}.tar.gz.sha256" "${TMPDIR}/${ASSET}.tar.gz.sha256" "校验文件" || exit 1
 
 echo "== 校验 SHA256 =="
-(cd "$TMPDIR" && sha256sum -c "${ASSET}.tar.gz.sha256")
+if ! (cd "$TMPDIR" && sha256sum -c "${ASSET}.tar.gz.sha256"); then
+    echo "  ✗ 校验失败：下载内容与 .sha256 不符（可能是代理截断），请重试" >&2
+    exit 1
+fi
 
 echo "== 解压并检查版本 =="
 tar -xzf "${TMPDIR}/${ASSET}.tar.gz" -C "$TMPDIR" lax BUILD_INFO.txt
 REMOTE_COMMIT="$(grep '^commit=' "$TMPDIR/BUILD_INFO.txt" | cut -d= -f2 || true)"
 
+# ---- 4.5 构建是否真的对应当前源码 ----
+# 坑：release 资产是「同名覆盖」的，而 github.com/releases/download 会 302 到 CDN，
+# 中间任何一层（CDN / 运营商 / 公司代理）都可能缓存着旧文件，连 .sha256 也是旧的，
+# 所以 SHA256 校验通过 ≠ 拿到了新构建。这里用 BUILD_INFO 里的 commit 做最终判定。
+EXPECT_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo '')"
+if [[ -n "$EXPECT_COMMIT" && -n "$REMOTE_COMMIT" && "$REMOTE_COMMIT" != "$EXPECT_COMMIT"* ]]; then
+    echo "  下载到的构建 ${REMOTE_COMMIT:0:7} 与源码 ${EXPECT_COMMIT:0:7} 不一致"
+    echo "  疑似被 CDN/代理缓存了旧文件，绕过缓存重新下载…"
+    RETRY_DIR="${TMPDIR}/retry"
+    mkdir -p "$RETRY_DIR"
+    if fetch_file_nocache "${BASE_URL}/${ASSET}.tar.gz" "${RETRY_DIR}/${ASSET}.tar.gz" "构建包" &&
+       fetch_file_nocache "${BASE_URL}/${ASSET}.tar.gz.sha256" "${RETRY_DIR}/${ASSET}.tar.gz.sha256" "校验文件"; then
+        if (cd "$RETRY_DIR" && sha256sum -c "${ASSET}.tar.gz.sha256" >/dev/null 2>&1); then
+            NEW_COMMIT="$(read_build_commit "${RETRY_DIR}/${ASSET}.tar.gz")"
+            if [[ -n "$NEW_COMMIT" ]]; then
+                tar -xzf "${RETRY_DIR}/${ASSET}.tar.gz" -C "$TMPDIR" lax BUILD_INFO.txt
+                REMOTE_COMMIT="$NEW_COMMIT"
+                echo "  ✓ 重新下载后构建版本: ${REMOTE_COMMIT:0:12}"
+            fi
+        else
+            echo "  ✗ 重新下载的包 SHA256 校验失败，沿用先前的包"
+        fi
+    fi
+    if [[ "$REMOTE_COMMIT" != "$EXPECT_COMMIT"* ]]; then
+        echo "  仍为 ${REMOTE_COMMIT:0:7}：服务端可能还没发布该提交的构建"
+        echo "  （CI 推送后通常 2~5 分钟出包，稍后重跑本脚本即可）"
+    fi
+fi
+
 if (( ! FORCE )) && [[ -n "$LOCAL_COMMIT" && -n "$REMOTE_COMMIT" && "$REMOTE_COMMIT" == "$LOCAL_COMMIT"* && -x "$BIN_PATH" ]]; then
-    echo "本地已是最新构建 (${REMOTE_COMMIT:0:7})，跳过覆盖（用 --force 强制）"
+    echo "本地已是最新可用构建 (${REMOTE_COMMIT:0:7})，跳过覆盖（用 --force 强制）"
+    if [[ -n "$EXPECT_COMMIT" && "$REMOTE_COMMIT" != "$EXPECT_COMMIT"* ]]; then
+        echo "提示: 该构建对应 ${REMOTE_COMMIT:0:7}，源码为 ${EXPECT_COMMIT:0:7}（等 CI 出包后再跑一次）"
+    fi
     exit 0
 fi
 
@@ -511,4 +591,8 @@ install -m 0755 "${TMPDIR}/lax" "$BIN_PATH"
 echo "== 完成 =="
 echo "二进制: $BIN_PATH"
 echo "构建版本: ${REMOTE_COMMIT:0:12}"
+if [[ -n "$EXPECT_COMMIT" && "$REMOTE_COMMIT" != "$EXPECT_COMMIT"* ]]; then
+    echo "提示: 该构建对应 ${REMOTE_COMMIT:0:7}，源码为 ${EXPECT_COMMIT:0:7}"
+    echo "      源码比构建新（CI 可能仍在构建），出包后重跑本脚本即可"
+fi
 "$BIN_PATH" version 2>/dev/null || true
