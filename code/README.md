@@ -78,7 +78,7 @@ VS Code 安装扩展 **"TextMate Languages"**，或新建目录 `~/xlang-syntax/
 
 - 注释切换：`#`（由 `comment` 属性提供）
 - 括号高亮：`{}` `[]` `()`（由 `bracketPairs` 提供）
-- 文件头声明 `// require MT >= 2.16.0`，低版本 MT 安装时会给出友好提示。
+- 文件头声明 `// require MT >= 2.26.9`（使用了 `defines` / `include` 匹配器与 `@BIUS` 样式修饰符），低版本 MT 安装时会给出友好提示。
 
 若使用 [MT Syntax Skill](https://github.com/L-JINBIN/mt-syntax-skill) 维护本文件，可用其附带的代码样例与预览功能验证高亮效果。
 
@@ -102,4 +102,5 @@ VS Code 安装扩展 **"TextMate Languages"**，或新建目录 `~/xlang-syntax/
 两套文件在提交前均通过静态校验：
 
 - TextMate：JSON 解析通过，25 个 repository 规则、41 条正则均可编译，所有 `include` 引用有效。
-- MT：结构括号配对、`styles` 风格引用、`defines`/`include` 引用均有效；`/.../` 正则内的 `/` 已按规范转义为 `\/`。
+- MT：结构括号配对、`styles` 风格引用、`defines`/`include()` 引用均有效；`/.../` 正则内的 `/` 已按规范转义为 `\/`。
+- 注意 MT 的两种 include：`include("name")` 是**函数**，返回 defines 中的**正则片段**（写在 `match:` 里）；`{include: "name"}` 是**匹配器**，只能引用 defines 中的**匹配器定义**。字符串转义 `esc` 是正则片段，故用 `{match: include("esc"), 0: "strEscape"}`。

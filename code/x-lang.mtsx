@@ -1,4 +1,4 @@
-// require MT >= 2.16.0
+// require MT >= 2.26.9
 // x-lang 语法高亮（MT 管理器）
 // 规则顺序遵循「更长/更具体在前」：三引号 > 单引号，f-string > raw > 普通字符串
 {
@@ -34,7 +34,7 @@
             end: {match: /"""/}
             style: "string"
             contains: [
-                {include: "esc"}
+                {match: include("esc"), 0: "strEscape"}
                 {
                     match: /\{([^{}]*)\}/
                     0: "meta"
@@ -48,7 +48,7 @@
             end: {match: /'''/}
             style: "string"
             contains: [
-                {include: "esc"}
+                {match: include("esc"), 0: "strEscape"}
                 {
                     match: /\{([^{}]*)\}/
                     0: "meta"
@@ -62,7 +62,7 @@
             end: {match: /"/}
             style: "string"
             contains: [
-                {include: "esc"}
+                {match: include("esc"), 0: "strEscape"}
                 {
                     match: /\{([^{}]*)\}/
                     0: "meta"
@@ -76,7 +76,7 @@
             end: {match: /'/}
             style: "string"
             contains: [
-                {include: "esc"}
+                {match: include("esc"), 0: "strEscape"}
                 {
                     match: /\{([^{}]*)\}/
                     0: "meta"
@@ -95,25 +95,25 @@
             start: {match: /"""/}
             end: {match: /"""/}
             style: "string"
-            contains: [ {include: "esc"} ]
+            contains: [ {match: include("esc"), 0: "strEscape"} ]
         }
         {
             start: {match: /'''/}
             end: {match: /'''/}
             style: "string"
-            contains: [ {include: "esc"} ]
+            contains: [ {match: include("esc"), 0: "strEscape"} ]
         }
         {
             start: {match: /"/}
             end: {match: /"/}
             style: "string"
-            contains: [ {include: "esc"} ]
+            contains: [ {match: include("esc"), 0: "strEscape"} ]
         }
         {
             start: {match: /'/}
             end: {match: /'/}
             style: "string"
-            contains: [ {include: "esc"} ]
+            contains: [ {match: include("esc"), 0: "strEscape"} ]
         }
 
         // ---------- 装饰器 ----------
