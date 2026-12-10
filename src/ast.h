@@ -65,7 +65,7 @@ public:
     X(TypeName) X(TypeLiteral) X(TypeOptional) X(TypeUnion) X(TypeIntersect) \
     X(TypeKeyof) X(TypeConditional) X(TypeMapped) X(TypeInfer) X(TypeTemplate) \
     X(ChanRecv) X(ChanSend) \
-    X(Try) X(ExceptHandler) X(Raise)
+    X(Try) X(ExceptHandler) X(Raise) X(With) X(WithItem)
 
 #define LAX_FWD(T) class T;
 LAX_AST_NODES(LAX_FWD)
@@ -111,6 +111,7 @@ public:
     LAX_VISIT_DEFAULT(TypeInfer) LAX_VISIT_DEFAULT(TypeTemplate)
     LAX_VISIT_DEFAULT(ChanRecv) LAX_VISIT_DEFAULT(ChanSend)
     LAX_VISIT_DEFAULT(Try) LAX_VISIT_DEFAULT(ExceptHandler) LAX_VISIT_DEFAULT(Raise)
+    LAX_VISIT_DEFAULT(With) LAX_VISIT_DEFAULT(WithItem)
 #undef LAX_VISIT_DEFAULT
 };
 
@@ -660,6 +661,46 @@ public:
     }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("exc", exc) LAX_GETFIELD("cause", cause) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("exc", exc) LAX_SETFIELD("cause", cause) LAX_SETFIELD_END
+};
+
+// 上下文管理器条目：`with EXPR as TARGET`
+class WithItem : public AST {
+public:
+    AST* context = nullptr;     // 上下文管理器表达式
+    AST* target = nullptr;      // as 绑定的目标，nullptr = 不绑定
+    const char* clsName() const override { return "WithItem"; }
+    LAX_ACCEPT(WithItem)
+    std::vector<std::string> fields() const override { return {"context", "target"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "expr?"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{context};
+        if (target) c.push_back(target);
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("context", context) LAX_GETFIELD("target", target)
+    LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("context", context) LAX_SETFIELD("target", target)
+    LAX_SETFIELD_END
+};
+
+class With : public AST {
+public:
+    std::vector<AST*> items;    // WithItem*
+    std::vector<AST*> body;
+    const char* clsName() const override { return "With"; }
+    LAX_ACCEPT(With)
+    std::vector<std::string> fields() const override { return {"items", "body"}; }
+    std::vector<std::string> fieldTypes() const override { return {"withitem*", "stmt*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        c.insert(c.end(), items.begin(), items.end());
+        c.insert(c.end(), body.begin(), body.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("items", items) LAX_GETFIELD("body", body)
+    LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("items", items) LAX_SETFIELD("body", body)
+    LAX_SETFIELD_END
 };
 
 // ---- 表达式 ----
@@ -1560,6 +1601,7 @@ LAX_VISIT_IMPL(TypeKeyof) LAX_VISIT_IMPL(TypeConditional) LAX_VISIT_IMPL(TypeMap
 LAX_VISIT_IMPL(TypeInfer) LAX_VISIT_IMPL(TypeTemplate)
 LAX_VISIT_IMPL(ChanRecv) LAX_VISIT_IMPL(ChanSend)
 LAX_VISIT_IMPL(Try) LAX_VISIT_IMPL(ExceptHandler) LAX_VISIT_IMPL(Raise)
+LAX_VISIT_IMPL(With) LAX_VISIT_IMPL(WithItem)
 #undef LAX_VISIT_IMPL
 
 // 所有节点类型名列表（反射用）

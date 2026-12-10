@@ -529,4 +529,104 @@ except RuntimeError as e:
     t3 = str(e)
 ok(t3 == "after-defer", "defer 场景下异常仍可捕获")
 
+# ---------------------------------------------------------------- 13. 上下文管理器 with
+section("13 with 上下文管理器")
+
+class CM:
+    def __init__(self, log, name, suppress=False):
+        self.log = log
+        self.name = name
+        self.suppress = suppress
+        self.seen = None
+    def __enter__(self):
+        self.log.append("enter:" + self.name)
+        return self
+    def __exit__(self, et, e, tb):
+        self.log.append("exit:" + self.name)
+        self.seen = et
+        return self.suppress
+
+log = []
+with CM(log, "a") as c:
+    log.append("body:" + c.name)
+ok(log == ["enter:a", "body:a", "exit:a"], "with 进入 → 体 → 退出")
+ok(c.seen == None, "正常退出时 __exit__ 收到 None")
+
+log = []
+with CM(log, "1"), CM(log, "2"):
+    log.append("body")
+ok(log == ["enter:1", "enter:2", "body", "exit:2", "exit:1"], "多条目：嵌套进入、逆序退出")
+
+log = []
+t = ""
+try:
+    with CM(log, "b"):
+        raise ValueError("boom")
+except ValueError as e:
+    t = str(e)
+ok(t == "boom" and log == ["enter:b", "exit:b"], "体抛异常时 __exit__ 仍执行且异常继续传播")
+
+log = []
+with CM(log, "s", True):
+    raise RuntimeError("suppressed")
+ok(log == ["enter:s", "exit:s"], "__exit__ 返回真值时吞掉异常")
+
+def f_ret():
+    with CM(log, "ret"):
+        return 42
+log = []
+ok(f_ret() == 42 and log == ["enter:ret", "exit:ret"], "return 穿越 with 时执行清理")
+
+log = []
+for i in range(3):
+    with CM(log, "L" + str(i)):
+        if i == 0:
+            continue
+        if i == 2:
+            break
+ok(log == ["enter:L0", "exit:L0", "enter:L1", "exit:L1", "enter:L2", "exit:L2"],
+   "continue/break 穿越 with 时执行清理")
+
+class BadEnter:
+    def __enter__(self):
+        raise ValueError("enter-fail")
+    def __exit__(self, et, e, tb):
+        return False
+t = ""
+try:
+    with BadEnter():
+        t = "never"
+except ValueError as e:
+    t = str(e)
+ok(t == "enter-fail", "__enter__ 抛异常时不调用 __exit__")
+
+# 文件上下文管理器
+p = "/tmp/lax_with_test.txt"
+with open(p, "w") as fh:
+    fh.write("line1\nline2\n")
+with open(p) as fh:
+    txt = fh.read()
+ok(txt == "line1\nline2\n", "with open(...) 读写")
+try:
+    fh.write("x")
+    ok(False, "退出 with 后文件应已关闭")
+except ValueError:
+    ok(True, "退出 with 后文件已关闭")
+
+# with 与 try/finally 混用
+order = []
+def mixed():
+    with CM(order, "outer"):
+        try:
+            with CM(order, "inner"):
+                raise KeyError("k")
+        finally:
+            order.append("finally")
+try:
+    mixed()
+except KeyError:
+    pass
+ok(order == ["enter:outer", "enter:inner", "exit:inner", "finally", "exit:outer"],
+   "with 嵌套 try/finally 的顺序")
+
 print("EXCEPTIONS PASSED: " + str(passed) + " 项")

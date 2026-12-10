@@ -93,6 +93,7 @@ private:
         struct FinallyScope {
             std::vector<ast::AST*>* body = nullptr;
             size_t loopDepth = 0;              // 进入 try 时的循环嵌套层数
+            int withSlot = -1;                 // >=0：这是 with 的清理动作，调用该 slot 的 __exit__
         };
         std::vector<FinallyScope> finallys;
     };
@@ -115,6 +116,10 @@ private:
     void genStmt(ast::AST* node, Gen& g);
     void genTry(ast::AST* node, Gen& g);
     void genRaise(ast::AST* node, Gen& g);
+    void genWith(ast::AST* node, Gen& g);
+    // index = 当前条目的下标；slots[2*i] = 管理器槽，slots[2*i+1] = 异常槽
+    void genWithItem(ast::AST* wnode, Gen& g, size_t index, const std::vector<int>& slots);
+    void emitWithExit(Gen& g, int mgrSlot);
     // 生成 except 子句的类型名（元组展开为多个）
     void collectExceptTypes(ast::AST* t, std::vector<std::string>& out, int line);
     // 离开 try（return/break/continue）时就地展开 finally 体

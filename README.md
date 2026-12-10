@@ -6,7 +6,7 @@
 
 ## 特性速览
 
-- **语法**：缩进块、`if/elif/else`、`for/while`、`break/continue`（含标签 break）、`match/case` 模式匹配、`switch/case`、列表/字典/集合推导式、`lambda`、闭包、生成器、`global/nonlocal`、装饰器。
+- **语法**：缩进块、`if/elif/else`、`for/while`、`break/continue`（含标签 break）、`match/case` 模式匹配、`switch/case`、列表/字典/集合推导式、`lambda`、闭包、生成器、`global/nonlocal`、装饰器、`with` 上下文管理器（`__enter__`/`__exit__`）。
 - **异常**：`try/except/else/finally`（类型继承匹配、元组类型、`as` 绑定、裸 `except`）、`raise` / 裸 `raise`，内建异常层次（`Exception` → `ArithmeticError` / `LookupError` / `TypeError` / `ValueError` / `RuntimeError` …），运行时错误与 `assert` 同样可捕获，未捕获时打印回溯并以退出码 1 结束。
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。

@@ -45,6 +45,7 @@
 | 多分支 | `switch x:` + `case 1, 2:` / `default:` |
 | 断言 | `assert cond, "message"`（失败抛 `AssertionError`，可被捕获） |
 | 异常 | `try:` / `except T as e:` / `else:` / `finally:`、`raise X("msg")`、裸 `raise` 重抛 |
+| 上下文管理 | `with EXPR as N:`、`with A() as a, B() as b:`（`__enter__` / `__exit__` 协议） |
 | 其他 | `pass`、`return`、`yield` |
 
 ### 2.1 异常处理
@@ -76,6 +77,27 @@ def parse(text):
 | 运行时错误可捕获 | `ZeroDivisionError` / `IndexError` / `KeyError` / `NameError` / `TypeError` / `AttributeError` / `AssertionError` 等统一进入异常机制 |
 | 自定义异常 | `class AppError(Exception): pass`，支持多层继承与额外属性 |
 | 跨帧传播 | 异常穿过任意层函数调用 / 生成器 / JIT 帧后由最近的匹配 handler 接手 |
+
+### 2.2 上下文管理器（with）
+
+`with` 用 `__enter__` / `__exit__` 协议封装"进入—使用—清理"，清理在正常结束、
+`return`、`break`、`continue` 与异常路径上都会执行；`__exit__` 返回真值可吞掉异常。
+
+```python
+with open("config.txt") as f:
+    text = f.read()          # 退出块时文件自动关闭
+
+with lock, open(p) as f:     # 多条目嵌套，逆序退出
+    ...
+```
+
+| 能力 | 说明 |
+|------|------|
+| 绑定 | `as` 拿到 `__enter__()` 的返回值（不写 `as` 则丢弃） |
+| 多条目 | 依次进入、逆序退出 |
+| 异常语义 | `__exit__` 收到 `(exc_type, exc, None)`；返回假值则异常继续传播，真值则吞掉 |
+| 提前离开 | `return` / `break` / `continue` 离开时以 `(None, None, None)` 调用 `__exit__` |
+| 内建支持 | `open()` 返回的文件对象可直接用于 `with` |
 
 内建异常层次（`except` 按此链匹配）：
 

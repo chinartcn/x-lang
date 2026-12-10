@@ -96,6 +96,7 @@ std::vector<AST*> Parser::parseStatement() {
     if (checkName("for")) return {parseFor()};
     if (checkName("match")) return {parseMatch()};
     if (checkName("try")) return {parseTry()};
+    if (checkName("with")) return {parseWith()};
     if (checkName("go")) {
         AST* n = parseGo();
         expectNewline();
@@ -272,6 +273,32 @@ AST* Parser::parseRaise() {
         n->exc = parseTest();
         if (matchName("from")) n->cause = parseTest();
     }
+    return n;
+}
+
+AST* Parser::parseWith() {
+    With* n = make<With>();
+    pos++;   // with
+    bool paren = false;
+    if (checkOp("(")) { paren = true; pos++; }
+    while (true) {
+        WithItem* it = make<WithItem>();
+        // 与 except 同理：不走 parseTest，否则上下文表达式里的 "as" 会被当成类型断言吞掉
+        it->context = parseOr();
+        if (matchName("as")) {
+            if (cur().type != TokType::NAME) err("with ... as 后需要变量名");
+            Name* t = make<Name>();
+            t->id = cur().text;
+            t->line = cur().line;
+            pos++;
+            it->target = t;
+        }
+        n->items.push_back(it);
+        if (!checkOp(",")) break;
+        pos++;
+    }
+    if (paren) expectOp(")");
+    n->body = parseBlock();
     return n;
 }
 

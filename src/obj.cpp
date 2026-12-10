@@ -1624,6 +1624,13 @@ const std::unordered_map<std::string, NativeMethod>& fileMethods() {
             if (f->fp && !f->closed) fflush(f->fp);
             return Value();
         }},
+        // 上下文管理器协议：with open(p) as f: ...
+        {"__enter__", [](VM&, Value self, CallArgs&) -> Value { return self; }},
+        {"__exit__", [](VM&, Value self, CallArgs&) -> Value {
+            auto* f = self.as<FileObj>();
+            if (f->fp && !f->closed) { fclose(f->fp); f->closed = true; }
+            return Value(false);   // 不吞异常
+        }},
         {"tell", [](VM& vm, Value self, CallArgs&) -> Value {
             auto* f = self.as<FileObj>();
             if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");

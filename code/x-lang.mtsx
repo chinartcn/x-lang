@@ -146,7 +146,7 @@
 
         // ---------- 关键字 ----------
         {match: keywordsToRegex("if elif else match case switch"), 0: "keyword"}
-        {match: keywordsToRegex("for while break continue pass return yield"), 0: "keyword"}
+        {match: keywordsToRegex("for while with break continue pass return yield"), 0: "keyword"}
         {match: keywordsToRegex("import from as global nonlocal lambda assert"), 0: "keyword"}
         {match: keywordsToRegex("and or not in is"), 0: "keyword"}
         {match: keywordsToRegex("async await go defer select chan"), 0: "keyword"}

@@ -215,7 +215,7 @@ std::vector<std::string> allNodeTypes() {
             "Instanceof", "ConceptDef", "ConstexprDecl",
             "TypeName", "TypeLiteral", "TypeOptional", "TypeUnion", "TypeIntersect",
             "TypeKeyof", "TypeConditional", "TypeMapped", "TypeInfer", "TypeTemplate",
-            "Try", "ExceptHandler", "Raise"};
+            "Try", "ExceptHandler", "Raise", "With", "WithItem"};
 }
 
 } // namespace ast

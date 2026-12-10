@@ -488,3 +488,38 @@ Exception ├ ArithmeticError ├ ZeroDivisionError  └ OverflowError
 ```
 
 纯运行时错误（不属于任何 x-lang 异常的场景，例如内部错误）打印 `运行时错误: ...`。
+
+### 10.4 with 上下文管理器
+
+```python
+with open("data.txt") as f:          # 退出时自动关闭
+    text = f.read()
+
+with A() as a, B() as b:             # 多条目：嵌套进入、逆序退出
+    ...
+```
+
+`with` 按上下文管理器协议执行：
+
+1. 求值上下文表达式得到管理器对象；
+2. 调用 `__enter__()`，其返回值绑定给 `as` 目标（无 `as` 时丢弃）；
+3. 执行语句体；
+4. 无论正常结束、`return`、`break`、`continue` 还是异常，都调用 `__exit__(exc_type, exc, tb)`——
+   正常路径参数为 `(None, None, None)`，异常路径为异常类 / 异常对象 / `None`；
+5. `__exit__` 返回真值时**吞掉**异常（`with` 语句正常结束），否则异常继续向外传播；
+6. `__enter__` 抛异常时不会调用 `__exit__`。
+
+自定义上下文管理器只需实现这两个方法：
+
+```python
+class Timer:
+    def __enter__(self):
+        self.t0 = now()
+        return self
+    def __exit__(self, et, e, tb):
+        print("耗时", now() - self.t0)
+        return False        # 不要吞异常
+```
+
+内建 `open()` 返回的文件对象支持该协议（`__exit__` 关闭文件，不吞异常）；
+`Lock()` 等其它内建对象暂未实现协议，可用 `try/finally` 或手动 `acquire`/`release`。

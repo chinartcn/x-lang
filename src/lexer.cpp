@@ -5,7 +5,7 @@ namespace lax {
 
 static const std::vector<std::string> KEYWORDS = {
     "import", "from", "def", "class", "interface", "enum",
-    "if", "elif", "else", "for", "while", "in", "is", "not",
+    "if", "elif", "else", "for", "while", "with", "in", "is", "not",
     "and", "or", "pass", "break", "continue", "return", "yield",
     "lambda", "match", "case", "global", "nonlocal", "assert",
     "True", "False", "None", "Object", "as",

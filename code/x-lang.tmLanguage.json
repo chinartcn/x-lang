@@ -181,7 +181,7 @@
         },
         {
           "name": "keyword.control.loop.xlang",
-          "match": "\\b(for|while|break|continue|pass)\\b"
+          "match": "\\b(for|while|with|break|continue|pass)\\b"
         },
         {
           "name": "keyword.control.flow.xlang",

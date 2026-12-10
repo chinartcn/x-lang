@@ -727,19 +727,110 @@ void Compiler::collectExceptTypes(AST* t, std::vector<std::string>& out, int lin
 
 void Compiler::emitFinallyInline(Gen& g, size_t loopDepth, bool isReturn) {
     // 由内向外：越靠内的 try 越先执行 finally
-    std::vector<std::vector<AST*>*> bodies;
+    std::vector<Gen::FinallyScope> pending;
     for (auto it = g.finallys.rbegin(); it != g.finallys.rend(); ++it) {
         if (!isReturn && it->loopDepth <= loopDepth) break;
-        bodies.push_back(it->body);
+        pending.push_back(*it);
     }
-    if (bodies.empty()) return;
+    if (pending.empty()) return;
     // 展开期间屏蔽 finally 栈：finally 体内部的 return/break 不应再次展开
     // （否则 finally 里有 return 会无限递归展开）
     std::vector<Gen::FinallyScope> saved = std::move(g.finallys);
     g.finallys.clear();
-    for (auto* body : bodies)
-        for (auto* s : *body) genStmt(s, g);
+    for (auto& sc : pending) {
+        if (sc.withSlot >= 0) { emitWithExit(g, sc.withSlot); continue; }   // with 的清理
+        for (auto* s : *sc.body) genStmt(s, g);
+    }
     g.finallys = std::move(saved);
+}
+
+// 调用管理器槽里的 __exit__(None, None, None) 并丢弃结果（正常离开 with 时使用）
+void Compiler::emitWithExit(Gen& g, int mgrSlot) {
+    emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)mgrSlot);
+    emit(g, OP_LOAD_METHOD); emitU32(g, prog.addName("__exit__"));
+    for (int k = 0; k < 3; k++) {
+        IRConst c; c.type = KC_NONE;
+        emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(c));
+    }
+    emit(g, OP_CALL_METHOD); emitU16(g, 3); emitU16(g, 0);
+    emit(g, OP_POP);
+}
+
+// with 的字节码布局（多个条目按嵌套展开，与 Python 一致：先进入的后退出）：
+//
+//   <ctx>  STORE_LOCAL mgr
+//   LOAD_LOCAL mgr; LOAD_METHOD __enter__; CALL_METHOD 0; <绑定 as 目标 / POP>
+//   PUSH_TRY h                 ; 覆盖 [bodyStart, POP_TRY)
+//   <body>                     ; 可能是下一个 with 条目
+//   POP_TRY
+//   LOAD_LOCAL mgr; LOAD_METHOD __exit__; None×3; CALL_METHOD 3; POP   ; 正常出口
+//   JUMP end
+// h:                           ; dispatch 已弹出条目并把异常压栈
+//   STORE_LOCAL exc
+//   LOAD_LOCAL mgr; LOAD_METHOD __exit__; exc.__class__; exc; None; CALL_METHOD 3
+//   JUMP_IF_FALSE reraise      ; 返回假值 → 继续抛
+//   JUMP end                   ; 返回真值 → 吞掉异常
+// reraise: RERAISE
+// end:
+void Compiler::genWith(AST* node, Gen& g) {
+    auto* w = dynamic_cast<With*>(node);
+    if (!w || w->items.empty()) return;
+    std::vector<int> slots;
+    for (size_t i = 0; i < w->items.size(); i++) {
+        slots.push_back(g.scope->allocSlot());   // mgr
+        slots.push_back(g.scope->allocSlot());   // exc
+    }
+    genWithItem(node, g, 0, slots);
+}
+
+void Compiler::genWithItem(AST* wnode, Gen& g, size_t index, const std::vector<int>& slots) {
+    auto* w = dynamic_cast<With*>(wnode);
+    auto* it = dynamic_cast<WithItem*>(w->items[index]);
+    if (!it) err("无效的 with 条目", wnode->line);
+    int mgrSlot = slots[2 * index];
+    int excSlot = slots[2 * index + 1];
+
+    genExpr(it->context, g, true);
+    emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)mgrSlot);
+    emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)mgrSlot);
+    emit(g, OP_LOAD_METHOD); emitU32(g, prog.addName("__enter__"));
+    emit(g, OP_CALL_METHOD); emitU16(g, 0); emitU16(g, 0);
+    if (it->target) bindTargetStore(it->target, g);
+    else emit(g, OP_POP);
+
+    size_t bodyStart = g.code.size();
+    int hidx = (int)g.excTable.size();
+    ExcHandlerEntry e;
+    e.start = (uint32_t)bodyStart;
+    g.excTable.push_back(e);
+    emit(g, OP_PUSH_TRY); emitU32(g, (uint32_t)hidx);
+
+    g.finallys.push_back({nullptr, g.loops.size(), mgrSlot});
+    if (index + 1 < w->items.size()) genWithItem(wnode, g, index + 1, slots);
+    else for (auto* s : w->body) genStmt(s, g);
+    g.finallys.pop_back();
+
+    g.excTable[hidx].end = (uint32_t)g.code.size();
+    emit(g, OP_POP_TRY);
+    emitWithExit(g, mgrSlot);                 // 正常出口
+    size_t endJmp = emitJump(g, OP_JUMP);
+
+    // 异常出口
+    g.excTable[hidx].target = (uint32_t)g.code.size();
+    emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)excSlot);
+    emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)mgrSlot);
+    emit(g, OP_LOAD_METHOD); emitU32(g, prog.addName("__exit__"));
+    emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)excSlot);
+    emit(g, OP_LOAD_ATTR); emitU32(g, prog.addName("__class__"));
+    emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)excSlot);
+    { IRConst c; c.type = KC_NONE; emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(c)); }
+    emit(g, OP_CALL_METHOD); emitU16(g, 3); emitU16(g, 0);
+    size_t noSuppress = emitJump(g, OP_JUMP_IF_FALSE);
+    size_t skipReraise = emitJump(g, OP_JUMP);
+    patchTo(g, noSuppress, g.code.size());
+    emit(g, OP_RERAISE);
+    patchTo(g, skipReraise, g.code.size());
+    patchTo(g, endJmp, g.code.size());
 }
 
 void Compiler::genRaise(AST* node, Gen& g) {
@@ -930,6 +1021,7 @@ void Compiler::genStmt(AST* node, Gen& g) {
     }
     if (auto* s = dynamic_cast<Raise*>(node)) { genRaise(node, g); return; }
     if (auto* s = dynamic_cast<Try*>(node)) { genTry(node, g); return; }
+    if (auto* s = dynamic_cast<With*>(node)) { genWith(node, g); return; }
     if (auto* s = dynamic_cast<Assert*>(node)) {
         genExpr(s->test, g, true);
         if (s->msg) { genExpr(s->msg, g, true); emit(g, OP_ASSERT); emitU8(g, 1); }
