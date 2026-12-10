@@ -130,6 +130,10 @@ private:
     void genExpr(ast::AST* node, Gen& g, bool needValue);
     void genIndexValue(ast::AST* index, Gen& g);   // 下标/切片值（Slice → BUILD_SLICE）
     void genListComp(ast::AST* node, Gen& g, bool needValue);
+    void genGenExpr(ast::AST* node, Gen& g, bool needValue);
+    void genGenExprBody(ast::AST* node, Gen& g);
+    void genGenExprLevel(Gen& g, const std::vector<ast::AST*>& gens, size_t level,
+                         ast::AST* elt);
     void genSetComp(ast::AST* node, Gen& g, bool needValue);
     void genDictComp(ast::AST* node, Gen& g, bool needValue);
     void genCompLevel(Gen& g, const std::vector<ast::AST*>& gens, size_t level,
@@ -158,7 +162,7 @@ private:
     VarInfo lookupName(Scope* s, const std::string& name, int line, bool forStore);
 
     uint32_t addStrConst(const std::string& s);
-    uint32_t registerModule(const std::string& modName, const std::string& fromFile);
+    uint32_t registerModule(const std::string& modName, const std::string& fromFile, int line = 0);
     uint32_t compileModuleSource(const std::string& src, const std::string& name);
     void optimize();
     IRFunc& funcAt(uint32_t idx) { return prog.funcs[idx]; }

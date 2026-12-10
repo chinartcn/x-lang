@@ -172,6 +172,10 @@ struct BoundMethodObj : Obj {
 
 struct GeneratorObj : Obj {
     static const ObjType TYPE = ObjType::Generator;
+    // 持有函数对象的强引用：生成器表达式（如 sum(x for x in y)）里的函数对象
+    // 是 MAKE_FUNCTION 产生的临时值，CALL 之后栈上引用就没了；若只存裸指针，
+    // 生成器还没迭代完函数对象就被回收 → 悬垂崩溃。
+    Value fnRef;
     FuncObj* fn = nullptr;
     bool started = false;
     bool done = false;

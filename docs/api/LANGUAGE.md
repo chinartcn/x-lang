@@ -290,7 +290,7 @@ def f():
 
 装饰器在定义时应用于函数，参数形式与调用一致。
 
-### 5.5 推导式
+### 5.5 推导式与生成器表达式
 
 ```python
 squares = [x*x for x in range(5)]
@@ -298,6 +298,22 @@ evens   = [x for x in range(10) if x % 2 == 0]
 uniq    = {x for x in [1, 1, 2]}
 mapping = {k: k*2 for k in [1, 2, 3]}
 ```
+
+生成器表达式（惰性，不建中间容器）：
+
+```python
+total = sum(x * x for x in range(10))         # 裸生成器表达式作为唯一实参
+first = next(x for x in items if x > 0)       # 与 next 配合，按需计算
+lines = (ln.strip() for ln in text.split("\n"))   # 加括号形式，可反复迭代
+ok    = any(x > 3 for x in values)            # 短路：命中即停
+```
+
+规则：
+
+- `f(x for x in y)` 中生成器表达式必须是**唯一实参**；多个参数要加括号：`f((x for x in y), z)`。
+- 编译为一个零参生成器函数并立即调用，`for`/`if` 子句逐层展开，最内层 `yield` 元素：
+  因此 `any`/`all`/`next` 能真正短路，生成器也可以只被消费一部分。
+- 生成器表达式**自成作用域**，循环变量不泄漏到外层（列表/集合/字典推导式沿用既有行为：与外层共用作用域）。
 
 ## 6. 面向对象
 

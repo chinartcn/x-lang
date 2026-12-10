@@ -7,6 +7,7 @@
 #include "vm.h"
 #include <sys/stat.h>
 #include <unistd.h>
+#include <fstream>
 
 using namespace lax;
 
@@ -151,6 +152,40 @@ static int runProgram(const IRProgram& prog, std::vector<std::string> args,
     return 0;
 }
 
+// 编译错误定位：把出错那一行原文和脱字符打印出来。
+// 行号/列号来自 lexer（列按字节计），中文注释之后的行列可能偏一点，
+// 但对「报错位置到底在哪」这个最常见困惑足够。
+static void printSourceContext(const lax::XError& e) {
+    if (e.filename.empty() || e.line <= 0) return;
+    std::ifstream f(e.filename);
+    if (!f) return;
+    std::string line, last;
+    int ln = 0;
+    bool exact = false;
+    while (std::getline(f, line)) {
+        ++ln;
+        if (ln == e.line) { exact = true; break; }
+        last = line;
+    }
+    if (!exact) {
+        if (last.empty()) return;
+        line = last;          // 行号越界（如文件末尾缺内容）：显示最后一行
+        ln = e.line;
+    }
+    if (ln != e.line) return;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::string num = std::to_string(e.line);
+    std::string pad(num.size(), ' ');
+    fprintf(stderr, "  %s | %s\n", num.c_str(), line.c_str());
+    int col = exact ? e.col : (int)line.size() + 1;   // 越界（EOF）时指向行尾
+    if (col > 0) {
+        std::string sp;
+        for (int i = 0; i < col - 1 && i < (int)line.size(); i++)
+            sp += (line[i] == '\t' ? '\t' : ' ');
+        fprintf(stderr, "  %s | %s^\n", pad.c_str(), sp.c_str());
+    }
+}
+
 int main(int argc, char** argv) {
     // ---- 嵌入模式：自身带 IR trailer ----
     {
@@ -221,6 +256,9 @@ int main(int argc, char** argv) {
             prog = comp.compileFile(file);
         } catch (XError& e) {
             fprintf(stderr, "编译错误: %s\n", e.what());
+            printSourceContext(e);
+            if (!e.via.empty())
+                fprintf(stderr, "  （该文件由 %s 导入）\n", e.via.c_str());
             return 1;
         }
         std::vector<std::string> args;
@@ -316,6 +354,9 @@ int main(int argc, char** argv) {
             prog = comp.compileFile(file);
         } catch (XError& e) {
             fprintf(stderr, "编译错误: %s\n", e.what());
+            printSourceContext(e);
+            if (!e.via.empty())
+                fprintf(stderr, "  （该文件由 %s 导入）\n", e.via.c_str());
             return 1;
         }
         // 编译 C/C++ 扩展并嵌入 IR

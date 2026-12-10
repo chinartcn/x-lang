@@ -126,6 +126,7 @@ Exception
 - 装饰器：`@decorator`、`@decorator2(arg=1)`
 - 文档字符串：函数/类首条字符串表达式作为 `doc` 元数据
 - 推导式：`[x*x for x in range(5)]`、`{k: k*2 for k in keys}`、`{x for x in xs if ...}`
+- 生成器表达式：`sum(x*x for x in range(10))`、`(x for x in xs)`、`any(v > 0 for v in vs)`（惰性 + 可短路，自成作用域）
 - 条件表达式：`a if cond else b`（等价于 Python 三元表达式）
 
 ## 4. 面向对象
@@ -223,3 +224,4 @@ Exception
 | 类模式位置参数 | `case Point(x, y)` 按属性名匹配；`case Point(1, 2)` 这样的字面量位置参数不支持 |
 | 模块级前向引用 | 模块级函数在使用点之后定义不可见（无提升） |
 | `del` 局部变量 | `del` 支持全局名 / 属性 / 下标元素；局部变量是栈槽，暂不支持 `del x`（编译期报错） |
+| 推导式作用域 | 列表/集合/字典推导式的循环变量与外层共用作用域（生成器表达式则自成作用域） |

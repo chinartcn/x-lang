@@ -423,6 +423,21 @@ public:
         cur = prev;
     }
 
+    void visitGenExpr(GenExpr& n) override {
+        // 生成器表达式自成作用域（函数级），目标变量是它的局部变量
+        auto* child = makeChild(&n, Compiler::Scope::Kind::Function, "<genexpr>");
+        child->isGenerator = true;
+        auto* prev = cur;
+        cur = child;
+        for (auto* g0 : n.generators) {
+            auto* cg = dynamic_cast<Comprehension*>(g0);
+            if (cg && cg->target) bindTarget(cg->target);
+        }
+        visit(n.generators);
+        visit(n.elt);
+        cur = prev;
+    }
+
     void visitLambda(Lambda& n) override {
         auto* args = dynamic_cast<arguments*>(n.args);
         if (args)
@@ -615,6 +630,7 @@ void Compiler::assignIRIndices(FnCtx* ctx) {
         }
     }
     if (auto* la = dynamic_cast<Lambda*>(ctx->node)) { (void)la; f.n_params = (uint16_t)ctx->scope->params.size(); }
+    if (dynamic_cast<GenExpr*>(ctx->node)) f.n_params = 0;
     ctx->irIdx = prog.addFunc(std::move(f));
 
     // ClassDef / EnumDef / InterfaceDef → IRClass
@@ -1363,9 +1379,9 @@ void Compiler::genStmt(AST* node, Gen& g) {
             uint32_t modIdx = 0;
             if (pendingImportMap) {
                 auto it = pendingImportMap->find(al);
-                modIdx = it != pendingImportMap->end() ? it->second : registerModule(al->name, curFile);
+                modIdx = it != pendingImportMap->end() ? it->second : registerModule(al->name, curFile, s->line);
             } else {
-                modIdx = registerModule(al->name, curFile);
+                modIdx = registerModule(al->name, curFile, s->line);
             }
             std::string bound = al->asname.empty() ? al->name.substr(0, al->name.find('.')) : al->asname;
             emit(g, OP_IMPORT_MODULE);
@@ -1381,9 +1397,9 @@ void Compiler::genStmt(AST* node, Gen& g) {
             uint32_t modIdx = 0;
             if (pendingImportMap) {
                 auto it = pendingImportMap->find(al);
-                modIdx = it != pendingImportMap->end() ? it->second : registerModule(s->module, curFile);
+                modIdx = it != pendingImportMap->end() ? it->second : registerModule(s->module, curFile, s->line);
             } else {
-                modIdx = registerModule(s->module, curFile);
+                modIdx = registerModule(s->module, curFile, s->line);
             }
             std::string bound = al->asname.empty() ? al->name : al->asname;
             emit(g, OP_IMPORT_MODULE);
@@ -2083,6 +2099,7 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
         for (auto& n : ol->names) emitU32(g, prog.addName(n));
         return;
     }
+    if (auto* gx = dynamic_cast<GenExpr*>(node)) { genGenExpr(gx, g, needValue); return; }
     if (auto* lam = dynamic_cast<Lambda*>(node)) {
         auto* ctx = findCtxFor(g.ctx, lam);
         if (!ctx) err("内部错误：找不到 lambda 上下文", lam->line);
@@ -2482,6 +2499,8 @@ void Compiler::genFunction(FnCtx* ctx) {
             emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
             emit(g, OP_RETURN);
         }
+    } else if (auto* gx = dynamic_cast<GenExpr*>(node)) {
+        genGenExprBody(gx, g);
     } else if (auto* la = dynamic_cast<Lambda*>(node)) {
         genExpr(la->body, g, true);
         emit(g, OP_RETURN);
@@ -2554,7 +2573,7 @@ void Compiler::genFunction(FnCtx* ctx) {
 }
 
 // ---------------------------------------------------------------- import 注册
-uint32_t Compiler::registerModule(const std::string& modName, const std::string& fromFile) {
+uint32_t Compiler::registerModule(const std::string& modName, const std::string& fromFile, int line) {
     auto it = opts.moduleNameCache.find(modName);
     if (it != opts.moduleNameCache.end()) return it->second;
 
@@ -2607,7 +2626,17 @@ uint32_t Compiler::registerModule(const std::string& modName, const std::string&
     std::string src = opts.readFile(found);
     std::string prevFile = curFile;
     curFile = found;
-    uint32_t fnIdx = compileModuleSource(src, found);
+    // 子模块编译失败时标注「是在哪个文件的哪一行导入的」——否则用户只看到一个
+    // 陌生文件的错误行号，会误以为是自己正在看的那份源码。
+    std::string viaSite = fromFile + ":" + std::to_string(line);
+    uint32_t fnIdx = 0;
+    try {
+        fnIdx = compileModuleSource(src, found);
+    } catch (XError& e) {
+        if (e.via.empty()) e.via = viaSite;
+        curFile = prevFile;
+        throw;
+    }
     curFile = prevFile;
     prog.modules[modIdx].func_idx = fnIdx;
     return modIdx;
@@ -2655,9 +2684,9 @@ uint32_t Compiler::compileModuleSource(const std::string& src, const std::string
         if (auto* im = dynamic_cast<Import*>(n)) {
             for (auto* a : im->names)
                 if (auto* al = dynamic_cast<Alias*>(a))
-                    importMapStorage[al] = registerModule(al->name, name);
+                    importMapStorage[al] = registerModule(al->name, name, im->line);
         } else if (auto* imf = dynamic_cast<ImportFrom*>(n)) {
-            uint32_t midx = registerModule(imf->module, name);
+            uint32_t midx = registerModule(imf->module, name, imf->line);
             for (auto* a : imf->names) importMapStorage[a] = midx;
         }
     }
@@ -2785,6 +2814,64 @@ void Compiler::genCompLevel(Gen& g, const std::vector<AST*>& gens, size_t level,
     size_t back = emitJump(g, OP_JUMP);
     patchTo(g, back, loopStart);
     patchTo(g, exitJmp, g.code.size());
+}
+
+// 生成器表达式：合成一个零参生成器函数，定义处立即调用得到生成器对象。
+//   MAKE_FUNCTION <genexpr> 0 <nfree> <free names...>
+//   CALL 0 0                       → 生成器对象（惰性，逐项 yield）
+void Compiler::genGenExpr(ast::AST* node, Gen& g, bool needValue) {
+    auto* gx = dynamic_cast<GenExpr*>(node);
+    if (!gx || gx->generators.empty()) err("无效的生成器表达式", node->line);
+    auto* ctx = findCtxFor(g.ctx, gx);
+    if (!ctx) err("内部错误：找不到生成器表达式上下文", gx->line);
+    emit(g, OP_MAKE_FUNCTION);
+    emitU32(g, ctx->irIdx);
+    emitU16(g, 0);   // 无默认值
+    emitU16(g, (uint16_t)ctx->scope->freevars.size());
+    for (auto& fv : ctx->scope->freevars) emitU32(g, prog.addName(fv));
+    emit(g, OP_CALL); emitU16(g, 0); emitU16(g, 0);
+    if (!needValue) emit(g, OP_POP);
+}
+
+// 函数体：逐层展开 for 子句，最内层 yield elt
+void Compiler::genGenExprLevel(Gen& g, const std::vector<AST*>& gens, size_t level, AST* elt) {
+    auto* gen = dynamic_cast<Comprehension*>(gens[level]);
+    if (!gen) err("生成器表达式子句无效");
+    bool last = level + 1 >= gens.size();
+
+    genExpr(gen->iter, g, true);
+    emit(g, OP_GET_ITER);
+    size_t loopStart = g.code.size();
+    size_t exitJmp = emitJump(g, OP_FOR_ITER);
+    bindTargetStore(gen->target, g);
+
+    std::vector<size_t> contJumps;
+    for (auto* cond : gen->ifs) {
+        genExpr(cond, g, true);
+        contJumps.push_back(emitJump(g, OP_JUMP_IF_FALSE));
+    }
+
+    if (last) {
+        genExpr(elt, g, true);
+        emit(g, OP_YIELD);
+        emit(g, OP_POP);          // 丢弃 send 进来的值（本语言不支持 send）
+    } else {
+        genGenExprLevel(g, gens, level + 1, elt);
+    }
+
+    size_t contTarget = g.code.size();
+    for (auto c : contJumps) patchTo(g, c, contTarget);
+    patchTo(g, emitJump(g, OP_JUMP), loopStart);
+    patchTo(g, exitJmp, g.code.size());
+}
+
+void Compiler::genGenExprBody(ast::AST* node, Gen& g) {
+    auto* gx = dynamic_cast<GenExpr*>(node);
+    if (!gx) return;
+    genGenExprLevel(g, gx->generators, 0, gx->elt);
+    IRConst nc; nc.type = KC_NONE;
+    emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(nc));
+    emit(g, OP_RETURN);
 }
 
 void Compiler::genListComp(ast::AST* node, Gen& g, bool needValue) {

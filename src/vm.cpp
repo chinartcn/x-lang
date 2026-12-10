@@ -1316,6 +1316,8 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
     if (irf.flags & FF_GENERATOR) {
         // 创建生成器对象（参数立即绑定）
         auto* g = new GeneratorObj();
+        fn->incref();           // 生成器自己持有一份引用（Value(Obj*) 不自动 incref）
+        g->fnRef = Value(fn);   // 强引用，避免临时函数对象在迭代前被回收
         g->fn = fn;
         g->module = fn->module;
         g->locals.resize(irf.n_locals);

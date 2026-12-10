@@ -68,9 +68,10 @@ MatchValue, MatchSingleton, MatchSequence, MatchMapping, MatchAs, MatchOr,
 MatchClass,
 TypeAlias, TypeAssert, TypeNonNull, TypeQuery, Await, Go, Defer, Select,
 SelectCase, ChanType, Switch, SwitchCase, Labeled, ListComp, DictComp, SetComp,
-Comprehension, Instanceof, ConceptDef, ConstexprDecl,
+GenExpr, Comprehension, Instanceof, ConceptDef, ConstexprDecl,
 TypeName, TypeLiteral, TypeOptional, TypeUnion, TypeIntersect, TypeKeyof,
-TypeConditional, TypeMapped, TypeInfer, TypeTemplate, ChanRecv, ChanSend
+TypeConditional, TypeMapped, TypeInfer, TypeTemplate, ChanRecv, ChanSend,
+Try, ExceptHandler, Raise, With, WithItem, Del
 ```
 
 通过不同的宏参数展开：

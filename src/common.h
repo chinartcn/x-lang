@@ -29,6 +29,7 @@ namespace lax {
 struct XError : std::runtime_error {
     std::string filename;
     int line = 0, col = 0;
+    std::string via;        // 该文件是由谁导入的（"agent.x:3"），编译子模块出错时填写
     XError(const std::string& msg, const std::string& file = "", int l = 0, int c = 0)
         : std::runtime_error(msg), filename(file), line(l), col(c) {}
 };

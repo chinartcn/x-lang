@@ -1101,7 +1101,18 @@ AST* Parser::parsePostfix() {
                     n->kw_names.push_back(name.text);
                     n->kw_values.push_back(parseTest());
                 } else {
-                    n->args.push_back(parseTest());
+                    AST* argVal = parseTest();
+                    // 裸生成器表达式：f(x for x in y) —— 必须是唯一实参
+                    if (checkName("for")) {
+                        GenExpr* gx = make<GenExpr>();
+                        gx->elt = argVal;
+                        gx->generators = parseComprehensions();
+                        n->args.push_back(gx);
+                        if (checkOp(","))
+                            err("生成器表达式只能是唯一实参，多个参数请加括号：f((x for x in y), z)");
+                        break;
+                    }
+                    n->args.push_back(argVal);
                 }
                 if (!checkOp(",")) break;
                 pos++;
@@ -1303,6 +1314,14 @@ AST* Parser::parseAtom() {
         pos++;
         if (checkOp(")")) { pos++; Tuple* n = make<Tuple>(); return n; }
         AST* e = parseTest();
+        // 加括号的生成器表达式：(x for x in y)
+        if (checkName("for")) {
+            GenExpr* gx = make<GenExpr>();
+            gx->elt = e;
+            gx->generators = parseComprehensions();
+            expectOp(")");
+            return gx;
+        }
         if (checkOp(",")) {
             Tuple* n = make<Tuple>();
             n->elts.push_back(e);

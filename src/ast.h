@@ -60,7 +60,7 @@ public:
     X(MatchAs) X(MatchOr) X(MatchClass) \
     X(TypeAlias) X(TypeAssert) X(TypeNonNull) X(TypeQuery) X(Await) X(Go) \
     X(Defer) X(Select) X(SelectCase) X(ChanType) X(Switch) X(SwitchCase) \
-    X(Labeled) X(ListComp) X(DictComp) X(SetComp) X(Comprehension) \
+    X(Labeled) X(ListComp) X(DictComp) X(SetComp) X(GenExpr) X(Comprehension) \
     X(Instanceof) X(ConceptDef) X(ConstexprDecl) \
     X(TypeName) X(TypeLiteral) X(TypeOptional) X(TypeUnion) X(TypeIntersect) \
     X(TypeKeyof) X(TypeConditional) X(TypeMapped) X(TypeInfer) X(TypeTemplate) \
@@ -103,7 +103,7 @@ public:
     LAX_VISIT_DEFAULT(Defer) LAX_VISIT_DEFAULT(Select) LAX_VISIT_DEFAULT(SelectCase)
     LAX_VISIT_DEFAULT(ChanType) LAX_VISIT_DEFAULT(Switch) LAX_VISIT_DEFAULT(SwitchCase)
     LAX_VISIT_DEFAULT(Labeled) LAX_VISIT_DEFAULT(ListComp) LAX_VISIT_DEFAULT(DictComp)
-    LAX_VISIT_DEFAULT(SetComp) LAX_VISIT_DEFAULT(Comprehension)
+    LAX_VISIT_DEFAULT(SetComp) LAX_VISIT_DEFAULT(GenExpr) LAX_VISIT_DEFAULT(Comprehension)
     LAX_VISIT_DEFAULT(Instanceof) LAX_VISIT_DEFAULT(ConceptDef) LAX_VISIT_DEFAULT(ConstexprDecl)
     LAX_VISIT_DEFAULT(TypeName) LAX_VISIT_DEFAULT(TypeLiteral) LAX_VISIT_DEFAULT(TypeOptional)
     LAX_VISIT_DEFAULT(TypeUnion) LAX_VISIT_DEFAULT(TypeIntersect)
@@ -1324,6 +1324,26 @@ public:
     LAX_SETFIELD_BEGIN LAX_SETFIELD("elt", elt) LAX_SETFIELD("generators", generators) LAX_SETFIELD_END
 };
 
+// 生成器表达式：`f(x for x in y)` 里的 `x for x in y`（惰性求值）
+class GenExpr : public AST {
+public:
+    AST* elt = nullptr;
+    std::vector<AST*> generators;   // Comprehension*
+    const char* clsName() const override { return "GenExpr"; }
+    LAX_ACCEPT(GenExpr)
+    std::vector<std::string> fields() const override { return {"elt", "generators"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr", "comprehension*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c{elt};
+        c.insert(c.end(), generators.begin(), generators.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("elt", elt) LAX_GETFIELD("generators", generators)
+    LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("elt", elt) LAX_SETFIELD("generators", generators)
+    LAX_SETFIELD_END
+};
+
 class SetComp : public AST {
 public:
     AST* elt = nullptr;
@@ -1606,7 +1626,7 @@ LAX_VISIT_IMPL(TypeQuery) LAX_VISIT_IMPL(Await) LAX_VISIT_IMPL(Go)
 LAX_VISIT_IMPL(Defer) LAX_VISIT_IMPL(Select) LAX_VISIT_IMPL(SelectCase)
 LAX_VISIT_IMPL(ChanType) LAX_VISIT_IMPL(Switch) LAX_VISIT_IMPL(SwitchCase)
 LAX_VISIT_IMPL(Labeled) LAX_VISIT_IMPL(ListComp) LAX_VISIT_IMPL(DictComp)
-LAX_VISIT_IMPL(SetComp) LAX_VISIT_IMPL(Comprehension)
+LAX_VISIT_IMPL(SetComp) LAX_VISIT_IMPL(GenExpr) LAX_VISIT_IMPL(Comprehension)
 LAX_VISIT_IMPL(Instanceof) LAX_VISIT_IMPL(ConceptDef) LAX_VISIT_IMPL(ConstexprDecl)
 LAX_VISIT_IMPL(TypeName) LAX_VISIT_IMPL(TypeLiteral) LAX_VISIT_IMPL(TypeOptional)
 LAX_VISIT_IMPL(TypeUnion) LAX_VISIT_IMPL(TypeIntersect)
