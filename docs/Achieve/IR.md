@@ -168,7 +168,7 @@ struct IRClass {
 
 ```
 magic(6)  "LAXIR\0"
-u16       version（当前为 1）
+u16       version（当前为 3）
 u32       flags
 str       source_name
 u32       main_func
@@ -182,7 +182,7 @@ u32       classes.size()        per: 见下
 u32       moduleVarAnnots.size() per: u32,u32
 u32       extensions.size()     per: str name + bytes
 u32       concepts.size()       per: str name + str methods
-u32       modules.size()        per: u8 kind + u32 func_idx + str name
+u32       modules.size()        per: u8 kind + u32 func_idx + str name + str path
 ```
 
 `str` 编码为 `u32 长度 + 字节`；`bytes` 同理。
@@ -221,7 +221,8 @@ u32 doc_idx
 
 - `W` / `R` 辅助类封装 `u8/u16/u32/i64/f64/str/bytes` 的读写与边界检查（`R::need()`）；
 - `serializeIR()` 顺序写入各表；`deserializeIR()` 按相同顺序读取并校验魔数；
-- 版本字段目前为 1，格式变更时应递增。
+- 版本历史：1 = 初版；2 = 函数表增加异常处理器表（`excTable`）；3 = 模块表增加 `path`。
+  读端按版本条件读取（`ver >= 2` 读 excTable，`ver >= 3` 读 path），旧文件仍可加载。
 
 此格式同时用于 `lax build` 的独立程序与嵌入模式加载，见 [打包与扩展实现](PACKAGING.md)。
 

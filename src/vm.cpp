@@ -1491,6 +1491,10 @@ ModuleObj* VM::loadModule(uint32_t idx) {
         return loadedModules[idx].as<ModuleObj>();
     }
     auto* mod = new ModuleObj(m.name);
+    // 模块自省（Python 惯例）：__name__ 为模块名，__file__ 为源码路径。
+    // 否则 `if __name__ == "__main__":` 这类惯用法在被导入的模块里会 NameError。
+    mod->setGlobal("__name__", Value(makeStr(m.name)));
+    if (!m.path.empty()) mod->setGlobal("__file__", Value(makeStr(m.path)));
     loadedModules[idx] = Value(mod);   // 缓存持有 refcount=1
     // 执行模块函数
     Frame frame;
@@ -1511,6 +1515,7 @@ ModuleObj* VM::builtinModule(const std::string& name) {
     }
     ModuleObj* mod = createBuiltinModule(*this, name);
     if (!mod) throw RuntimeError(strfmt("ImportError: 未知内置模块 '", name, "'"));
+    mod->setGlobal("__name__", Value(makeStr(name)));   // 内置模块同样可自省
     builtinModules[name] = Value(mod);   // 缓存持有 refcount=1
     mod->incref();                       // 调用方持有独立引用
     return mod;
@@ -1586,6 +1591,10 @@ void VM::run(const IRProgram& program) {
     for (auto& [cname, cmethods] : program.concepts)
         conceptMethods[cname] = cmethods;
     auto* mainMod = new ModuleObj(program.source_name);
+    // 主脚本按 Python 惯例是 __main__：`if __name__ == "__main__": main()` 才能生效。
+    mainMod->setGlobal("__name__", Value(makeStr("__main__")));
+    if (!program.source_name.empty())
+        mainMod->setGlobal("__file__", Value(makeStr(program.source_name)));
     // 为每个 concept 创建"概念类型对象"并注册为全局名，
     // 使 isinstance(x, Concept) / 类型注解中的概念名可被解析。
     for (auto& [cname, cmethods] : program.concepts) {

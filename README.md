@@ -215,6 +215,7 @@ make crosstool   # 用 crosstool-NG 构建交叉工具链（见 crosstool/README
 ./build/native/lax run tests/exceptions.x        # 异常（try/except/else/finally/raise）
 ./build/native/lax run tests/del.x                # 删除语句（del 名字/属性/下标）
 ./build/native/lax run tests/genexpr.x            # 生成器表达式（惰性/短路/作用域）
+./build/native/lax run tests/module_name.x        # 模块自省（__name__ / __file__）
 ```
 
 以上 `.x` 脚本全部纳入 `make test`：既跑运行时通过性（输出 `PASSED` 标记），也跑

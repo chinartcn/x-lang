@@ -12,6 +12,7 @@
     { "include": "#type-keywords" },
     { "include": "#exception-types" },
     { "include": "#builtin-functions" },
+    { "include": "#dunder" },
     { "include": "#builtin-types" },
     { "include": "#definition-names" },
     { "include": "#annotations" },
@@ -267,6 +268,10 @@
           "match": "[{}\\[\\]()]"
         }
       ]
+    },
+    "dunder": {
+      "name": "support.variable.magic.xlang",
+      "match": "\\b__[A-Za-z][A-Za-z0-9_]*__\\b"
     }
   }
 }

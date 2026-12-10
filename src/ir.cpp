@@ -291,7 +291,7 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
     // magic + version
     const char magic[6] = {'L', 'A', 'X', 'I', 'R', '\0'};
     b.insert(b.end(), magic, magic + 6);
-    w.u16(2);              // version（2: 新增异常处理器表）
+    w.u16(3);              // version（2: 异常处理器表；3: 模块 path）
     w.u32(prog.flags);
     w.str(prog.source_name);
     w.u32(prog.main_func);
@@ -375,6 +375,7 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
         w.u8(m.kind);
         w.u32(m.func_idx);
         w.str(m.name);
+        w.str(m.path);
     }
     return b;
 }
@@ -387,7 +388,7 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
     if (memcmp(r.p, magic, 6) != 0) throw XError("不是有效的 lax IR 文件");
     r.off = 6;
     uint16_t ver = r.u16();
-    if (ver < 1 || ver > 2) throw XError(strfmt("不支持的 IR 版本: ", ver));
+    if (ver < 1 || ver > 3) throw XError(strfmt("不支持的 IR 版本: ", ver));
 
     IRProgram p;
     p.flags = r.u32();
@@ -487,6 +488,7 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
         m.kind = r.u8();
         m.func_idx = r.u32();
         m.name = r.str();
+        if (ver >= 3) m.path = r.str();
     }
     return p;
 }

@@ -144,6 +144,9 @@
         // ---------- 内置类型 ----------
         {match: /\b(int|float|str|bool|list|dict|set|tuple|bytes|range|object)\b/, 0: "type"}
 
+        // ---------- 魔术名（__name__ / __file__ / __init__ ...）----------
+        {match: /\b__[A-Za-z][A-Za-z0-9_]*__\b/, 0: "constant"}
+
         // ---------- 关键字 ----------
         {match: keywordsToRegex("if elif else match case switch"), 0: "keyword"}
         {match: keywordsToRegex("for while with break continue pass return yield"), 0: "keyword"}

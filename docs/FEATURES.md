@@ -178,6 +178,8 @@ Exception
 ## 7. 模块与 I/O
 
 - `import os`、`from sys import argv`、`from m import (a, b)`（括号可跨行）、`import urllib.parse`
+- 模块自省：`__name__`（主脚本 `"__main__"`，被导入模块为模块名）、`__file__`（自身源码路径），
+  因此 `if __name__ == "__main__": main()` 可直接使用
 - **28 个内置模块**（满血版，见 [标准库](api/STDLIB.md)）：
   - 基础：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`（共 28 个：基础 10 + 编码/哈希 5 + 数据结构 6 + 函数式与文本 7）
   - 编码/哈希：`hashlib`（MD5/SHA1/SHA256/SHA512）、`base64`、`binascii`、`uuid`、`urllib.parse`

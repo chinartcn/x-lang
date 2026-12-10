@@ -2619,6 +2619,7 @@ uint32_t Compiler::registerModule(const std::string& modName, const std::string&
     IRModuleEntry e;
     e.name = modName;
     e.kind = IRMOD_FILE;
+    e.path = found;
     prog.modules.push_back(e);
     uint32_t modIdx = (uint32_t)(prog.modules.size() - 1);
     opts.moduleNameCache[modName] = modIdx;

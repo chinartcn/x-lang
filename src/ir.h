@@ -190,6 +190,7 @@ struct IRModuleEntry {
     std::string name;        // 模块名（如 "os" / "a.b"）
     uint8_t kind = IRMOD_BUILTIN;
     uint32_t func_idx = 0;   // file 模块入口函数
+    std::string path;        // file 模块的源码路径（供 __file__ 使用）
 };
 
 // 完整程序

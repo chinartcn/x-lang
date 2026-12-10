@@ -453,6 +453,28 @@ from sandbox import Game as G
 
 目前不支持 `from m import *`（请显式列出名字）。
 
+### 8.1 模块自省：__name__ / __file__
+
+```python
+print(__name__)      # 主脚本 "__main__"；被导入的模块为模块名（如 "sandbox"）
+print(__file__)      # 该模块自身的源码路径
+
+if __name__ == "__main__":
+    main()           # 只有被直接运行时才执行
+```
+
+| 场景 | `__name__` | `__file__` |
+|------|-----------|-----------|
+| `lax run agent.x`（主脚本） | `"__main__"` | `agent.x`（运行时的路径） |
+| `import sandbox` | `"sandbox"` | `sandbox.x` 的解析后路径 |
+| `import sys`（内置模块） | `"sys"` | 无（读它抛 `NameError`） |
+| `lax build` 打包后运行 | 仍是 `"__main__"` | 保留编译时的源路径 |
+
+- 两者都是普通的**模块级全局变量**，可在任意函数/类体内读取；也可以赋值覆盖（`__name__ = "x"`）。
+- 这是 `if __name__ == "__main__": main()` 能正常工作的基础：被导入时该条件为假，
+  直接运行时为真。
+- 打包后的 `.lax` 里 `__file__` 指向编译时记录的源码路径（不是可执行文件自身）。
+
 ## 9. 并发
 
 ```python

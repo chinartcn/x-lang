@@ -2347,9 +2347,8 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out) {
         }
         case ObjType::Module: {
             auto* mod = static_cast<ModuleObj*>(o);
-            auto it = mod->attrs.find(name);
-            if (it != mod->attrs.end()) { out = it->second; return true; }
-            return false;
+            // 走 getGlobal：加锁读，避免与 goroutine 里的 OP_LOAD_GLOBAL 竞争
+            return mod->getGlobal(name, out);
         }
         case ObjType::Func: {
             auto* f = static_cast<FuncObj*>(o);
