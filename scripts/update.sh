@@ -6,6 +6,8 @@
 #   scripts/update.sh --check-only    # 只检查是否有新构建，不下载、不覆盖
 #   scripts/update.sh --no-pull       # 不执行 git pull，仅下载构建
 #   scripts/update.sh --force         # 即使本地已是该版本也重新下载
+#   scripts/update.sh --show-sources  # 打印本次会使用的源顺序（不联网）
+#   scripts/update.sh --reset-source  # 清除「上次可用源」记忆，回到官方优先
 #   scripts/update.sh --self-test     # 仅自测架构映射，不联网
 #   scripts/update.sh --test-mirrors  # 测试 GitHub 官方与各镜像的连通性
 #
@@ -14,13 +16,20 @@
 #   以 SIGSYS 杀掉，静态/动态都跑不了）；其余平台下 glibc 构建。可用 LAX_LIBC
 #   =glibc|bionic 强制指定。
 #
-# 网络回退：官方 → 超时/失败 → 镜像 → 失败（git pull / API / 下载均适用）。
+# 源选择（带记忆）：首次运行按「官方 → 镜像」回退，谁成功就把谁记到
+#   ~/.cache/x-lang/source-cache；之后运行直接用它排在最前面，不再为已知不通
+#   的官方源白等十几秒。记忆默认 6 小时过期，过期后重新从官方源试起。
+#   官方源单次请求超时比镜像短（LAX_OFFICIAL_MAX_TIME），失败只留一行摘要。
 # 可用环境变量调整：
 #   LAX_MIRRORS           镜像前缀列表，空格分隔（默认 ghfast.top / gh-proxy.com / ghproxy.net）
-#   LAX_CONNECT_TIMEOUT   连接超时秒数（默认 8）
-#   LAX_MAX_TIME          单次请求总超时秒数（默认 60）
-#   LAX_GIT_TIMEOUT       git pull 超时秒数（默认 45）
+#   LAX_CONNECT_TIMEOUT   连接超时秒数（默认 6）
+#   LAX_MAX_TIME          镜像单次请求总超时秒数（默认 60）
+#   LAX_OFFICIAL_MAX_TIME 官方源单次请求总超时秒数（默认 12）
+#   LAX_GIT_TIMEOUT       git pull 超时秒数（默认 20）
+#   LAX_GIT_LOW_TIME      git 低速判定秒数（默认 5，官方源卡住 5 秒就切镜像）
+#   LAX_CACHE_TTL         源记忆有效期秒数（默认 21600 = 6 小时；0 = 禁用记忆）
 #   LAX_LIBC              glibc|bionic 强制 libc 类型（默认自动检测）
+#   LAX_DEBUG             1 = 打印网络失败的原始报错
 #   LAX_BASE_URL / LAX_API_URL  覆盖官方地址（便于测试或自托管）
 set -euo pipefail
 
@@ -29,18 +38,27 @@ RELEASE_TAG="latest"
 BASE_URL="${LAX_BASE_URL:-https://github.com/${REPO}/releases/download/${RELEASE_TAG}}"
 API_URL="${LAX_API_URL:-https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_TAG}}"
 read -r -a MIRRORS <<< "${LAX_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/ https://ghproxy.net/}"
-CONNECT_TIMEOUT="${LAX_CONNECT_TIMEOUT:-8}"
+CONNECT_TIMEOUT="${LAX_CONNECT_TIMEOUT:-6}"
 MAX_TIME="${LAX_MAX_TIME:-60}"
-GIT_TIMEOUT="${LAX_GIT_TIMEOUT:-45}"
+OFFICIAL_MAX_TIME="${LAX_OFFICIAL_MAX_TIME:-12}"
+GIT_TIMEOUT="${LAX_GIT_TIMEOUT:-20}"
+GIT_LOW_TIME="${LAX_GIT_LOW_TIME:-5}"
+CACHE_TTL="${LAX_CACHE_TTL:-21600}"
+DEBUG="${LAX_DEBUG:-0}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BIN_PATH="${REPO_ROOT}/build/native/lax"
 STATE_FILE="${REPO_ROOT}/.lax-build-commit"
+CACHE_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/x-lang/source-cache"
 
+ORIG_ORIGIN=""          # 被临时改写的 remote.origin.url（中断时兜底恢复）
+TMPDIR=""
 DO_PULL=1
 CHECK_ONLY=0
 FORCE=0
+SHOW_SOURCES=0
+RESET_SOURCE=0
 
 usage() { sed -n '2,/^[^#]/p' "$0" | grep '^#' | sed 's/^# \?//'; }
 
@@ -109,54 +127,163 @@ self_test() {
     exit "$fail"
 }
 
-# 测试官方与各镜像连通性（HEAD 请求，不下载内容）
-test_mirrors() {
-    local probe="https://api.github.com/repos/${REPO}" prefix
-    echo "== 连通性测试 =="
-    printf '  官方 %-28s : ' "api.github.com"
-    if curl -fsSI --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" "$probe" >/dev/null 2>&1; then
-        echo OK
-    else
-        echo "超时/失败"
+# ---------------------------------------------------------------- 源记忆
+# 记忆文件内容：kind=official|mirror / mirror=<前缀> / ts=<unix 秒>
+CACHE_KIND=""
+CACHE_MIRROR=""
+CACHE_TS=0
+SOURCE_ORDER=()
+
+load_source_cache() {
+    (( CACHE_TTL > 0 )) || return 0
+    [[ -f "$CACHE_FILE" ]] || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        case "$k" in
+            kind)   CACHE_KIND="$v" ;;
+            mirror) CACHE_MIRROR="$v" ;;
+            ts)     CACHE_TS="$v" ;;
+        esac
+    done < "$CACHE_FILE"
+    if [[ "$CACHE_TS" =~ ^[0-9]+$ ]] && (( $(date +%s) - CACHE_TS > CACHE_TTL )); then
+        CACHE_KIND=""; CACHE_MIRROR=""
     fi
-    for prefix in "${MIRRORS[@]}"; do
-        printf '  镜像 %-28s : ' "${prefix}"
-        if curl -fsSI --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
-             "${prefix}${probe}" >/dev/null 2>&1; then
-            echo OK
+    # 用户显式改了 LAX_MIRRORS：缓存的镜像可能已不在列表里，不再优先
+    if [[ -n "${LAX_MIRRORS:-}" && "$CACHE_KIND" == "mirror" ]]; then
+        CACHE_MIRROR=""
+    fi
+}
+
+save_source_cache() {
+    local kind="$1" mirror="${2:-}"
+    (( CACHE_TTL > 0 )) || return 0
+    mkdir -p "$(dirname "$CACHE_FILE")" 2>/dev/null || return 0
+    { echo "kind=${kind}"; echo "mirror=${mirror}"; echo "ts=$(date +%s)"; } \
+        > "$CACHE_FILE" 2>/dev/null || true
+}
+
+# 按记忆生成有序源列表：元素为 "official" 或镜像前缀
+build_source_order() {
+    local p
+    SOURCE_ORDER=()
+    if [[ "$CACHE_KIND" == "mirror" ]]; then
+        [[ -n "$CACHE_MIRROR" ]] && SOURCE_ORDER+=("$CACHE_MIRROR")
+        for p in "${MIRRORS[@]}"; do
+            [[ "$p" == "$CACHE_MIRROR" ]] || SOURCE_ORDER+=("$p")
+        done
+        SOURCE_ORDER+=("official")
+    else
+        SOURCE_ORDER+=("official")
+        for p in "${MIRRORS[@]}"; do SOURCE_ORDER+=("$p"); done
+    fi
+    (( ${#SOURCE_ORDER[@]} > 0 )) || SOURCE_ORDER=("official")
+}
+
+# 某个源成功了 → 记下来（下次直接用它）
+promote_source() {
+    local src="$1"
+    if [[ "$src" == "official" ]]; then
+        [[ "$CACHE_KIND" == "official" ]] && return 0
+        CACHE_KIND="official"; CACHE_MIRROR=""
+        save_source_cache official ""
+    else
+        [[ "$CACHE_KIND" == "mirror" && "$CACHE_MIRROR" == "$src" ]] && return 0
+        CACHE_KIND="mirror"; CACHE_MIRROR="$src"
+        save_source_cache mirror "$src"
+    fi
+}
+
+source_label() {
+    if [[ "$1" == "official" ]]; then echo "官方源"; else echo "镜像 $1"; fi
+}
+
+source_url() {
+    local src="$1" url="$2"
+    if [[ "$src" == "official" ]]; then echo "$url"; else echo "${src}${url}"; fi
+}
+
+# 官方源超时更短（已知常不通，别耽误时间）；镜像给足下载时间
+source_max_time() {
+    if [[ "$1" == "official" ]]; then echo "$OFFICIAL_MAX_TIME"; else echo "$MAX_TIME"; fi
+}
+
+# 从失败日志里摘一句人话（默认不外泄完整 fatal 文本）
+short_err() {
+    local f="$1" line
+    line="$(grep -m1 -E 'fatal|error|Failed|失败' "$f" 2>/dev/null || true)"
+    [[ -z "$line" ]] && line="$(tail -n 1 "$f" 2>/dev/null || true)"
+    line="$(printf '%s' "$line" | tr -s ' ' | cut -c1-90)"
+    if [[ -z "$line" ]]; then echo "超时/无法连接"; else echo "$line"; fi
+}
+
+# 测试官方与各镜像连通性（取一个小文件，正好验证 release 资源是否真的能拿）
+test_mirrors() {
+    local probe="${BASE_URL}/lax-linux-x86_64.tar.gz.sha256" src target code
+    echo "== 连通性测试（源记忆: $(describe_cache)） =="
+    for src in "${SOURCE_ORDER[@]}"; do
+        target="$(source_url "$src" "$probe")"
+        printf '  %-30s : ' "$(source_label "$src")"
+        code="$(curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" \
+                 --max-time "$(source_max_time "$src")" -o /dev/null \
+                 -w '%{http_code}' "$target" 2>/dev/null || true)"
+        if [[ "$code" == "200" ]]; then
+            echo "OK"
+        elif [[ -n "$code" ]]; then
+            echo "HTTP $code"
         else
             echo "超时/失败"
         fi
     done
 }
 
-# 通用下载：官方 → 镜像，带连接/总超时；$1=URL $2=输出文件 $3=描述
-fetch_file() {
-    local url="$1" out="$2" desc="$3" prefix target
-    echo "  → 官方源: ${url}"
-    if curl -fL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
-         -o "$out" "$url" 2>/dev/null; then
-        echo "  ✓ 官方源下载成功"
-        return 0
+describe_cache() {
+    if [[ "$CACHE_KIND" == "mirror" && -n "$CACHE_MIRROR" ]]; then
+        echo "镜像优先 ${CACHE_MIRROR}"
+    elif [[ "$CACHE_KIND" == "official" ]]; then
+        echo "官方优先"
+    else
+        echo "未记录（默认官方优先）"
     fi
-    rm -f "$out"
-    for prefix in "${MIRRORS[@]}"; do
-        target="${prefix}${url}"
-        echo "  → 镜像: ${prefix}"
-        if curl -fL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
-             -o "$out" "$target" 2>/dev/null; then
-            echo "  ✓ 镜像下载成功: ${prefix}"
+}
+
+print_sources() {
+    local src i=0
+    echo "== 源顺序（记忆: $(describe_cache)） =="
+    for src in "${SOURCE_ORDER[@]}"; do
+        i=$((i + 1))
+        printf '  %d. %s\n' "$i" "$(source_label "$src")"
+    done
+    echo "记忆文件: ${CACHE_FILE}（LAX_CACHE_TTL=${CACHE_TTL}s，0 表示不用记忆）"
+}
+
+# ---------------------------------------------------------------- 网络访问
+# 通用下载：按源顺序尝试；$1=URL $2=输出文件 $3=描述
+fetch_file() {
+    local url="$1" out="$2" desc="$3" src target log err
+    log="$(mktemp)"
+    for src in "${SOURCE_ORDER[@]}"; do
+        target="$(source_url "$src" "$url")"
+        echo "  → $(source_label "$src"): ${target}"
+        if curl -fL --connect-timeout "$CONNECT_TIMEOUT" \
+             --max-time "$(source_max_time "$src")" -o "$out" "$target" >"$log" 2>&1; then
+            echo "  ✓ ${desc}下载成功（$(source_label "$src")）"
+            promote_source "$src"
+            rm -f "$log"
             return 0
         fi
+        err="$(short_err "$log")"
+        [[ "$DEBUG" == "1" ]] && err="${err} ｜ $(tail -n 1 "$log" 2>/dev/null)"
+        echo "  ✗ $(source_label "$src")不可用：${err}"
         rm -f "$out"
     done
-    echo "  ✗ ${desc}：官方与所有镜像均失败" >&2
+    rm -f "$log"
+    echo "  ✗ ${desc}：所有来源均失败（官方 + ${#MIRRORS[@]} 个镜像）" >&2
     return 1
 }
 
-# API 查询：优先 gh（有认证、不受匿名限流）→ 官方 curl → 镜像 → 失败
+# API 查询：优先 gh（有认证、不受匿名限流）→ 之后按源顺序
 fetch_json() {
-    local url="$1" out="$2" api_path prefix target
+    local url="$1" out="$2" api_path src target log err
     if command -v gh >/dev/null 2>&1; then
         api_path="${url#https://api.github.com/}"
         if timeout "$MAX_TIME" gh api "$api_path" >"$out" 2>/dev/null && [[ -s "$out" ]]; then
@@ -164,79 +291,120 @@ fetch_json() {
             return 0
         fi
     fi
-    echo "  → API 官方源"
-    if curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
-         -o "$out" "$url" 2>/dev/null && [[ -s "$out" ]]; then
-        echo "  ✓ API 来源: 官方源"
-        return 0
-    fi
-    for prefix in "${MIRRORS[@]}"; do
-        target="${prefix}${url}"
-        echo "  → API 镜像: ${prefix}"
-        if curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
-             -o "$out" "$target" 2>/dev/null && [[ -s "$out" ]]; then
-            echo "  ✓ API 来源: ${prefix}"
+    log="$(mktemp)"
+    for src in "${SOURCE_ORDER[@]}"; do
+        target="$(source_url "$src" "$url")"
+        echo "  → API $(source_label "$src"): ${target}"
+        if curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" \
+             --max-time "$(source_max_time "$src")" -o "$out" "$target" >"$log" 2>&1 && \
+           [[ -s "$out" ]]; then
+            echo "  ✓ API 来源: $(source_label "$src")"
+            promote_source "$src"
+            rm -f "$log"
             return 0
         fi
+        err="$(short_err "$log")"
+        echo "  ✗ API $(source_label "$src")不可用：${err}"
     done
+    rm -f "$log"
     echo "  ✗ API：gh / 官方 / 所有镜像均失败" >&2
     return 1
 }
 
-# git pull：官方 → 镜像（临时替换 remote URL，结束后恢复），带超时
+# git pull：单个源，输出进日志（失败才摘要，不再刷 fatal 原文）
 git_pull_once() {
-    local low_speed=(-c http.lowSpeedLimit=1024 -c http.lowSpeedTime=15)
+    local log="$1"
+    local low=(-c http.lowSpeedLimit=1024 -c "http.lowSpeedTime=${GIT_LOW_TIME}")
     if command -v timeout >/dev/null 2>&1; then
-        GIT_TERMINAL_PROMPT=0 timeout "$GIT_TIMEOUT" git "${low_speed[@]}" pull --ff-only 2>&1
+        GIT_TERMINAL_PROMPT=0 timeout "$GIT_TIMEOUT" git "${low[@]}" pull --ff-only >"$log" 2>&1
     else
-        GIT_TERMINAL_PROMPT=0 git "${low_speed[@]}" pull --ff-only 2>&1
+        GIT_TERMINAL_PROMPT=0 git "${low[@]}" pull --ff-only >"$log" 2>&1
     fi
 }
 
 git_pull_with_fallback() {
     cd "$REPO_ROOT"
-    local orig_url prefix mirror_url
+    local orig_url src mirror_url log err
     orig_url="$(git config --get remote.origin.url || echo "https://github.com/${REPO}")"
-    echo "  → 官方源: ${orig_url}"
-    if git_pull_once; then
-        echo "  ✓ 源码已通过官方源更新"
-        return 0
-    fi
-    for prefix in "${MIRRORS[@]}"; do
-        case "$orig_url" in
-            https://github.com/*) mirror_url="${prefix}${orig_url}" ;;
-            git@github.com:*)     mirror_url="${prefix}https://github.com/${orig_url#git@github.com:}" ;;
-            *)                    mirror_url="${prefix}https://github.com/${REPO}" ;;
-        esac
-        echo "  → 镜像源: ${prefix}"
-        git remote set-url origin "$mirror_url"
-        if git_pull_once; then
+    log="$(mktemp)"
+    for src in "${SOURCE_ORDER[@]}"; do
+        if [[ "$src" == "official" ]]; then
+            echo "  → 官方源: ${orig_url}"
             git remote set-url origin "$orig_url"
-            echo "  ✓ 源码已通过镜像更新: ${prefix}"
+        else
+            case "$orig_url" in
+                https://github.com/*) mirror_url="${src}${orig_url}" ;;
+                git@github.com:*)     mirror_url="${src}https://github.com/${orig_url#git@github.com:}" ;;
+                *)                    mirror_url="${src}https://github.com/${REPO}" ;;
+            esac
+            echo "  → $(source_label "$src"): ${mirror_url}"
+            ORIG_ORIGIN="$orig_url"
+            git remote set-url origin "$mirror_url"
+        fi
+        if git_pull_once "$log"; then
+            git remote set-url origin "$orig_url"
+            ORIG_ORIGIN=""
+            echo "  ✓ 源码已通过$(source_label "$src")更新"
+            promote_source "$src"
+            rm -f "$log"
             return 0
         fi
+        err="$(short_err "$log")"
+        [[ "$DEBUG" == "1" ]] && err="${err} ｜ $(tail -n 2 "$log" 2>/dev/null | tr '\n' ' ')"
+        echo "  ✗ $(source_label "$src")不可用：${err}（已用 ${GIT_TIMEOUT}s 上限 / 低速 ${GIT_LOW_TIME}s 判定）"
     done
     git remote set-url origin "$orig_url"
+    ORIG_ORIGIN=""
+    rm -f "$log"
     echo "  ✗ git pull：官方与所有镜像均失败" >&2
     return 1
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --check-only) CHECK_ONLY=1 ;;
-        --no-pull)    DO_PULL=0 ;;
-        --force)      FORCE=1 ;;
-        --self-test)  self_test ;;
-        --test-mirrors) test_mirrors; exit 0 ;;
-        -h|--help)    usage; exit 0 ;;
+        --check-only)   CHECK_ONLY=1 ;;
+        --no-pull)      DO_PULL=0 ;;
+        --force)        FORCE=1 ;;
+        --show-sources) SHOW_SOURCES=1 ;;
+        --reset-source) RESET_SOURCE=1 ;;
+        --self-test)    self_test ;;
+        --test-mirrors) TEST_MIRRORS=1 ;;
+        -h|--help)      usage; exit 0 ;;
         *) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
     esac
     shift
 done
 
+cleanup() {
+    [[ -n "${TMPDIR:-}" && -d "${TMPDIR:-}" ]] && rm -rf "$TMPDIR"
+    if [[ -n "${ORIG_ORIGIN:-}" ]]; then
+        git -C "$REPO_ROOT" remote set-url origin "$ORIG_ORIGIN" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
 for tool in curl tar sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || { echo "缺少依赖: $tool" >&2; exit 1; }
 done
+
+if (( RESET_SOURCE )); then
+    rm -f "$CACHE_FILE"
+    CACHE_KIND=""; CACHE_MIRROR=""; CACHE_TS=0
+    echo "已清除源记忆: ${CACHE_FILE}"
+    (( SHOW_SOURCES )) || exit 0
+fi
+
+load_source_cache
+build_source_order
+
+if (( SHOW_SOURCES )); then
+    print_sources
+    exit 0
+fi
+if [[ "${TEST_MIRRORS:-0}" == "1" ]]; then
+    test_mirrors
+    exit 0
+fi
 
 ARCH="$(uname -m)"
 LIBC="$(detect_libc)" || exit 1
@@ -247,6 +415,7 @@ ASSET="$(arch_to_asset "$ARCH" "$LIBC")" || {
 # 状态文件按 libc 区分：从 glibc 切到 bionic 时强制重新下载（旧的坏二进制不能复用）
 STATE_FILE="${REPO_ROOT}/.lax-build-commit-${LIBC}"
 echo "== 架构: $ARCH / $LIBC -> $ASSET =="
+echo "== 网络源: $(describe_cache) =="
 
 # ---- 1. 更新源码 ----
 if (( DO_PULL )); then
@@ -265,12 +434,23 @@ fi
 
 LOCAL_COMMIT="$(cat "$STATE_FILE" 2>/dev/null || echo '')"
 
-# ---- 2. 检查更新 ----
+# ---- 2. 本地已装构建 == 当前源码 → 不必联网 ----
+HEAD_COMMIT="$(git rev-parse HEAD 2>/dev/null || echo '')"
+if (( ! FORCE )) && [[ -n "$LOCAL_COMMIT" && -n "$HEAD_COMMIT" ]] && \
+   [[ "$HEAD_COMMIT" == "$LOCAL_COMMIT"* ]] && [[ -x "$BIN_PATH" ]]; then
+    echo "== 完成（无需下载）=="
+    echo "本地构建已是当前源码 (${LOCAL_COMMIT:0:12})，跳过网络请求（--force 可强制重下）"
+    echo "二进制: $BIN_PATH"
+    "$BIN_PATH" version 2>/dev/null || true
+    exit 0
+fi
+
+# ---- 3. 检查更新 ----
 check_update() {
     local tmpjson remote_commit=""
     tmpjson="$(mktemp)"
-    trap 'rm -f "$tmpjson"' RETURN
     if ! fetch_json "$API_URL" "$tmpjson"; then
+        rm -f "$tmpjson"
         return 2
     fi
     remote_commit="$(python3 -c '
@@ -284,6 +464,7 @@ m = re.search(r"commit\s+[`\s]*([0-9a-f]{7,40})", body, re.I)
 print(m.group(1) if m else "")
 ' "$tmpjson" 2>/dev/null || true)"
 
+    rm -f "$tmpjson"
     if [[ -z "$remote_commit" ]]; then
         echo "无法从 release notes 解析 commit，跳过版本比较"
         return 0
@@ -303,9 +484,8 @@ if (( CHECK_ONLY )); then
     exit 0
 fi
 
-# ---- 3. 下载并校验 ----
+# ---- 4. 下载并校验 ----
 TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
 
 echo "== 下载 ${ASSET} =="
 fetch_file "${BASE_URL}/${ASSET}.tar.gz" "${TMPDIR}/${ASSET}.tar.gz" "构建包" || exit 1
@@ -323,7 +503,7 @@ if (( ! FORCE )) && [[ -n "$LOCAL_COMMIT" && -n "$REMOTE_COMMIT" && "$REMOTE_COM
     exit 0
 fi
 
-# ---- 4. 覆盖本地二进制 ----
+# ---- 5. 覆盖本地二进制 ----
 mkdir -p "$(dirname "$BIN_PATH")"
 install -m 0755 "${TMPDIR}/lax" "$BIN_PATH"
 [[ -n "$REMOTE_COMMIT" ]] && echo "$REMOTE_COMMIT" > "$STATE_FILE"

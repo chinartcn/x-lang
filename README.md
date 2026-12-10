@@ -102,16 +102,31 @@ GitHub Actions 在每次推送时构建六个平台，测试通过后发布到 [
 
 # 测试 GitHub 官方与各镜像的连通性
 ./scripts/update.sh --test-mirrors
+
+# 看这次会按什么顺序用源（不联网）；忘了「上次可用源」
+./scripts/update.sh --show-sources
+./scripts/update.sh --reset-source
 ```
 
 脚本根据 `uname -m` 自动选择构建，并在 Termux / Android 下自动改选 `*-bionic` 版本（glibc 二进制在 Android 上会被 seccomp 以 `Bad system call` 杀掉），对 `.tar.gz` 做 SHA256 校验后才覆盖。也可以手动从 [latest release](https://github.com/chinartcn/x-lang/releases/tag/latest) 下载对应平台的包解压使用。
 
-**网络回退**：`git pull`、API 查询、构建下载均按「官方 → 超时/失败 → 镜像 → 失败」自动回退。内置镜像 `ghfast.top` / `gh-proxy.com` / `ghproxy.net`（URL 前缀式），API 优先走已认证的 `gh`。所有请求带连接与总超时，不会再卡死。可用环境变量调整：
+**网络回退（带记忆）**：`git pull`、API 查询、构建下载都走同一套「按顺序试源」的逻辑——
+首次是「官方 → 超时/失败 → 镜像 → 失败」，**谁成功就把谁记进 `~/.cache/x-lang/source-cache`**，
+下次直接把它排在最前面，不会再为已知不通的官方源白等十几秒（默认记忆 6 小时，过期后
+重新从官方试起；`--reset-source` 立即清除，`--show-sources` 可先看顺序）。
+另外：官方源单请求超时比镜像短（`LAX_OFFICIAL_MAX_TIME=12`）、git 低速判定缩到 5 秒、
+失败只留一行摘要（不再把 `fatal: ...` 原文刷满屏），脚本被 Ctrl-C 打断也会把
+`remote.origin.url` 恢复成原样。若本地已装的构建 commit 就等于当前源码 HEAD，则整段
+网络请求直接跳过。
+
+内置镜像 `ghfast.top` / `gh-proxy.com` / `ghproxy.net`（URL 前缀式），API 优先走已认证的 `gh`。可用环境变量调整：
 
 ```bash
 LAX_MIRRORS="https://ghfast.top/ https://gh-proxy.com/" ./scripts/update.sh  # 自定义镜像列表
 LAX_CONNECT_TIMEOUT=5 LAX_MAX_TIME=30 ./scripts/update.sh                    # 自定义超时
 LAX_GIT_TIMEOUT=30 ./scripts/update.sh                                        # git pull 超时
+LAX_OFFICIAL_MAX_TIME=8 ./scripts/update.sh                                   # 官方源判定失败更快
+LAX_CACHE_TTL=0 ./scripts/update.sh                                           # 关闭源记忆（每次都从官方试）
 LAX_LIBC=bionic ./scripts/update.sh                                           # 强制下 bionic 构建
 ```
 
