@@ -117,6 +117,7 @@ private:
     void genTry(ast::AST* node, Gen& g);
     void genRaise(ast::AST* node, Gen& g);
     void genWith(ast::AST* node, Gen& g);
+    void genDel(ast::AST* node, Gen& g);
     // index = 当前条目的下标；slots[2*i] = 管理器槽，slots[2*i+1] = 异常槽
     void genWithItem(ast::AST* wnode, Gen& g, size_t index, const std::vector<int>& slots);
     void emitWithExit(Gen& g, int mgrSlot);

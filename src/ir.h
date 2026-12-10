@@ -83,6 +83,10 @@ enum Op : uint8_t {
     OP_POP_TRY,           // 弹出活动异常处理器
     OP_RAISE,             // 抛出栈顶 ExceptionObj
     OP_RERAISE,           // 重新抛出当前异常
+    // ---- 删除语句 ----
+    OP_DELETE_NAME,       // u32 name_idx（删除全局绑定）
+    OP_DELETE_ATTR,       // u32 name_idx（栈: obj）
+    OP_DELETE_INDEX,      // （栈: container, idx）
     OP_HALT,              // 主程序结束
     OP__COUNT
 };

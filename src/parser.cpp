@@ -177,6 +177,7 @@ AST* Parser::parseSimpleStmt() {
     if (checkName("nonlocal")) return parseGlobalNonlocal(false);
     if (checkName("assert")) return parseAssert();
     if (checkName("raise")) return parseRaise();
+    if (checkName("del")) return parseDel();
     if (checkName("import")) return parseImport();
     if (checkName("from")) return parseImport();
 
@@ -272,6 +273,21 @@ AST* Parser::parseRaise() {
     if (!checkType(TokType::NEWLINE) && !atEnd() && !checkOp(";")) {
         n->exc = parseTest();
         if (matchName("from")) n->cause = parseTest();
+    }
+    return n;
+}
+
+AST* Parser::parseDel() {
+    Del* n = make<Del>();
+    pos++;   // del
+    while (true) {
+        AST* t = parseOr();   // 目标表达式（不含逗号）：Name / Attribute / Subscript
+        std::string cls = t->clsName();
+        if (cls != "Name" && cls != "Attribute" && cls != "Subscript")
+            err(strfmt("del 的目标必须是变量名、属性或下标元素，但得到 ", cls));
+        n->targets.push_back(t);
+        if (!matchOp(",")) break;
+        if (checkType(TokType::NEWLINE) || atEnd()) err("del 后面缺少目标");
     }
     return n;
 }

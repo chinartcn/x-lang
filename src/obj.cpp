@@ -811,6 +811,67 @@ void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v) 
     vm.runtimeError(strfmt("类型 '", typeNameOf(container), "' 不支持下标赋值"));
 }
 
+void delIndex(VM& vm, const Value& container, const Value& idx) {
+    if (container.isObj() && container.u.obj->type == ObjType::List) {
+        auto* list = container.as<ListObj>();
+        if (idx.isInt()) {
+            int64_t n = idx.u.i;
+            if (n < 0) n += (int64_t)list->items.size();
+            if (n < 0 || n >= (int64_t)list->items.size())
+                vm.runtimeError(strfmt("IndexError: 列表下标越界: ", idx.u.i));
+            list->items.erase(list->items.begin() + n);
+            return;
+        }
+        if (idx.isObj() && idx.u.obj->type == ObjType::Slice) {
+            auto* sl = idx.as<SliceObj>();
+            auto& items = list->items;
+            int64_t len = (int64_t)items.size();
+            int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
+            if (step == 0) vm.runtimeError("ValueError: 切片步长不能为 0");
+            int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i : (step > 0 ? 0 : len - 1);
+            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i : (step > 0 ? len : -1);
+            auto fix = [&](int64_t x) {
+                if (x < 0) x += len;
+                if (x < 0) x = step > 0 ? 0 : -1;
+                if (x > len) x = step > 0 ? len : len - 1;
+                return x;
+            };
+            start = fix(start); stop = fix(stop);
+            std::vector<int64_t> positions;
+            if (step > 0) for (int64_t i = start; i < stop; i += step) positions.push_back(i);
+            else for (int64_t i = start; i > stop; i += step) positions.push_back(i);
+            std::sort(positions.begin(), positions.end(), std::greater<int64_t>());
+            for (int64_t i : positions) items.erase(items.begin() + i);
+            return;
+        }
+        vm.runtimeError("TypeError: 列表下标必须是整数或切片");
+    }
+    if (container.isObj() && container.u.obj->type == ObjType::Dict) {
+        if (!container.as<DictObj>()->remove(idx))
+            vm.runtimeError(strfmt("KeyError: ", reprValue(idx)));
+        return;
+    }
+    if (container.isObj() && container.u.obj->type == ObjType::Instance) {
+        auto* inst = container.as<InstanceObj>();
+        if (inst->cls) {
+            auto it = inst->cls->methods.find("__delitem__");
+            if (it != inst->cls->methods.end()) {
+                CallArgs a;
+                a.pos.push_back(idx);
+                BoundMethodObj* bm = new BoundMethodObj();
+                bm->self = container;
+                bm->func = it->second;
+                Value bmv(bm);
+                vm.callValue(bmv, a);
+                return;
+            }
+        }
+        vm.runtimeError("TypeError: 对象不支持 del obj[key]（未定义 __delitem__）");
+    }
+    vm.runtimeError(strfmt("TypeError: 类型 '", typeNameOf(container),
+                               "' 不支持下标删除"));
+}
+
 // ---------------------------------------------------------------- 数值运算辅助
 bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm);
 // op 编码与 Op 枚举一致（OP_BINARY_ADD 等）
@@ -2429,6 +2490,32 @@ void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v
         return;
     }
     vm.runtimeError(strfmt("类型 '", typeNameOf(obj), "' 的属性不可赋值"));
+}
+
+void delAttr(VM& vm, const Value& obj, const std::string& name) {
+    if (obj.isObj()) {
+        if (obj.u.obj->type == ObjType::Instance) {
+            auto* inst = obj.as<InstanceObj>();
+            if (inst->attrs.erase(name)) return;
+            vm.runtimeError(strfmt("AttributeError: '", typeNameOf(obj),
+                                   "' 没有属性 '", name, "'"));
+        }
+        if (obj.u.obj->type == ObjType::Module) {
+            if (obj.as<ModuleObj>()->delGlobal(name)) return;
+            vm.runtimeError(strfmt("AttributeError: 模块 '", obj.as<ModuleObj>()->name,
+                                   "' 没有属性 '", name, "'"));
+        }
+        if (obj.u.obj->type == ObjType::Class) {
+            auto* cls = obj.as<ClassObj>();
+            // 类属性 / 方法都可以删；基类上的不算（与 Python 一致）
+            if (cls->attrs.erase(name)) return;
+            if (cls->methods.erase(name)) return;
+            vm.runtimeError(strfmt("AttributeError: 类 '", cls->name,
+                                   "' 没有属性 '", name, "'"));
+        }
+    }
+    vm.runtimeError(strfmt("AttributeError: 类型 '", typeNameOf(obj),
+                               "' 的属性不可删除"));
 }
 
 std::vector<std::string> dirOf(const Value& v) {

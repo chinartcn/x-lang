@@ -14,6 +14,8 @@ static const std::vector<std::string> KEYWORDS = {
     "satisfies", "instanceof", "switch", "concept", "constexpr",
     // 异常处理
     "try", "except", "finally", "raise",
+    // 删除语句
+    "del",
 };
 
 bool isKeyword(const std::string& s) {

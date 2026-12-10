@@ -46,6 +46,7 @@
 | 断言 | `assert cond, "message"`（失败抛 `AssertionError`，可被捕获） |
 | 异常 | `try:` / `except T as e:` / `else:` / `finally:`、`raise X("msg")`、裸 `raise` 重抛 |
 | 上下文管理 | `with EXPR as N:`、`with A() as a, B() as b:`（`__enter__` / `__exit__` 协议） |
+| 删除 | `del name`、`del obj.attr`、`del obj[key]`、`del a, b[0]` |
 | 其他 | `pass`、`return`、`yield` |
 
 ### 2.1 异常处理
@@ -221,3 +222,4 @@ Exception
 | 类型别名 | `type X = int` 只在编译期展开，不产生运行时名字 |
 | 类模式位置参数 | `case Point(x, y)` 按属性名匹配；`case Point(1, 2)` 这样的字面量位置参数不支持 |
 | 模块级前向引用 | 模块级函数在使用点之后定义不可见（无提升） |
+| `del` 局部变量 | `del` 支持全局名 / 属性 / 下标元素；局部变量是栈槽，暂不支持 `del x`（编译期报错） |

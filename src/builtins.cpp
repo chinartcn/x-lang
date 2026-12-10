@@ -225,17 +225,9 @@ void registerBuiltins(VM& vm) {
         return Value();
     });
     vm.registerBuiltin("delattr", [](VM& vm2, CallArgs& a) -> Value {
-        Value obj = argAt(a, 0, "obj");
-        std::string name = strValue(argAt(a, 1, "name"));
-        if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
-            auto* inst = obj.as<InstanceObj>();
-            auto it = inst->attrs.find(name);
-            if (it == inst->attrs.end())
-                vm2.runtimeError(strfmt("AttributeError: ", name));
-            inst->attrs.erase(it);
-            return Value();
-        }
-        vm2.runtimeError("delattr 不支持该类型");
+        // 与 del obj.attr 共用同一套语义（实例 / 模块 / 类）
+        delAttr(vm2, argAt(a, 0, "obj"), strValue(argAt(a, 1, "name")));
+        return Value();
     });
     vm.registerBuiltin("dir", [](VM&, CallArgs& a) -> Value {
         auto names = dirOf(argAt(a, 0, "object"));

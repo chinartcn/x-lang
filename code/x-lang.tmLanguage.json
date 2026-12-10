@@ -185,7 +185,7 @@
         },
         {
           "name": "keyword.control.flow.xlang",
-          "match": "\\b(return|yield|global|nonlocal|lambda|assert)\\b"
+          "match": "\\b(return|yield|global|nonlocal|lambda|assert|del)\\b"
         },
         {
           "name": "keyword.operator.logical.xlang",

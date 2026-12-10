@@ -30,6 +30,7 @@ pass break continue return yield lambda match case
 global nonlocal assert True False None Object as
 async await go defer select chan implements
 satisfies instanceof switch concept constexpr
+try except finally raise with del
 ```
 
 ### 1.3 数字
@@ -192,7 +193,26 @@ switch x:
         return "other"
 ```
 
-### 4.5 断言与作用域
+### 4.5 删除（del）
+
+```python
+del g                    # 删除全局变量，之后再访问 → NameError
+del obj.field            # 删除实例属性 / 模块属性 / 类属性或方法
+del d["k"]               # 删除字典键，键不存在 → KeyError
+del lst[0]               # 删除列表元素，越界 → IndexError
+del lst[1:3]             # 切片删除（支持步长 del lst[::2]）
+del a, b[0]              # 一次删多个目标，从左到右
+```
+
+规则：
+
+- 属性删除走 `delAttr`：实例属性、模块属性、类属性/方法都能删；删不到抛 `AttributeError`。
+- 下标删除走 `delIndex`：列表（下标/切片）、字典；自定义类型实现 `__delitem__(self, k)` 即可支持 `del obj[k]`。
+- 名字删除只作用于**全局绑定**（模块级变量）：删掉后再读该名字按 `NameError` 处理。
+  局部变量是栈槽，`del 局部变量` 编译期报错：`del 暂不支持删除局部变量 'x'`。
+- 内建 `delattr(obj, "name")` 与 `del obj.name` 完全等价。
+
+### 4.6 断言与作用域
 
 ```python
 assert x >= 0, "x must be non-negative"   # 失败抛 AssertionError（可捕获）

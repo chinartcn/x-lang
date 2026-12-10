@@ -27,6 +27,9 @@
 
 `OP_LOAD_ATTR`、`OP_STORE_ATTR`、`OP_LOAD_METHOD`（u32 name_idx）、`OP_LOAD_INDEX`、`OP_STORE_INDEX`。
 
+删除（`del`）用三条对称指令：`OP_DELETE_NAME`（u32 name_idx，删全局绑定）、
+`OP_DELETE_ATTR`（u32 name_idx，栈上为对象）、`OP_DELETE_INDEX`（栈上为容器与下标）。
+
 ### 1.4 调用与构造
 
 | 指令 | 操作数 |
@@ -70,6 +73,9 @@
 | `OP_POP_TRY` | — | 弹出活动异常处理器 |
 | `OP_RAISE` | — | 抛出栈顶异常对象 |
 | `OP_RERAISE` | — | 重新抛出当前异常（裸 `raise` / finally 结束时） |
+| `OP_DELETE_NAME` | u32 name_idx | 删除全局绑定，不存在抛 `NameError` |
+| `OP_DELETE_ATTR` | u32 name_idx | `del obj.attr`（栈：对象） |
+| `OP_DELETE_INDEX` | — | `del obj[idx]`（栈：容器、下标） |
 
 ### 1.10 异常表（excTable）
 

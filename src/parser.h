@@ -83,6 +83,7 @@ private:
     ast::AST* parseRaise();
     ast::AST* parseTry();
     ast::AST* parseWith();
+    ast::AST* parseDel();
     ast::AST* parseGlobalNonlocal(bool isGlobal);
 
     // ---- 表达式 ----

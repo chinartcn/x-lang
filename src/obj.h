@@ -103,6 +103,11 @@ struct ModuleObj : Obj {
         std::lock_guard<std::mutex> lk(mu);
         attrs[k] = v;       // 赋值（decref/incref）在锁内完成
     }
+    // 删除全局绑定（del 语句），返回删除的条目数
+    size_t delGlobal(const std::string& k) {
+        std::lock_guard<std::mutex> lk(mu);
+        return attrs.erase(k);
+    }
 };
 
 struct CellObj : Obj {
@@ -395,6 +400,8 @@ bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out)
 bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out);
 // 属性写入
 void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v);
+// 属性删除（del obj.attr）
+void delAttr(VM& vm, const Value& obj, const std::string& name);
 // dir() 支持
 std::vector<std::string> dirOf(const Value& v);
 
@@ -420,6 +427,8 @@ StrObj* makeStr(const std::string& s);
 // 下标/切片
 bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out);
 void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v);
+// 下标删除（del obj[idx]）
+void delIndex(VM& vm, const Value& container, const Value& idx);
 // 二元运算 / 比较（op 为指令码 OP_BINARY_* / OP_COMPARE_*）
 bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm);
 bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm);

@@ -297,6 +297,26 @@ Value VM::execute(Frame& frame) {
                     frame.module->setGlobal(names[ni], v);
                     break;
                 }
+                case OP_DELETE_NAME: {
+                    uint32_t ni = frame.rdU32();
+                    const std::string& name = names[ni];
+                    if (!frame.module) throw RuntimeError("内部错误：无模块上下文");
+                    if (!frame.module->delGlobal(name))
+                        throw RuntimeError(strfmt("NameError: 名 '", name, "' 未定义"));
+                    break;
+                }
+                case OP_DELETE_ATTR: {
+                    uint32_t ni = frame.rdU32();
+                    Value obj = pop();
+                    delAttr(*this, obj, names[ni]);
+                    break;
+                }
+                case OP_DELETE_INDEX: {
+                    Value idx = pop();
+                    Value container = pop();
+                    delIndex(*this, container, idx);
+                    break;
+                }
                 case OP_LOAD_ATTR: {
                     uint32_t ni = frame.rdU32();
                     Value obj = pop();

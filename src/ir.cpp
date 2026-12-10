@@ -39,6 +39,7 @@ static const OpInfo INFOS[OP__COUNT] = {
     {"CHAN_TRY_RECV", "none"}, {"CHAN_TRY_SEND", "none"},
     {"GO", "none"}, {"DEFER", "none"}, {"AWAIT", "none"},
     {"PUSH_TRY", "u32"}, {"POP_TRY", "none"}, {"RAISE", "none"}, {"RERAISE", "none"},
+    {"DELETE_NAME", "u32"}, {"DELETE_ATTR", "u32"}, {"DELETE_INDEX", "none"},
     {"HALT", "none"},
 };
 
@@ -67,6 +68,7 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
         case OP_PUSH_CONST:
         case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:
         case OP_LOAD_ATTR: case OP_STORE_ATTR: case OP_LOAD_METHOD:
+        case OP_DELETE_NAME: case OP_DELETE_ATTR:
         case OP_PUSH_TRY:
             if (!need(4)) break;
             d.u32a = rdU32(p); d.length = 5; return d;

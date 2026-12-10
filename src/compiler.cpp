@@ -910,6 +910,31 @@ void Compiler::genWithItem(AST* wnode, Gen& g, size_t index, const std::vector<i
     patchTo(g, endJmp, g.code.size());
 }
 
+void Compiler::genDel(AST* node, Gen& g) {
+    auto* d = dynamic_cast<Del*>(node);
+    if (!d) return;
+    for (AST* t : d->targets) {
+        if (auto* nm = dynamic_cast<Name*>(t)) {
+            // 目前只支持删除全局绑定：局部变量是栈槽，删掉要额外的「空槽」标记
+            VarInfo vi = lookupName(g.scope, nm->id, nm->line, true);
+            if (vi.kind != VarKind::Global)
+                err(strfmt("del 暂不支持删除局部变量 '", nm->id,
+                           "'（只支持全局变量 / 属性 / 下标元素）"), nm->line);
+            emit(g, OP_DELETE_NAME); emitU32(g, prog.addName(nm->id));
+        } else if (auto* at = dynamic_cast<Attribute*>(t)) {
+            genExpr(at->value, g, true);
+            emit(g, OP_DELETE_ATTR); emitU32(g, prog.addName(at->attr));
+        } else if (auto* sb = dynamic_cast<Subscript*>(t)) {
+            genExpr(sb->value, g, true);
+            genIndexValue(sb->index, g);
+            emit(g, OP_DELETE_INDEX);
+        } else {
+            err(strfmt("del 的目标必须是变量名、属性或下标元素，但得到 ", t->clsName()),
+                t->line);
+        }
+    }
+}
+
 void Compiler::genRaise(AST* node, Gen& g) {
     auto* r = dynamic_cast<Raise*>(node);
     if (!r) return;
@@ -1099,6 +1124,7 @@ void Compiler::genStmt(AST* node, Gen& g) {
     if (auto* s = dynamic_cast<Raise*>(node)) { genRaise(node, g); return; }
     if (auto* s = dynamic_cast<Try*>(node)) { genTry(node, g); return; }
     if (auto* s = dynamic_cast<With*>(node)) { genWith(node, g); return; }
+    if (auto* s = dynamic_cast<Del*>(node)) { genDel(node, g); return; }
     if (auto* s = dynamic_cast<Assert*>(node)) {
         genExpr(s->test, g, true);
         if (s->msg) { genExpr(s->msg, g, true); emit(g, OP_ASSERT); emitU8(g, 1); }

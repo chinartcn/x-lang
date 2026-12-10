@@ -65,7 +65,7 @@ public:
     X(TypeName) X(TypeLiteral) X(TypeOptional) X(TypeUnion) X(TypeIntersect) \
     X(TypeKeyof) X(TypeConditional) X(TypeMapped) X(TypeInfer) X(TypeTemplate) \
     X(ChanRecv) X(ChanSend) \
-    X(Try) X(ExceptHandler) X(Raise) X(With) X(WithItem)
+    X(Try) X(ExceptHandler) X(Raise) X(With) X(WithItem) X(Del)
 
 #define LAX_FWD(T) class T;
 LAX_AST_NODES(LAX_FWD)
@@ -111,7 +111,7 @@ public:
     LAX_VISIT_DEFAULT(TypeInfer) LAX_VISIT_DEFAULT(TypeTemplate)
     LAX_VISIT_DEFAULT(ChanRecv) LAX_VISIT_DEFAULT(ChanSend)
     LAX_VISIT_DEFAULT(Try) LAX_VISIT_DEFAULT(ExceptHandler) LAX_VISIT_DEFAULT(Raise)
-    LAX_VISIT_DEFAULT(With) LAX_VISIT_DEFAULT(WithItem)
+    LAX_VISIT_DEFAULT(With) LAX_VISIT_DEFAULT(WithItem) LAX_VISIT_DEFAULT(Del)
 #undef LAX_VISIT_DEFAULT
 };
 
@@ -701,6 +701,19 @@ public:
     LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("items", items) LAX_SETFIELD("body", body)
     LAX_SETFIELD_END
+};
+
+// 删除语句：`del a` / `del obj.attr` / `del obj[key]`，可逗号分隔多个目标
+class Del : public AST {
+public:
+    std::vector<AST*> targets;   // Name / Attribute / Subscript
+    const char* clsName() const override { return "Del"; }
+    LAX_ACCEPT(Del)
+    std::vector<std::string> fields() const override { return {"targets"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr*"}; }
+    std::vector<AST*> children() const override { return targets; }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("targets", targets) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("targets", targets) LAX_SETFIELD_END
 };
 
 // ---- 表达式 ----
@@ -1601,7 +1614,7 @@ LAX_VISIT_IMPL(TypeKeyof) LAX_VISIT_IMPL(TypeConditional) LAX_VISIT_IMPL(TypeMap
 LAX_VISIT_IMPL(TypeInfer) LAX_VISIT_IMPL(TypeTemplate)
 LAX_VISIT_IMPL(ChanRecv) LAX_VISIT_IMPL(ChanSend)
 LAX_VISIT_IMPL(Try) LAX_VISIT_IMPL(ExceptHandler) LAX_VISIT_IMPL(Raise)
-LAX_VISIT_IMPL(With) LAX_VISIT_IMPL(WithItem)
+LAX_VISIT_IMPL(With) LAX_VISIT_IMPL(WithItem) LAX_VISIT_IMPL(Del)
 #undef LAX_VISIT_IMPL
 
 // 所有节点类型名列表（反射用）
