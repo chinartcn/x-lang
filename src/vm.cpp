@@ -55,7 +55,7 @@ Value VM::makeNative(const std::string& name, NativeFunction fn) {
     return Value(f);
 }
 void VM::registerBuiltinInModule(ModuleObj* m, const std::string& name, NativeFunction fn) {
-    m->attrs[name] = makeNative(name, std::move(fn));
+    m->attrs[internUid(name)] = makeNative(name, std::move(fn));
 }
 bool VM::findBuiltin(const std::string& name, Value& out) {
     auto it = builtins.find(name);
@@ -245,62 +245,41 @@ static Value normalizeExceptionValue(const Value& v) {
 // ---------------------------------------------------------------- 单条指令语义
 // 解释器主循环与 JIT 助手共用这些函数：语义只写一份，避免两边行为漂移
 // （JIT 里每条"辅助指令"都是直接调这里，和解释器逐条执行完全等价）。
-Value Frame::stackPopHint() {
-    if (spHint >= 0) {
-        // JIT 帧：定长槽区 + 显式高度。释放引用并清空槽（槽里可能还留着
-        // 已转移所有权的值，重复 decref 会导致 double free）。
-        if (spHint == 0) throw RuntimeError("内部错误：值栈下溢");
-        size_t i = (size_t)--spHint;
-        Value v = std::move(stack[i]);
-        stack[i] = Value();
-        return v;
-    }
-    Value v = std::move(stack.back());
-    stack.pop_back();
-    return v;
-}
-
-void Frame::stackPushHint(const Value& v) {
-    if (spHint >= 0) {
-        size_t i = (size_t)spHint++;
-        if (i >= stack.size()) throw RuntimeError("内部错误：值栈溢出");
-        stack[i] = v;
-        return;
-    }
-    stack.push_back(v);
-}
-
-Value& Frame::stackPeekHint() {
-    if (spHint >= 0) {
-        if (spHint == 0) throw RuntimeError("内部错误：值栈下溢");
-        return stack[(size_t)spHint - 1];
-    }
-    return stack.back();
-}
-
 namespace {
-// 解释器帧（spHint < 0）走内联的 vector 语义；JIT 帧（spHint >= 0）转调
-// Frame::stackPop/stackPush。把热路径内联在这里，避免每条 push/pop 一次函数调用。
-inline Value opPop(Frame& f) {
-    if (f.spHint >= 0) return f.stackPop();
-    Value v = std::move(f.stack.back());
-    f.stack.pop_back();
-    return v;
-}
-inline void opPush(Frame& f, const Value& v) {
-    if (f.spHint >= 0) { f.stackPush(v); return; }
-    f.stack.push_back(v);
-}
-inline Value& opPeek(Frame& f) {
-    if (f.spHint >= 0) return f.stackPeek();
-    return f.stack.back();
-}
+// 解释器路径内联（JIT 路径的实现在 vm.h 的 Frame::stackPop/stackPush 里）。
+// 这两个包装只是省掉调用方的 f. 前缀，语义完全一样。
+inline Value opPop(Frame& f) { return f.stackPop(); }
+inline void opPush(Frame& f, const Value& v) { f.stackPush(v); }
+inline Value& opPeek(Frame& f) { return f.stackPeek(); }
 }   // namespace
 
 void VM::opPushStrConst(Frame& f, uint32_t idx) {
-    // 注意：这里不能共享缓存的 StrObj —— goroutine 是真实线程，
-    // 惰性写缓存会产生数据竞争（曾导致 double free）。每次新建，
-    // 引用计数天然线程安全；实测共享缓存对总耗时没有可测影响。
+    // 字符串常量按常量下标缓存：同一处 `"rifle"` 在循环里被推上栈几万次，
+    // 每次都 new StrObj + 拷贝 std::string，再 free —— 采样里 malloc/free
+    // 合计 5.4%，大半来自这里。
+    //
+    // 线程安全靠"槽内原子发布"：槽本身是 vector 里一个固定的 void*，
+    // publish 用 CAS，失败的一方把自建的对象退掉；缓存持有常驻引用，
+    // 因此已发布的 StrObj 永不释放，读者拿到的指针一直有效。
+    if (idx < prog->strCache.size()) {
+        void*& slot = prog->strCache[idx];
+        StrObj* s = (StrObj*)__atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+        if (!s) {
+            StrObj* n = new StrObj(prog->consts[idx].s);
+            n->incref();                      // 缓存持有一份（常驻）
+            void* expected = nullptr;
+            if (__atomic_compare_exchange_n(&slot, &expected, (void*)n, false,
+                                            __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                s = n;
+            } else {
+                n->decref();                  // 别的线程抢先发布了
+                s = (StrObj*)expected;
+            }
+        }
+        s->incref();                          // 给这次 Value（Value(Obj*) 接管语义）
+        opPush(f, Value(s));
+        return;
+    }
     opPush(f, Value(new StrObj(prog->consts[idx].s)));
 }
 
@@ -308,7 +287,8 @@ void VM::opLoadAttr(Frame& f, uint32_t nameIdx) {
     const std::string& name = prog->names[nameIdx];
     Value obj = opPop(f);
     Value out;
-    if (!loadAttr(*this, obj, name, out)) {
+    // 名字 id 在编译期就算好了：Instance 属性查找只碰整数，不再算字符串哈希
+    if (!loadAttr(*this, obj, name, out, nullptr, nameIdOf(nameIdx))) {
         // __getattr__ fallback：实例的自定义类可定义 __getattr__
         if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
             auto* inst = obj.as<InstanceObj>();
@@ -340,7 +320,7 @@ void VM::opLoadAttr(Frame& f, uint32_t nameIdx) {
 void VM::opStoreAttr(Frame& f, uint32_t nameIdx) {
     Value v = opPop(f);
     Value obj = opPop(f);
-    storeAttr(*this, obj, prog->names[nameIdx], v);
+    storeAttr(*this, obj, prog->names[nameIdx], v, nameIdOf(nameIdx));
 }
 
 void VM::opLoadMethod(Frame& f, uint32_t nameIdx) {
@@ -348,7 +328,7 @@ void VM::opLoadMethod(Frame& f, uint32_t nameIdx) {
     Value obj = opPop(f);
     Value out;
     Value self;   // 免分配的 self 回传（类的实例方法）
-    if (!loadAttr(*this, obj, name, out, &self))
+    if (!loadAttr(*this, obj, name, out, &self, nameIdOf(nameIdx)))
         throw RuntimeError(strfmt("AttributeError: '", typeNameOf(obj),
                                   "' 没有属性 '", name, "'"));
     if (!self.isNone()) {
@@ -628,7 +608,11 @@ Value VM::execute(Frame& frame) {
                     uint32_t ni = frame.rdU32();
                     const std::string& name = names[ni];
                     Value out;
-                    if (frame.module && frame.module->getGlobal(name, out)) { push(out); break; }
+                    // 名字 id 已编译期算好：模块全局表的键是整数，不走字符串哈希
+                    if (frame.module && frame.module->getGlobalUid(nameIdOf(ni), out)) {
+                        push(out);
+                        break;
+                    }
                     if (findBuiltin(name, out)) { push(out); break; }
                     throw RuntimeError(strfmt("NameError: 名 '", name, "' 未定义"));
                 }
@@ -636,7 +620,7 @@ Value VM::execute(Frame& frame) {
                     uint32_t ni = frame.rdU32();
                     if (!frame.module) throw RuntimeError("内部错误：无模块上下文");
                     Value v = pop();
-                    frame.module->setGlobal(names[ni], v);
+                    frame.module->setGlobalUid(nameIdOf(ni), v);
                     break;
                 }
                 case OP_DELETE_NAME: {
@@ -683,6 +667,9 @@ Value VM::execute(Frame& frame) {
                     if (op == OP_CALL_METHOD) selfMarker = std::move(stack[funcIdx + 1]);
                     size_t posBase = funcIdx + ((op == OP_CALL_METHOD) ? 2 : 1);
                     CallArgs args;
+                    // 实参个数已知：一次 reserve 掉，避免 vector 反复扩容
+                    args.pos.reserve(npos);
+                    if (nkw) args.kw.reserve(nkw);
                     for (uint16_t i = 0; i < npos; i++)
                         args.pos.push_back(std::move(stack[posBase + i]));
                     if (op == OP_CALL_EXPAND) {
@@ -786,7 +773,7 @@ Value VM::execute(Frame& frame) {
                     std::vector<Value> vals(n);
                     for (int i = n - 1; i >= 0; i--) vals[i] = pop();
                     for (uint16_t i = 0; i < n; i++)
-                        inst->attrs[names[nameIdx[i]]] = vals[i];
+                        inst->attrs[internUid(names[nameIdx[i]])] = vals[i];
                     push(Value(inst));
                     break;
                 }
@@ -936,7 +923,7 @@ Value VM::execute(Frame& frame) {
                 case OP_LOAD_LOCALS: {
                     if (frame.module && (frame.fn->flags & FF_MODULE)) {
                         auto* d = new DictObj();
-                        for (auto& [k, v] : frame.module->attrs) d->set(Value(new StrObj(k)), v);
+                        for (auto& [k, v] : frame.module->attrs) d->set(Value(new StrObj(uidName(k))), v);
                         push(Value(d));
                     } else {
                         auto* d = new DictObj();
@@ -959,7 +946,7 @@ Value VM::execute(Frame& frame) {
                         if (v.isObj() && v.u.obj->type == ObjType::Instance) {
                             auto* bi = v.as<InstanceObj>();
                             if (bi->cls && bi->cls->isBuiltin) {
-                                auto it = bi->attrs.find("value");
+                                auto it = bi->attrs.find(internUid("value"));
                                 if (it != bi->attrs.end()) {
                                     Value un = it->second;
                                     bool ok = typeCheckDesc(*this, desc, un);
@@ -1315,24 +1302,24 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                     inst->cls = cls;
                     Value arg = args.pos.empty() ? Value() : args.pos[0];
                     if (n == "Integer") {
-                        if (arg.isInt()) inst->attrs["value"] = arg;
-                        else if (arg.isFloat()) inst->attrs["value"] = Value((int64_t)arg.u.d);
-                        else if (arg.isBool()) inst->attrs["value"] = Value((int64_t)(arg.u.b ? 1 : 0));
+                        if (arg.isInt()) inst->attrs[internUid("value")] = arg;
+                        else if (arg.isFloat()) inst->attrs[internUid("value")] = Value((int64_t)arg.u.d);
+                        else if (arg.isBool()) inst->attrs[internUid("value")] = Value((int64_t)(arg.u.b ? 1 : 0));
                         else if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
                             try {
-                                inst->attrs["value"] = Value((int64_t)stoll(arg.as<StrObj>()->s));
+                                inst->attrs[internUid("value")] = Value((int64_t)stoll(arg.as<StrObj>()->s));
                             } catch (...) { throw RuntimeError("无法转换为 Integer"); }
                         } else throw RuntimeError("无法转换为 Integer");
                     } else if (n == "Double") {
-                        if (arg.isNum()) inst->attrs["value"] = Value(arg.isInt() ? (double)arg.u.i : arg.u.d);
+                        if (arg.isNum()) inst->attrs[internUid("value")] = Value(arg.isInt() ? (double)arg.u.i : arg.u.d);
                         else if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
-                            try { inst->attrs["value"] = Value(stod(arg.as<StrObj>()->s)); }
+                            try { inst->attrs[internUid("value")] = Value(stod(arg.as<StrObj>()->s)); }
                             catch (...) { throw RuntimeError("无法转换为 Double"); }
                         } else throw RuntimeError("无法转换为 Double");
                     } else if (n == "Boolean") {
-                        inst->attrs["value"] = Value(truthy(arg));
+                        inst->attrs[internUid("value")] = Value(truthy(arg));
                     } else {
-                        inst->attrs["value"] = Value(new StrObj(strValue(arg)));
+                        inst->attrs[internUid("value")] = Value(new StrObj(strValue(arg)));
                     }
                     return Value(inst);
                 }
@@ -1403,14 +1390,14 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                 if (cls->methods.count("__init__") || !cls->bases.empty()) findInit(cls);
                 if (cls->isException) {
                     // 异常实例：暴露 message / args，方便 except ... as e 里读取
-                    if (!inst->attrs.count("message")) {
+                    if (!inst->attrs.count(internUid("message"))) {
                         std::string m = args.pos.empty() ? std::string() : strValue(args.pos[0]);
-                        inst->attrs["message"] = Value(makeStr(m));
+                        inst->attrs[internUid("message")] = Value(makeStr(m));
                     }
-                    if (!inst->attrs.count("args")) {
+                    if (!inst->attrs.count(internUid("args"))) {
                         auto* argl = new ListObj();
                         for (auto& x : args.pos) argl->items.push_back(x);
-                        inst->attrs["args"] = Value(argl);
+                        inst->attrs[internUid("args")] = Value(argl);
                     }
                 }
                 return self;
@@ -1786,6 +1773,9 @@ Value VM::doEval(const Value& expr, ModuleObj* globals) {
 void VM::run(const IRProgram& program) {
     prog = &program;
     if (jit) jit->consts = &program.consts;
+    // 字符串常量缓存：一次性开好槽（之后只在槽内发布，vector 不再变长）
+    if (program.strCache.size() != program.consts.size())
+        program.strCache.assign(program.consts.size(), nullptr);
     for (auto& [cname, cmethods] : program.concepts)
         conceptMethods[cname] = cmethods;
     auto* mainMod = new ModuleObj(program.source_name);

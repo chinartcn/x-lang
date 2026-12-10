@@ -39,7 +39,7 @@ using ojson = nlohmann::ordered_json;
 // ===========================================================================
 // 通用辅助
 // ===========================================================================
-static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->attrs[k] = v; }
+static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->attrs[internUid(k)] = v; }
 
 static double num(const Value& v) {
     if (v.isInt()) return (double)v.u.i;
@@ -293,7 +293,7 @@ static Value makeHashObject(ClassObj* cls, HKind kind, const std::string& init) 
     auto digest = [kind, state]() { return hashDigest(kind, *state); };
     auto add = [&](const char* n, NativeFunction f) {
         auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f);
-        inst->attrs[n] = Value(fn);
+        inst->attrs[internUid(n)] = Value(fn);
     };
     add("update", [state](VM&, CallArgs& a) -> Value {
         *state += strValue(arg(a, 0, "data")); return Value(); });
@@ -577,7 +577,7 @@ static RandomObj* defaultRng() {
 static RandomObj* selfRng(VM& vm, CallArgs& a, const char* who) {
     if (!a.pos.empty() && a.pos[0].isObj() && a.pos[0].u.obj->type == ObjType::Instance) {
         auto* inst = a.pos[0].as<InstanceObj>();
-        auto it = inst->attrs.find("_rng");
+        auto it = inst->attrs.find(internUid("_rng"));
         if (it != inst->attrs.end() && it->second.isObj() &&
             it->second.u.obj->type == ObjType::Random)
             return it->second.as<RandomObj>();
@@ -762,7 +762,7 @@ static ModuleObj* modRandom(VM& vm) {
                 if (k == "seed") { seedArg = v; hasSeed = true; break; }
         }
         uint64_t key = hasSeed ? seedKey(seedArg) : entropySeed();
-        inst->attrs["_rng"] = Value(new RandomObj(key));
+        inst->attrs[internUid("_rng")] = Value(new RandomObj(key));
         return Value();
     };
     cls->methods["__init__"] = Value(initFn);
@@ -1139,7 +1139,7 @@ static ModuleObj* modPathlib(VM& vm) {
         auto state = std::make_shared<std::string>(path);
         auto add = [&](const char* n, NativeFunction f) {
             auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f);
-            inst->attrs[n] = Value(fn);
+            inst->attrs[internUid(n)] = Value(fn);
         };
         add("__str__", [state](VM&, CallArgs&) -> Value { return Value(new StrObj(*state)); });
         add("exists", [state](VM&, CallArgs&) -> Value {
@@ -1154,14 +1154,14 @@ static ModuleObj* modPathlib(VM& vm) {
             size_t slash = p.find_last_of('/');
             std::string base = slash == std::string::npos ? p : p.substr(slash + 1);
             size_t dot = base.find_last_of('.');
-            inst->attrs["name"] = Value(new StrObj(base));
-            inst->attrs["stem"] = Value(new StrObj(
+            inst->attrs[internUid("name")] = Value(new StrObj(base));
+            inst->attrs[internUid("stem")] = Value(new StrObj(
                 (dot == std::string::npos || dot == 0) ? base : base.substr(0, dot)));
-            inst->attrs["suffix"] = Value(new StrObj(
+            inst->attrs[internUid("suffix")] = Value(new StrObj(
                 (dot == std::string::npos || dot == 0) ? "" : base.substr(dot)));
             size_t pos = p.find_last_of('/');
             std::string parent = pos == std::string::npos ? "." : pos == 0 ? "/" : p.substr(0, pos);
-            inst->attrs["parent"] = Value(new StrObj(parent));
+            inst->attrs[internUid("parent")] = Value(new StrObj(parent));
         }
         {
             std::vector<Value> out; std::string p = *state, cur;
@@ -1169,7 +1169,7 @@ static ModuleObj* modPathlib(VM& vm) {
                 if (i == p.size() || p[i] == '/') { if (!cur.empty()) out.push_back(Value(new StrObj(cur))); cur.clear(); }
                 else cur += p[i];
             }
-            inst->attrs["parts"] = listOf(std::move(out));
+            inst->attrs[internUid("parts")] = listOf(std::move(out));
         }
         add("joinpath", [state](VM&, CallArgs& a) -> Value {
             std::string p = *state;
@@ -1224,7 +1224,7 @@ static ModuleObj* modCollections(VM& vm) {
         }
         auto* inst = new InstanceObj(); inst->cls = counterCls.cls;
         auto add = [&](const char* n, NativeFunction f) {
-            auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->attrs[n] = Value(fn); };
+            auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->attrs[internUid(n)] = Value(fn); };
         add("get", [counts, &vm](VM&, CallArgs& a) -> Value {
             for (auto& [k, v] : *counts) if (eqValues(vm, k, arg(a, 0, "key"))) return v;
             return arg(a, 1, "default"); });
@@ -1260,7 +1260,7 @@ static ModuleObj* modCollections(VM& vm) {
         while (maxlen > 0 && (int64_t)items->size() > maxlen) items->pop_front();
         auto* inst = new InstanceObj(); inst->cls = dequeCls.cls;
         auto add = [&](const char* n, NativeFunction f) {
-            auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->attrs[n] = Value(fn); };
+            auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->attrs[internUid(n)] = Value(fn); };
         auto trim = [items, maxlen](bool fromBack) {
             if (maxlen > 0 && (int64_t)items->size() > maxlen) {
                 if (fromBack) items->pop_front();
@@ -1699,15 +1699,15 @@ static ModuleObj* modDatetime(VM& vm) {
         auto tsp = std::make_shared<time_t>(t);
         auto* inst = new InstanceObj(); inst->cls = withTime ? dtCls.cls : dateCls.cls;
         auto add = [&](const char* n, NativeFunction f) {
-            auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->attrs[n] = Value(fn); };
+            auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->attrs[internUid(n)] = Value(fn); };
         // 字段作为属性（Python datetime 风格：dt.year 而非 dt.year()）
         struct tm* tm = localtime(&*tsp);
-        inst->attrs["year"] = Value((int64_t)(tm->tm_year + 1900));
-        inst->attrs["month"] = Value((int64_t)(tm->tm_mon + 1));
-        inst->attrs["day"] = Value((int64_t)tm->tm_mday);
-        inst->attrs["hour"] = Value((int64_t)tm->tm_hour);
-        inst->attrs["minute"] = Value((int64_t)tm->tm_min);
-        inst->attrs["second"] = Value((int64_t)tm->tm_sec);
+        inst->attrs[internUid("year")] = Value((int64_t)(tm->tm_year + 1900));
+        inst->attrs[internUid("month")] = Value((int64_t)(tm->tm_mon + 1));
+        inst->attrs[internUid("day")] = Value((int64_t)tm->tm_mday);
+        inst->attrs[internUid("hour")] = Value((int64_t)tm->tm_hour);
+        inst->attrs[internUid("minute")] = Value((int64_t)tm->tm_min);
+        inst->attrs[internUid("second")] = Value((int64_t)tm->tm_sec);
         add("timestamp", [tsp](VM&, CallArgs&) -> Value { return Value((double)*tsp); });
         add("strftime", [tsp](VM&, CallArgs& a) -> Value {
             std::string fmt = strValue(arg(a, 0, "format"));
@@ -1729,10 +1729,10 @@ static ModuleObj* modDatetime(VM& vm) {
         auto secs = std::make_shared<double>(days * 86400 + seconds);
         auto* inst = new InstanceObj(); inst->cls = tdCls.cls;
         auto add = [&](const char* n, NativeFunction f) {
-            auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->attrs[n] = Value(fn); };
+            auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->attrs[internUid(n)] = Value(fn); };
         add("total_seconds", [secs](VM&, CallArgs&) -> Value { return Value(*secs); });
-        inst->attrs["days"] = Value((int64_t)(*secs / 86400));
-        inst->attrs["seconds"] = Value((int64_t)laxFmod(*secs, 86400));
+        inst->attrs[internUid("days")] = Value((int64_t)(*secs / 86400));
+        inst->attrs[internUid("seconds")] = Value((int64_t)laxFmod(*secs, 86400));
         return Value(inst);
     });
     return m;

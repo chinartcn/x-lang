@@ -198,6 +198,13 @@ struct IRModuleEntry {
 struct IRProgram {
     std::vector<IRConst> consts;
     std::vector<std::string> names;      // 名字池
+    // 与 names 平行的全局名字 id（进程内唯一的小整数，见 obj.h internUid）。
+    // 属性访问的热路径只需要这个 id —— 不必每次重算字符串哈希。
+    std::vector<uint32_t> nameIds;
+    // 字符串常量对象缓存（元素是 StrObj*，这里用 void* 以免 ir.h 依赖 obj.h）。
+    // 由 VM::run 一次性初始化成 consts.size() 个空槽，之后只在槽内做发布，
+    // 不改变 vector 本身 —— 所以 goroutine 并发读也安全。
+    mutable std::vector<void*> strCache;
     std::vector<IRFunc> funcs;
     std::vector<IRClass> classes;
     std::vector<IRModuleEntry> modules;
@@ -213,6 +220,7 @@ struct IRProgram {
     // 查找/创建
     uint32_t addConst(const IRConst& c);     // 去重
     uint32_t addName(const std::string& n);
+    void finalizeNameIds();                  // 反序列化后补齐 nameIds
     uint32_t addFunc(IRFunc f);
 };
 

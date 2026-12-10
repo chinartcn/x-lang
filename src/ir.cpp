@@ -1,5 +1,6 @@
 // ir.cpp - IR 指令解码、序列化、反汇编
 #include "ir.h"
+#include "obj.h"   // internUid：名字 id 与运行时共用一张表
 
 namespace lax {
 
@@ -304,7 +305,15 @@ uint32_t IRProgram::addName(const std::string& n) {
     for (size_t i = 0; i < names.size(); i++)
         if (names[i] == n) return (uint32_t)i;
     names.push_back(n);
+    nameIds.push_back(internUid(n));
     return (uint32_t)(names.size() - 1);
+}
+
+// 反序列化的程序没有经过 addName，需要补一次（每个名字 intern 一次，
+// 之后属性访问就只和整数打交道）。
+void IRProgram::finalizeNameIds() {
+    nameIds.resize(names.size());
+    for (size_t i = 0; i < names.size(); i++) nameIds[i] = internUid(names[i]);
 }
 uint32_t IRProgram::addFunc(IRFunc f) {
     funcs.push_back(std::move(f));
@@ -585,6 +594,7 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
         m.name = r.str();
         if (ver >= 3) m.path = r.str();
     }
+    p.finalizeNameIds();
     return p;
 }
 

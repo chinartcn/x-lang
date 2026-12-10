@@ -69,6 +69,7 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 |----|------|
 | `consts` | 常量池：`None` / bool / int / double / string，构建时去重 |
 | `names` | 名字池：全局变量名、属性名、关键字参数名 |
+| `nameIds` | 与 `names` 平行：每个名字的**全局 id**（`internUid`，进程内唯一小整数），编译期填好 |
 | `funcs` | 函数表：字节码、参数/局部/cell/free 数量、反射元数据、行号表 |
 | `classes` | 类表：类体函数索引、标志（`CF_INTERFACE` / `CF_ENUM`）、接口列表、注解 |
 | `modules` | 模块表：内置模块或文件模块入口函数 |
@@ -98,6 +99,12 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 运行时值 `Value` 是 16 字节的 tagged union：`tag`（`NONE/BOOL/INT/FLOAT/OBJ`）+ 8 字节载荷（bool / int64 / double / `Obj*`）。标量直接内联，对象通过侵入式引用计数管理。
 
 `ObjType` 定义了 str、list、tuple、dict、set、range、func、class、instance、bound method、cell、generator、iterator、file、module、code、slice、pattern、regex match、exception、token、ast node、arg parser、channel、bytearray/bytes（`ByteArrayObj`，`uint8_t` 连续存储）等对象类型。容器方法以静态表形式注册（`obj.cpp`），属性访问走统一路径。
+
+**名字 id。** 实例属性表与模块全局表的键不是 `std::string`，而是 `internUid(name)` 得到的 32 位整数。名字在编译期就知道，`IRProgram::nameIds` 在构建/反序列化时一次性翻译，运行期 `LOAD_ATTR` / `STORE_ATTR` / `LOAD_GLOBAL` 只碰整数——不再每次重算字符串哈希、不再比较字符串。这是属性/全局访问的主要成本所在，采样证实占原运行时间 10% 以上。慢路径（反射、`getattr`、内建模块注册）仍按字符串调用，内部 intern 一次。
+
+**内建方法的单例派发。** `lst.append` 这类方法在"方法调用"语义下（`LOAD_METHOD`）不分配绑定对象：`loadAttr` 回传 `(派发函数, self)`，`CALL_METHOD` 把 `self` 作为第 0 个位置参数压入，派发函数取回后转调真实实现。派发函数按 `(类型, 方法)` 在全局开放寻址表里缓存（键是主表 `NativeMethod` 节点的地址，读路径无锁），一次分配、永久复用。值的取值语义（`x.append` 存下来再调用）仍走每次分配的 `BoundMethod`。
+
+**字符串常量缓存。** `IRProgram::strCache` 为每个字符串常量留一个 `void*` 槽（元素是 `StrObj*`），首次推送时 `new` 并在槽内用 CAS 发布；缓存持有一份常驻引用，所以已发布对象永不释放，goroutine 并发读也安全。
 
 ### 4.3 JIT
 

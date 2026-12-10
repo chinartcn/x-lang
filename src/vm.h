@@ -32,26 +32,41 @@ struct Frame {
     //         临时设置它，让那些函数用 O(1) 的下标操作而不是 resize。
     int64_t spHint = -1;
 
-    // 值栈操作（解释器与 JIT 助手共用，两条路径都是 O(1)）
-    // 解释器路径（spHint<0）内联成一次 back()+pop_back()；
-    // JIT 路径（spHint>=0）转到 vm.cpp 里的 out-of-line 实现。
-    Value stackPop() {
-        if (spHint >= 0) return stackPopHint();
+    // 值栈操作。两条路径都内联在这里：
+    //   解释器帧（spHint<0）：vector 的 back()/pop_back()/push_back()
+    //   JIT 帧（spHint>=0）：定长槽区 + 显式高度，纯下标读写
+    // 采样的第一版把 JIT 路径留在 vm.cpp（out-of-line），每次 push/pop 都是
+    // 一次跨 TU 函数调用，占运行时间 6.4%，内联后归零。
+    __attribute__((always_inline)) Value stackPop() {
+        if (spHint >= 0) {
+            // 释放引用并清空槽：槽里可能还留着已转移所有权的值，
+            // 重复 decref 会导致 double free。
+            if (spHint == 0) throw RuntimeError("内部错误：值栈下溢");
+            size_t i = (size_t)--spHint;
+            Value v = std::move(stack[i]);
+            stack[i] = Value();
+            return v;
+        }
         Value v = std::move(stack.back());
         stack.pop_back();
         return v;
     }
-    void stackPush(const Value& v) {
-        if (spHint >= 0) { stackPushHint(v); return; }
+    __attribute__((always_inline)) void stackPush(const Value& v) {
+        if (spHint >= 0) {
+            size_t i = (size_t)spHint++;
+            if (i >= stack.size()) throw RuntimeError("内部错误：值栈溢出");
+            stack[i] = v;
+            return;
+        }
         stack.push_back(v);
     }
-    Value& stackPeek() {
-        if (spHint >= 0) return stackPeekHint();
+    __attribute__((always_inline)) Value& stackPeek() {
+        if (spHint >= 0) {
+            if (spHint == 0) throw RuntimeError("内部错误：值栈下溢");
+            return stack[(size_t)spHint - 1];
+        }
         return stack.back();
     }
-    Value stackPopHint();
-    void stackPushHint(const Value& v);
-    Value& stackPeekHint();
 
     // 读写操作数
     uint8_t rdU8() { return fn->code[ip++]; }
@@ -112,6 +127,11 @@ public:
     // ---- 单条指令语义（解释器主循环与 JIT 助手共用同一份实现）----
     // 传进来的操作数已由调用方从指令流读出，ip 也已越过操作数。
     void opPushStrConst(Frame& f, uint32_t idx);
+    // 名字索引 → 全局名字 id（编译期已算好，O(1)；nameIds 缺失时退回 intern）
+    uint32_t nameIdOf(uint32_t nameIdx) const {
+        const auto& ids = prog->nameIds;
+        return nameIdx < ids.size() ? ids[nameIdx] : internUid(prog->names[nameIdx]);
+    }
     void opLoadAttr(Frame& f, uint32_t nameIdx);
     void opStoreAttr(Frame& f, uint32_t nameIdx);
     void opLoadMethod(Frame& f, uint32_t nameIdx);

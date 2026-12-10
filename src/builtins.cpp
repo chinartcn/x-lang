@@ -31,7 +31,7 @@ static ModuleObj* globalsFromValue(const Value& v) {
         auto* d = v.as<DictObj>();
         for (auto& [k, val] : d->entries)
             if (k.isObj() && k.u.obj->type == ObjType::Str)
-                m->attrs[strValue(k)] = val;
+                m->attrs[internUid(strValue(k))] = val;
         return m;
     }
     return nullptr;
@@ -43,7 +43,7 @@ static void syncGlobalsToValue(ModuleObj* m, const Value& v) {
     auto* d = v.as<DictObj>();
     std::lock_guard<std::mutex> lk(m->mu);
     for (auto& [k, val] : m->attrs)
-        d->set(Value(new StrObj(k)), val);
+        d->set(Value(new StrObj(uidName(k))), val);
 }
 
 static double toD(const Value& v) {
@@ -574,7 +574,7 @@ void registerBuiltins(VM& vm) {
         if (!m) return Value(d);
         std::lock_guard<std::mutex> lk(m->mu);
         for (auto& kv : m->attrs)
-            d->set(Value(new StrObj(kv.first)), kv.second);
+            d->set(Value(new StrObj(uidName(kv.first))), kv.second);
         return Value(d);
     });
     vm.registerBuiltin("compile", [](VM& vm2, CallArgs& a) -> Value {
@@ -643,7 +643,7 @@ void registerBuiltins(VM& vm) {
             if (a.pos.size() >= 2) {
                 Value self = a.pos[0];
                 if (self.isObj() && self.u.obj->type == ObjType::Instance)
-                    self.as<InstanceObj>()->attrs["value"] = a.pos[1];
+                    self.as<InstanceObj>()->attrs[internUid("value")] = a.pos[1];
             }
             return Value();
         };
@@ -689,7 +689,7 @@ void registerBuiltins(VM& vm) {
 }
 
 // ---------------------------------------------------------------- 内置模块创建
-static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->attrs[k] = v; }
+static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->attrs[internUid(k)] = v; }
 
 // 满血标准库扩展（stdlib.cpp）：优先接管升级/新增的模块；返回 nullptr 走下方原有实现
 ModuleObj* createExtendedModule(VM& vm, const std::string& name);

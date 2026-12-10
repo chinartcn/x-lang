@@ -479,7 +479,7 @@ std::string strValue(const Value& v) {
             if (o->type == ObjType::Instance) {
                 auto* inst = v.as<InstanceObj>();
                 if (inst->cls && inst->cls->isException) {
-                    auto it = inst->attrs.find("message");
+                    auto it = inst->attrs.find(internUid("message"));
                     if (it != inst->attrs.end()) return strValue(it->second);
                 }
                 if (inst->cls) {
@@ -792,7 +792,7 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
         auto* inst = container.as<InstanceObj>();
         // 结构化绑定/通用键访问：Instance 的 attrs 作为下标目标
         if (idx.isObj() && idx.u.obj->type == ObjType::Str) {
-            auto it = inst->attrs.find(idx.as<StrObj>()->s);
+            auto it = inst->attrs.find(internUid(idx.as<StrObj>()->s));
             if (it != inst->attrs.end()) { out = it->second; return true; }
         }
         // __getitem__ 方法（类方法或实例属性上注册的）
@@ -803,7 +803,7 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             if (it != inst->cls->methods.end()) { getter = it->second; hasGetter = true; }
         }
         if (!hasGetter) {
-            auto it = inst->attrs.find("__getitem__");
+            auto it = inst->attrs.find(internUid("__getitem__"));
             if (it != inst->attrs.end()) { getter = it->second; hasGetter = true; }
         }
         if (hasGetter) {
@@ -2013,19 +2013,19 @@ const std::unordered_map<std::string, NativeMethod>& objMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
         {"get", [](VM&, Value self, CallArgs& a) -> Value {
             auto* inst = self.as<InstanceObj>();
-            auto it = inst->attrs.find(strValue(a.get("name", 0, Value())));
+            auto it = inst->attrs.find(internUid(strValue(a.get("name", 0, Value()))));
             if (it != inst->attrs.end()) return it->second;
             return a.get("default", 1, Value());
         }},
         {"set", [](VM&, Value self, CallArgs& a) -> Value {
             auto* inst = self.as<InstanceObj>();
-            inst->attrs[strValue(a.get("name", 0, Value()))] = a.get("value", 1, Value());
+            inst->attrs[internUid(strValue(a.get("name", 0, Value())))] = a.get("value", 1, Value());
             return Value();
         }},
         {"keys", [](VM&, Value self, CallArgs&) -> Value {
             auto* r = new ListObj();
             for (auto& [k, v] : self.as<InstanceObj>()->attrs)
-                r->items.push_back(Value(makeStr(k)));
+                r->items.push_back(Value(makeStr(uidName(k))));
             return Value(r);
         }},
     };
@@ -2109,6 +2109,124 @@ const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t) {
         default: return nullptr;
     }
 }
+
+// ---------------------------------------------------------------- 名字表
+// 属性名/全局名 → 进程内唯一小整数（uid）。编译期名字已知，程序加载时
+// 一次性翻译（IRProgram::nameIds），运行期属性访问只碰整数 —— 不再
+// 重算字符串哈希、不再比较字符串。采样里这部分原本占 10% 以上。
+namespace {
+constexpr uint32_t kMaxUid = 1u << 16;
+std::mutex g_uidMu;
+std::unordered_map<std::string, uint32_t> g_uidMap;
+std::deque<std::string> g_uidNames;        // deque：push_back 不搬元素，引用稳定
+const std::string* g_uidArr[kMaxUid];      // 发布后的只读视图（读路径无锁）
+std::atomic<uint32_t> g_uidCount{0};
+}   // namespace
+
+uint32_t internUid(const std::string& s) {
+    std::lock_guard<std::mutex> lk(g_uidMu);
+    auto it = g_uidMap.find(s);
+    if (it != g_uidMap.end()) return it->second;
+    uint32_t id = g_uidCount.load(std::memory_order_relaxed);
+    if (id >= kMaxUid) return 0;           // 不可能发生（>6 万个不同名字）
+    g_uidNames.push_back(s);
+    const std::string* p = &g_uidNames.back();
+    g_uidMap.emplace(*p, id);
+    g_uidArr[id] = p;
+    // 最后发布计数：读者看到 count > id 时，g_uidArr[id] 一定已就绪
+    g_uidCount.store(id + 1, std::memory_order_release);
+    return id;
+}
+
+const std::string& uidName(uint32_t id) {
+    static const std::string kEmpty;
+    if (id >= g_uidCount.load(std::memory_order_acquire)) return kEmpty;
+    const std::string* p = g_uidArr[id];
+    return p ? *p : kEmpty;
+}
+
+// ---------------------------------------------------------------- 内建方法的单例派发
+// `lst.append` 这类内建方法，旧实现每次 LOAD_METHOD 都要 new 一个 FuncObj，
+// 并把 self 捕获进 std::function（捕获量 > 16 字节 → 一次堆分配 + 一次释放）。
+// 采样里 malloc/free 合计 6.3%，几乎全来自这里。
+//
+// 现在改成：每种 (类型, 方法) 只造一个派发函数对象，调用约定为
+//   LOAD_METHOD 压 (派发函数, self) + CALL_METHOD 把 self 当第 0 个位置参数
+// 派发函数把第 0 个参数取回当 self，再转调真实实现 —— 与原"捕获 self 的
+// 闭包"语义逐位等价（原来 CALL_METHOD 传的 self 标记是 None，不进参数表；
+// 现在 self 进参数表后立刻被取出，真实实现看到的 CallArgs 一模一样）。
+//
+// 缓存键用主表里 NativeMethod 节点的地址：unordered_map 的节点独立分配、
+// rehash 不动它，而每个 (类型, 方法) 的节点地址唯一且稳定。这样查缓存
+// 不需要任何字符串哈希 —— 只做一次指针散列 + 一次比较。
+namespace {
+
+constexpr size_t kStubCap = 8192;
+
+struct StubEntry {
+    std::atomic<const void*> key{nullptr};
+    std::atomic<FuncObj*> val{nullptr};
+};
+
+StubEntry g_stubTable[kStubCap];
+std::mutex g_stubMu;
+
+inline size_t stubHash(const void* p) {
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x *= 0x9E3779B97F4A7C15ull;
+    return (size_t)(x >> 45) & (kStubCap - 1);
+}
+
+FuncObj* makeStub(const std::string& name, const NativeMethod& m) {
+    auto* nf = new FuncObj();
+    nf->name = name;
+    nf->native = [m](VM& v, CallArgs& ca) -> Value {
+        if (ca.pos.empty())
+            throw RuntimeError(strfmt("TypeError: 内建方法调用缺少 self"));
+        Value self = std::move(ca.pos.front());
+        ca.pos.erase(ca.pos.begin());
+        return m(v, self, ca);
+    };
+    return nf;
+}
+
+// nodeKey：主表里该方法的 NativeMethod 节点地址（调用方已 find 到）
+// 返回的指针是「交给调用方接管」的一份引用（配合 Value(Obj*) 的接管语义），
+// 缓存表自己另外长期持有一份。少了这一步，调用方的 Value 一析构就把对象删掉，
+// 表里留下悬垂指针 —— 第二次访问同一条方法就会拿到已释放的内存。
+FuncObj* stubFor(const void* nodeKey, const std::string& name, const NativeMethod& m) {
+    const size_t h = stubHash(nodeKey);
+    for (size_t i = 0; i < kStubCap; i++) {
+        size_t idx = (h + i) & (kStubCap - 1);
+        const void* k = g_stubTable[idx].key.load(std::memory_order_acquire);
+        if (k == nodeKey) {
+            FuncObj* f = g_stubTable[idx].val.load(std::memory_order_relaxed);
+            f->incref();
+            return f;
+        }
+        if (!k) break;   // 空槽：没命中，转去插入
+    }
+    std::lock_guard<std::mutex> lk(g_stubMu);
+    for (size_t i = 0; i < kStubCap; i++) {
+        size_t idx = (h + i) & (kStubCap - 1);
+        const void* k = g_stubTable[idx].key.load(std::memory_order_relaxed);
+        if (k == nodeKey) {
+            FuncObj* f = g_stubTable[idx].val.load(std::memory_order_relaxed);
+            f->incref();
+            return f;
+        }
+        if (!k) {
+            FuncObj* f = makeStub(name, m);   // rc=1：给调用方
+            f->incref();                      // rc=2：缓存表长期持有
+            g_stubTable[idx].val.store(f, std::memory_order_relaxed);
+            g_stubTable[idx].key.store(nodeKey, std::memory_order_release);
+            return f;
+        }
+    }
+    return makeStub(name, m);   // 表满：退化成每次新建（不致错）
+}
+
+}   // namespace
 
 // ---------------------------------------------------------------- 特殊类型方法表
 // 正则 Pattern
@@ -2507,9 +2625,15 @@ static Value fieldValueToValue(const ast::FieldValue& v, std::shared_ptr<void> a
 }
 
 bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
-              Value* methodSelf) {
+              Value* methodSelf, uint32_t uid) {
+    // 名字 id：热路径由调用方预计算（VM::nameIdOf），这里只兜底慢路径。
+    // 下面所有"是不是 __class__ / __dict__"的判断都用整数比较 ——
+    // 它们是每次属性访问都要过的第一道关，字符串比较会白白吃掉几个百分点。
+    if (uid == 0xFFFFFFFFu) uid = internUid(name);
+    static const uint32_t kUidClass = internUid("__class__");
+    static const uint32_t kUidDict = internUid("__dict__");
     if (!obj.isObj()) {
-        if (name == "__class__") {
+        if (uid == kUidClass) {
             if (obj.isInt()) { out = builtinTypeClass(ObjType::Int); return true; }
             if (obj.isFloat()) { out = builtinTypeClass(ObjType::Float); return true; }
             if (obj.isBool()) { out = builtinTypeClass(ObjType::Bool); return true; }
@@ -2520,6 +2644,12 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             auto& t = intMethods();
             auto it = t.find(name);
             if (it != t.end()) {
+                if (methodSelf) {
+                    // 方法调用：复用单例派发函数（self 由调用方压栈传入）
+                    out = Value(stubFor(&it->second, name, it->second));
+                    *methodSelf = obj;
+                    return true;
+                }
                 NativeMethod m = it->second;
                 auto* nf = new FuncObj();
                 nf->name = name;
@@ -2532,6 +2662,11 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             auto& t = floatMethods();
             auto it = t.find(name);
             if (it != t.end()) {
+                if (methodSelf) {
+                    out = Value(stubFor(&it->second, name, it->second));
+                    *methodSelf = obj;
+                    return true;
+                }
                 NativeMethod m = it->second;
                 auto* nf = new FuncObj();
                 nf->name = name;
@@ -2543,7 +2678,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         return false;
     }
     Obj* o = obj.u.obj;
-    if (name == "__class__") {
+    if (uid == kUidClass) {
         if (o->type == ObjType::Instance) {
             out = Value(static_cast<InstanceObj*>(o)->cls);
             return true;
@@ -2558,7 +2693,8 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     switch (o->type) {
         case ObjType::Instance: {
             auto* inst = static_cast<InstanceObj*>(o);
-            auto it = inst->attrs.find(name);
+            const uint32_t key = (uid != 0xFFFFFFFFu) ? uid : internUid(name);
+            auto it = inst->attrs.find(key);
             if (it != inst->attrs.end()) { out = it->second; return true; }
             if (inst->cls) {
                 std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
@@ -2626,7 +2762,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
                         if (self.u.obj->type == ObjType::ExceptionObj)
                             self.as<ExceptionObj>()->message = strValue(msg);
                         else if (self.u.obj->type == ObjType::Instance)
-                            self.as<InstanceObj>()->attrs["message"] = Value(makeStr(strValue(msg)));
+                            self.as<InstanceObj>()->attrs[internUid("message")] = Value(makeStr(strValue(msg)));
                     }
                     return Value();
                 };
@@ -2759,15 +2895,22 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         }
         default: break;
     }
-    if (name == "__dict__" && o->type == ObjType::Instance) {
+    if (uid == kUidDict && o->type == ObjType::Instance) {
         auto* d = new DictObj();
-        for (auto& [k, v] : static_cast<InstanceObj*>(o)->attrs) d->set(Value(makeStr(k)), v);
+        for (auto& [k, v] : static_cast<InstanceObj*>(o)->attrs)
+            d->set(Value(makeStr(uidName(k))), v);
         out = Value(d);
         return true;
     }
     if (auto* table = methodsForType(o->type)) {
         auto it = table->find(name);
         if (it != table->end()) {
+            if (methodSelf) {
+                // 方法调用：复用单例派发函数，省掉每次 new FuncObj + 闭包捕获
+                out = Value(stubFor(&it->second, name, it->second));
+                *methodSelf = obj;
+                return true;
+            }
             NativeMethod m = it->second;
             auto* nf = new FuncObj();
             nf->name = name;
@@ -2779,13 +2922,15 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     return false;
 }
 
-void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v) {
+void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v,
+               uint32_t uid) {
     if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
-        obj.as<InstanceObj>()->attrs[name] = v;
+        const uint32_t key = (uid != 0xFFFFFFFFu) ? uid : internUid(name);
+        obj.as<InstanceObj>()->attrs[key] = v;
         return;
     }
     if (obj.isObj() && obj.u.obj->type == ObjType::Module) {
-        obj.as<ModuleObj>()->attrs[name] = v;
+        obj.as<ModuleObj>()->attrs[uid] = v;
         return;
     }
     if (obj.isObj() && obj.u.obj->type == ObjType::Class) {
@@ -2795,11 +2940,12 @@ void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v
     vm.runtimeError(strfmt("类型 '", typeNameOf(obj), "' 的属性不可赋值"));
 }
 
-void delAttr(VM& vm, const Value& obj, const std::string& name) {
+void delAttr(VM& vm, const Value& obj, const std::string& name, uint32_t uid) {
     if (obj.isObj()) {
         if (obj.u.obj->type == ObjType::Instance) {
             auto* inst = obj.as<InstanceObj>();
-            if (inst->attrs.erase(name)) return;
+            const uint32_t key = (uid != 0xFFFFFFFFu) ? uid : internUid(name);
+            if (inst->attrs.erase(key)) return;
             vm.runtimeError(strfmt("AttributeError: '", typeNameOf(obj),
                                    "' 没有属性 '", name, "'"));
         }
@@ -2832,7 +2978,7 @@ std::vector<std::string> dirOf(const Value& v) {
     switch (o->type) {
         case ObjType::Instance: {
             auto* inst = v.as<InstanceObj>();
-            for (auto& [k, x] : inst->attrs) out.push_back(k);
+            for (auto& [k, x] : inst->attrs) out.push_back(uidName(k));
             std::function<void(ClassObj*)> walk = [&](ClassObj* c) {
                 for (auto& [k, x] : c->methods) out.push_back(k);
                 for (auto& [k, x] : c->attrs) out.push_back(k);
@@ -2850,7 +2996,7 @@ std::vector<std::string> dirOf(const Value& v) {
             break;
         }
         case ObjType::Module: {
-            for (auto& [k, x] : v.as<ModuleObj>()->attrs) out.push_back(k);
+            for (auto& [k, x] : v.as<ModuleObj>()->attrs) out.push_back(uidName(k));
             break;
         }
         default: {
@@ -2875,7 +3021,7 @@ static bool unboxValue(const Value& v, Value& out) {
         if (inst->cls && inst->cls->isBuiltin &&
             (inst->cls->name == "Integer" || inst->cls->name == "Double" ||
              inst->cls->name == "Boolean" || inst->cls->name == "String")) {
-            auto it = inst->attrs.find("value");
+            auto it = inst->attrs.find(internUid("value"));
             if (it != inst->attrs.end()) { out = it->second; return true; }
         }
     }
@@ -3343,7 +3489,7 @@ Value makeIterator(VM& vm, const Value& v) {
                     fn = find(inst->cls);
                 }
                 if (fn.isNone()) {
-                    auto it3 = inst->attrs.find("__iter__");
+                    auto it3 = inst->attrs.find(internUid("__iter__"));
                     if (it3 != inst->attrs.end()) fn = it3->second;
                 }
                 if (!fn.isNone()) {
@@ -3782,7 +3928,7 @@ static bool typeCheckOne(VM& vm, const std::string& desc0In, const Value& v) {
         if (v.isObj() && v.u.obj->type == ObjType::Instance) {
             auto* bi = v.as<InstanceObj>();
             if (bi->cls && bi->cls->isBuiltin && bi->cls->name == desc) {
-                auto it = bi->attrs.find("value");
+                auto it = bi->attrs.find(internUid("value"));
                 if (it != bi->attrs.end()) return typeCheckOne(vm, desc, it->second);
             }
         }
@@ -4024,7 +4170,7 @@ std::string exceptionToString(const Value& exc) {
     if (o->type == ObjType::Instance) {
         auto* inst = exc.as<InstanceObj>();
         std::string tn = inst->cls ? inst->cls->name : "Exception";
-        auto it = inst->attrs.find("message");
+        auto it = inst->attrs.find(internUid("message"));
         std::string m = (it != inst->attrs.end()) ? strValue(it->second) : "";
         return m.empty() ? tn : tn + ": " + m;
     }

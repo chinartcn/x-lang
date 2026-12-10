@@ -10,6 +10,12 @@ namespace lax {
 struct VM;
 struct Frame;
 
+// 属性/全局名 → 进程内唯一小整数 id。属性名在编译期就是已知的，
+// 程序加载时一次性翻译成 id，于是属性访问的热路径不必每次重算
+// 字符串哈希、也不比较字符串（采样里这块占 10% 以上）。
+uint32_t internUid(const std::string& s);
+const std::string& uidName(uint32_t id);
+
 // 调用参数（位置 + 关键字）
 struct CallArgs {
     std::vector<Value> pos;
@@ -99,7 +105,9 @@ struct ModuleObj : Obj {
     // 源码路径（文件模块 / 主脚本），供回溯显示"错在哪个文件"。
     // 内置模块为空（它们没有帧，不会出现在回溯里）。
     std::string path;
-    std::unordered_map<std::string, Value> attrs;
+    // 键是全局名字 id（internUid），不是字符串：模块级名字的读写是整个
+    // 解释/JIT 热路径上最高频的操作之一（OP_LOAD_GLOBAL 每次访问一个全局）。
+    std::unordered_map<uint32_t, Value> attrs;
     // 全局命名空间可被 goroutine 并发读写（OP_LOAD_GLOBAL / OP_STORE_GLOBAL），
     // 用锁保护 attrs，避免 map rehash 与 find 的数据竞争。
     mutable std::mutex mu;
@@ -107,31 +115,38 @@ struct ModuleObj : Obj {
     // 线程安全的全局读写。单线程程序（g_sharedRefs 未置位）不加锁：
     // 全局名在热路径上被反复读（每个模块级常量/函数引用），一次
     // uncontended mutex 也要两趟原子操作，实测占比可观。
-    bool getGlobal(const std::string& k, Value& out) const {
+    bool getGlobalUid(uint32_t uid, Value& out) const {
         if (!g_sharedRefs.load(std::memory_order_relaxed)) {
-            auto it = attrs.find(k);
+            auto it = attrs.find(uid);
             if (it == attrs.end()) return false;
             out = it->second;
             return true;
         }
         std::lock_guard<std::mutex> lk(mu);
-        auto it = attrs.find(k);
+        auto it = attrs.find(uid);
         if (it == attrs.end()) return false;
         out = it->second;   // 拷贝（incref）在锁内完成
         return true;
     }
-    void setGlobal(const std::string& k, const Value& v) {
+    void setGlobalUid(uint32_t uid, const Value& v) {
         if (!g_sharedRefs.load(std::memory_order_relaxed)) {
-            attrs[k] = v;
+            attrs[uid] = v;
             return;
         }
         std::lock_guard<std::mutex> lk(mu);
-        attrs[k] = v;       // 赋值（decref/incref）在锁内完成
+        attrs[uid] = v;     // 赋值（decref/incref）在锁内完成
+    }
+    // 便捷重载：调用方只有字符串（内建模块注册、反射等慢路径）
+    bool getGlobal(const std::string& k, Value& out) const {
+        return getGlobalUid(internUid(k), out);
+    }
+    void setGlobal(const std::string& k, const Value& v) {
+        setGlobalUid(internUid(k), v);
     }
     // 删除全局绑定（del 语句），返回删除的条目数
     size_t delGlobal(const std::string& k) {
         std::lock_guard<std::mutex> lk(mu);
-        return attrs.erase(k);
+        return attrs.erase(internUid(k));
     }
 };
 
@@ -184,8 +199,15 @@ struct ClassObj : Obj {
 struct InstanceObj : Obj {
     static const ObjType TYPE = ObjType::Instance;
     ClassObj* cls = nullptr;
-    std::unordered_map<std::string, Value> attrs;
+    // 键是全局名字 id（internUid），不是字符串：实例属性读写是整条
+    // 解释/JIT 热路径上最高频的操作。
+    std::unordered_map<uint32_t, Value> attrs;
     InstanceObj() : Obj(ObjType::Instance) {}
+    // 慢路径便捷接口（内部 intern 一次）；热路径直接把 uid 传下去。
+    Value* findAttr(const std::string& n) {
+        auto it = attrs.find(internUid(n));
+        return it == attrs.end() ? nullptr : &it->second;
+    }
 };
 
 struct BoundMethodObj : Obj {
@@ -438,12 +460,16 @@ bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out)
 // methodSelf != nullptr 时，表示调用方是"方法调用"语义（LOAD_METHOD）：
 // 命中类的实例方法时直接回传 (函数对象, self)，**不分配 BoundMethodObj**。
 // 否则（默认 nullptr）回传绑定好的 BoundMethod 对象。
+// uid 是名字的全局 id（见 internUid）；传 UINT32_MAX 表示"调用方没预计算"，
+// 函数内部会 intern 一次。热路径（VM::opLoadAttr 等）总是传预计算值。
 bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
-              Value* methodSelf = nullptr);
+              Value* methodSelf = nullptr, uint32_t uid = 0xFFFFFFFFu);
 // 属性写入
-void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v);
+void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v,
+               uint32_t uid = 0xFFFFFFFFu);
 // 属性删除（del obj.attr）
-void delAttr(VM& vm, const Value& obj, const std::string& name);
+void delAttr(VM& vm, const Value& obj, const std::string& name,
+             uint32_t uid = 0xFFFFFFFFu);
 // dir() 支持
 std::vector<std::string> dirOf(const Value& v);
 
