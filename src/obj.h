@@ -104,8 +104,16 @@ struct ModuleObj : Obj {
     // 用锁保护 attrs，避免 map rehash 与 find 的数据竞争。
     mutable std::mutex mu;
     ModuleObj(std::string n) : Obj(ObjType::Module), name(std::move(n)) {}
-    // 线程安全的全局读写
+    // 线程安全的全局读写。单线程程序（g_sharedRefs 未置位）不加锁：
+    // 全局名在热路径上被反复读（每个模块级常量/函数引用），一次
+    // uncontended mutex 也要两趟原子操作，实测占比可观。
     bool getGlobal(const std::string& k, Value& out) const {
+        if (!g_sharedRefs.load(std::memory_order_relaxed)) {
+            auto it = attrs.find(k);
+            if (it == attrs.end()) return false;
+            out = it->second;
+            return true;
+        }
         std::lock_guard<std::mutex> lk(mu);
         auto it = attrs.find(k);
         if (it == attrs.end()) return false;
@@ -113,6 +121,10 @@ struct ModuleObj : Obj {
         return true;
     }
     void setGlobal(const std::string& k, const Value& v) {
+        if (!g_sharedRefs.load(std::memory_order_relaxed)) {
+            attrs[k] = v;
+            return;
+        }
         std::lock_guard<std::mutex> lk(mu);
         attrs[k] = v;       // 赋值（decref/incref）在锁内完成
     }
@@ -423,7 +435,11 @@ bool truthy(const Value& v);
 // 对象方法查找（含内建类型方法表、类方法绑定）
 bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out);
 // 属性读取（LOAD_ATTR 共用）
-bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out);
+// methodSelf != nullptr 时，表示调用方是"方法调用"语义（LOAD_METHOD）：
+// 命中类的实例方法时直接回传 (函数对象, self)，**不分配 BoundMethodObj**。
+// 否则（默认 nullptr）回传绑定好的 BoundMethod 对象。
+bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
+              Value* methodSelf = nullptr);
 // 属性写入
 void storeAttr(VM& vm, const Value& obj, const std::string& name, const Value& v);
 // 属性删除（del obj.attr）

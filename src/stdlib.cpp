@@ -1250,28 +1250,92 @@ static ModuleObj* modCollections(VM& vm) {
         return Value(inst);
     });
     vm.registerBuiltinInModule(m, "deque", [&vm](VM&, CallArgs& a) -> Value {
-        auto items = std::make_shared<std::vector<Value>>(collect(vm, arg(a, 0, "iterable")));
+        std::vector<Value> init;
+        Value src0 = a.get("iterable", 0);
+        if (!src0.isNone()) init = collect(vm, src0);
+        // 用 std::deque 而不是 std::vector：popleft 必须是 O(1)
+        //（BFS 里 vector 的 erase(begin()) 会把整个队列搬一遍 → O(n²)）
+        auto items = std::make_shared<std::deque<Value>>(init.begin(), init.end());
         int64_t maxlen = a.has("maxlen") ? (int64_t)num(a.get("maxlen", 1)) : -1;
+        while (maxlen > 0 && (int64_t)items->size() > maxlen) items->pop_front();
         auto* inst = new InstanceObj(); inst->cls = dequeCls.cls;
         auto add = [&](const char* n, NativeFunction f) {
             auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->attrs[n] = Value(fn); };
-        add("append", [items, maxlen](VM&, CallArgs& a) -> Value {
+        auto trim = [items, maxlen](bool fromBack) {
+            if (maxlen > 0 && (int64_t)items->size() > maxlen) {
+                if (fromBack) items->pop_front();
+                else items->pop_back();
+            }
+        };
+        add("append", [items, trim](VM&, CallArgs& a) -> Value {
             items->push_back(arg(a, 0, "x"));
-            if (maxlen > 0 && (int64_t)items->size() > maxlen) items->erase(items->begin());
+            trim(true);
             return Value(); });
-        add("appendleft", [items, maxlen](VM&, CallArgs& a) -> Value {
-            items->insert(items->begin(), arg(a, 0, "x"));
-            if (maxlen > 0 && (int64_t)items->size() > maxlen) items->pop_back();
+        add("appendleft", [items, trim](VM&, CallArgs& a) -> Value {
+            items->push_front(arg(a, 0, "x"));
+            trim(false);
+            return Value(); });
+        add("extend", [items, trim](VM& vm2, CallArgs& a) -> Value {
+            for (auto& x : collect(vm2, arg(a, 0, "iterable"))) { items->push_back(x); trim(true); }
+            return Value(); });
+        add("extendleft", [items, trim](VM& vm2, CallArgs& a) -> Value {
+            for (auto& x : collect(vm2, arg(a, 0, "iterable"))) { items->push_front(x); trim(false); }
             return Value(); });
         add("pop", [items](VM&, CallArgs&) -> Value {
             if (items->empty()) throw RuntimeError("pop from empty deque");
             Value v = items->back(); items->pop_back(); return v; });
         add("popleft", [items](VM&, CallArgs&) -> Value {
             if (items->empty()) throw RuntimeError("popleft from empty deque");
-            Value v = items->front(); items->erase(items->begin()); return v; });
+            Value v = items->front(); items->pop_front(); return v; });
         add("clear", [items](VM&, CallArgs&) -> Value { items->clear(); return Value(); });
+        add("reverse", [items](VM&, CallArgs&) -> Value {
+            std::reverse(items->begin(), items->end()); return Value(); });
+        add("rotate", [items](VM&, CallArgs& a) -> Value {
+            if (items->empty()) return Value();
+            int64_t n = (int64_t)num(arg(a, 0, "n", Value((int64_t)1)));
+            int64_t sz = (int64_t)items->size();
+            n %= sz;
+            if (n < 0) n += sz;
+            if (n) std::rotate(items->begin(), items->end() - n, items->end());
+            return Value(); });
+        add("remove", [items, &vm](VM& vm2, CallArgs& a) -> Value {
+            Value x = arg(a, 0, "x");
+            for (auto it = items->begin(); it != items->end(); ++it)
+                if (eqValues(vm2, *it, x)) { items->erase(it); return Value(); }
+            throw RuntimeError(strfmt("ValueError: deque.remove(", reprValue(x), "): 元素不存在")); });
+        add("count", [items, &vm](VM& vm2, CallArgs& a) -> Value {
+            Value x = arg(a, 0, "x");
+            int64_t n = 0;
+            for (auto& v : *items) if (eqValues(vm2, v, x)) n++;
+            return Value(n); });
+        add("index", [items, &vm](VM& vm2, CallArgs& a) -> Value {
+            Value x = arg(a, 0, "x");
+            for (size_t i = 0; i < items->size(); i++)
+                if (eqValues(vm2, (*items)[i], x)) return Value((int64_t)i);
+            throw RuntimeError(strfmt("ValueError: deque.index(", reprValue(x), "): 元素不存在")); });
+
+        add("to_list", [items](VM&, CallArgs&) -> Value {
+            return listOf(std::vector<Value>(items->begin(), items->end())); });
         add("__len__", [items](VM&, CallArgs&) -> Value { return Value((int64_t)items->size()); });
-        add("to_list", [items](VM&, CallArgs&) -> Value { return listOf(*items); });
+        add("__iter__", [items](VM&, CallArgs&) -> Value {
+            return listOf(std::vector<Value>(items->begin(), items->end())); });
+        add("__getitem__", [items](VM&, CallArgs& a) -> Value {
+            int64_t raw = (int64_t)num(arg(a, 0, "i"));
+            int64_t n = (int64_t)items->size();
+            int64_t i = raw < 0 ? raw + n : raw;
+            if (i < 0 || i >= n)
+                throw RuntimeError(strfmt("IndexError: deque 下标越界: ", raw));
+            return (*items)[(size_t)i]; });
+        add("maxlen", [maxlen](VM&, CallArgs&) -> Value {
+            return maxlen > 0 ? Value(maxlen) : Value(); });
+        add("__repr__", [items, &vm](VM& vm2, CallArgs&) -> Value {
+            std::string out = "deque([";
+            for (size_t i = 0; i < items->size(); i++) {
+                if (i) out += ", ";
+                out += reprValue((*items)[i]);
+            }
+            out += "])";
+            return Value(new StrObj(out)); });
         return Value(inst);
     });
     return m;

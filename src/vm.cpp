@@ -160,6 +160,46 @@ static Value runtimeErrorToException(const RuntimeError& e) {
     return makeException("RuntimeError", msg);
 }
 
+void VM::profDump() const {
+    std::vector<std::pair<uint64_t, std::string>> rows;
+    for (auto& [fn, e] : profData)
+        rows.push_back({e.insns, strfmt(fn->name.empty() ? "<module>" : fn->name,
+                                        "  calls=", e.calls, " insns=", e.insns)});
+    std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    uint64_t total = 0;
+    for (auto& r : rows) total += r.first;
+    fprintf(stderr, "\n== 指令数剖析（总计 %llu）==\n", (unsigned long long)total);
+    for (size_t i = 0; i < rows.size() && i < 20; i++)
+        fprintf(stderr, "%5.1f%%  %s\n", 100.0 * rows[i].first / (total ? total : 1),
+                rows[i].second.c_str());
+    std::vector<std::pair<uint64_t, int>> ops;
+    for (int i = 0; i < 256; i++) if (profOps[i]) ops.push_back({profOps[i], i});
+    std::sort(ops.begin(), ops.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    fprintf(stderr, "\n== 指令频次 ==\n");
+    for (auto& [cnt, opc] : ops) {
+        if (cnt * 1000 < total) break;
+        fprintf(stderr, "%5.1f%%  %s\n", 100.0 * cnt / total, opName((uint8_t)opc));
+    }
+}
+
+bool VM::truthyOf(const Value& v) {
+    if (!v.isObj() || v.u.obj->type != ObjType::Instance) return v.isTrue();
+    auto* inst = v.as<InstanceObj>();
+    // 实例：__bool__ → __len__ → 默认真
+    if (inst->attrs.empty() && !inst->cls) return true;
+    Value fn;
+    if (loadAttr(*this, v, "__bool__", fn) && fn.isObj() && fn.u.obj->type != ObjType::NoneType) {
+        CallArgs ca;
+        return callValue(fn, ca).isTrue();
+    }
+    fn = Value();
+    if (loadAttr(*this, v, "__len__", fn) && fn.isObj() && fn.u.obj->type != ObjType::NoneType) {
+        CallArgs ca;
+        return callValue(fn, ca).isTrue();
+    }
+    return true;
+}
+
 void VM::throwException(const Value& exc) {
     throw RaisedException(exc);
 }
@@ -201,8 +241,316 @@ static Value normalizeExceptionValue(const Value& v) {
                               typeNameOf(v)));
 }
 
+
+// ---------------------------------------------------------------- 单条指令语义
+// 解释器主循环与 JIT 助手共用这些函数：语义只写一份，避免两边行为漂移
+// （JIT 里每条"辅助指令"都是直接调这里，和解释器逐条执行完全等价）。
+Value Frame::stackPopHint() {
+    if (spHint >= 0) {
+        // JIT 帧：定长槽区 + 显式高度。释放引用并清空槽（槽里可能还留着
+        // 已转移所有权的值，重复 decref 会导致 double free）。
+        if (spHint == 0) throw RuntimeError("内部错误：值栈下溢");
+        size_t i = (size_t)--spHint;
+        Value v = std::move(stack[i]);
+        stack[i] = Value();
+        return v;
+    }
+    Value v = std::move(stack.back());
+    stack.pop_back();
+    return v;
+}
+
+void Frame::stackPushHint(const Value& v) {
+    if (spHint >= 0) {
+        size_t i = (size_t)spHint++;
+        if (i >= stack.size()) throw RuntimeError("内部错误：值栈溢出");
+        stack[i] = v;
+        return;
+    }
+    stack.push_back(v);
+}
+
+Value& Frame::stackPeekHint() {
+    if (spHint >= 0) {
+        if (spHint == 0) throw RuntimeError("内部错误：值栈下溢");
+        return stack[(size_t)spHint - 1];
+    }
+    return stack.back();
+}
+
+namespace {
+// 解释器帧（spHint < 0）走内联的 vector 语义；JIT 帧（spHint >= 0）转调
+// Frame::stackPop/stackPush。把热路径内联在这里，避免每条 push/pop 一次函数调用。
+inline Value opPop(Frame& f) {
+    if (f.spHint >= 0) return f.stackPop();
+    Value v = std::move(f.stack.back());
+    f.stack.pop_back();
+    return v;
+}
+inline void opPush(Frame& f, const Value& v) {
+    if (f.spHint >= 0) { f.stackPush(v); return; }
+    f.stack.push_back(v);
+}
+inline Value& opPeek(Frame& f) {
+    if (f.spHint >= 0) return f.stackPeek();
+    return f.stack.back();
+}
+}   // namespace
+
+void VM::opPushStrConst(Frame& f, uint32_t idx) {
+    // 注意：这里不能共享缓存的 StrObj —— goroutine 是真实线程，
+    // 惰性写缓存会产生数据竞争（曾导致 double free）。每次新建，
+    // 引用计数天然线程安全；实测共享缓存对总耗时没有可测影响。
+    opPush(f, Value(new StrObj(prog->consts[idx].s)));
+}
+
+void VM::opLoadAttr(Frame& f, uint32_t nameIdx) {
+    const std::string& name = prog->names[nameIdx];
+    Value obj = opPop(f);
+    Value out;
+    if (!loadAttr(*this, obj, name, out)) {
+        // __getattr__ fallback：实例的自定义类可定义 __getattr__
+        if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
+            auto* inst = obj.as<InstanceObj>();
+            if (inst->cls) {
+                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                    auto it = c->methods.find("__getattr__");
+                    if (it != c->methods.end()) {
+                        BoundMethodObj* bm = new BoundMethodObj();
+                        bm->self = obj;
+                        bm->func = it->second;
+                        Value bmv(bm);
+                        CallArgs ca;
+                        ca.pos.push_back(Value(makeStr(name)));
+                        out = callValue(bmv, ca);
+                        return true;
+                    }
+                    for (auto* b : c->bases) if (find(b)) return true;
+                    return false;
+                };
+                if (inst->cls && find(inst->cls)) { opPush(f, out); return; }
+            }
+        }
+        throw RuntimeError(strfmt("AttributeError: '", typeNameOf(obj),
+                                  "' 没有属性 '", name, "'"));
+    }
+    opPush(f, out);
+}
+
+void VM::opStoreAttr(Frame& f, uint32_t nameIdx) {
+    Value v = opPop(f);
+    Value obj = opPop(f);
+    storeAttr(*this, obj, prog->names[nameIdx], v);
+}
+
+void VM::opLoadMethod(Frame& f, uint32_t nameIdx) {
+    const std::string& name = prog->names[nameIdx];
+    Value obj = opPop(f);
+    Value out;
+    Value self;   // 免分配的 self 回传（类的实例方法）
+    if (!loadAttr(*this, obj, name, out, &self))
+        throw RuntimeError(strfmt("AttributeError: '", typeNameOf(obj),
+                                  "' 没有属性 '", name, "'"));
+    if (!self.isNone()) {
+        // 类方法：直接把 (函数, self) 压栈，跳过 BoundMethodObj 的分配
+        opPush(f, out);
+        opPush(f, self);
+        return;
+    }
+    if (out.isObj() && out.u.obj->type == ObjType::BoundMethod) {
+        auto* bm = out.as<BoundMethodObj>();
+        opPush(f, bm->func);
+        opPush(f, bm->self);
+    } else if (out.isObj() && out.u.obj->type == ObjType::Func &&
+               out.as<FuncObj>()->fn == nullptr) {
+        // native 方法（self 已闭包捕获）→ 标记无 self
+        opPush(f, out);
+        opPush(f, Value());
+    } else {
+        // 普通属性值
+        opPush(f, out);
+        opPush(f, Value());
+    }
+}
+
+void VM::opLoadIndex(Frame& f) {
+    Value idx = opPop(f);
+    Value container = opPop(f);
+    Value out;
+    getIndex(*this, container, idx, out);
+    opPush(f, out);
+}
+
+void VM::opStoreIndex(Frame& f) {
+    Value v = opPop(f);
+    Value idx = opPop(f);
+    Value container = opPop(f);
+    setIndex(*this, container, idx, v);
+}
+
+void VM::opLoadCell(Frame& f, uint16_t i) {
+    if (i >= f.cells.size()) throw RuntimeError("内部错误：cell 越界");
+    opPush(f, f.cells[i].isObj() ? f.cells[i].as<CellObj>()->v : f.cells[i]);
+}
+
+void VM::opStoreCell(Frame& f, uint16_t i) {
+    if (i >= f.cells.size()) throw RuntimeError("内部错误：cell 越界");
+    if (f.cells[i].isObj() && f.cells[i].u.obj->type == ObjType::Cell)
+        f.cells[i].as<CellObj>()->v = opPop(f);
+    else
+        f.cells[i] = opPop(f);
+}
+
+void VM::opLoadDeref(Frame& f, uint16_t i) {
+    if (i >= f.derefs.size()) throw RuntimeError("内部错误：自由变量越界");
+    opPush(f, f.derefs[i].isObj() && f.derefs[i].u.obj->type == ObjType::Cell
+                 ? f.derefs[i].as<CellObj>()->v
+                 : f.derefs[i]);
+}
+
+void VM::opStoreDeref(Frame& f, uint16_t i) {
+    if (i >= f.derefs.size()) throw RuntimeError("内部错误：自由变量越界");
+    if (f.derefs[i].isObj() && f.derefs[i].u.obj->type == ObjType::Cell)
+        f.derefs[i].as<CellObj>()->v = opPop(f);
+    else
+        f.derefs[i] = opPop(f);
+}
+
+void VM::opGetIter(Frame& f) {
+    Value v = opPop(f);
+    opPush(f, makeIterator(*this, v));
+}
+
+bool VM::opForIter(Frame& f) {
+    Value& itv = opPeek(f);
+    Value item;
+    bool has = false;
+    bool more = iterNext(*this, itv, item, has);
+    if (more) { opPush(f, item); return true; }
+    Value it = opPop(f);     // 迭代器耗尽：弹出（it 析构时释放引用）
+    (void)it;
+    return false;
+}
+
+// MAKE_FUNCTION：把栈上的默认值 + 自由变量表组装成闭包对象。
+// 解释器从 frame.ip 读操作数，JIT 用 opMakeFunction(ipOff) 从字节码重读，
+// 两者都落到这里 —— 只有一份语义。
+void VM::makeFunctionCore(Frame& f, uint32_t fidx, uint16_t nDefaults,
+                          const std::vector<uint32_t>& freeIdx) {
+    auto* fo = new FuncObj();
+    fo->fn = &prog->funcs[fidx];
+    fo->ownerProg = prog;                  // 记录所属程序，供跨程序调用切换上下文
+    fo->ownerProgRef = f.progRef;          // 持有程序，避免动态程序被释放
+    fo->name = fo->fn->name;
+    fo->module = f.module;
+    // 默认值（栈上，最后一个在顶）
+    std::vector<Value> defs(nDefaults);
+    for (int i = nDefaults - 1; i >= 0; i--) defs[(size_t)i] = f.stackPop();
+    fo->defaults = std::move(defs);
+    fo->cells = collectCells(f, freeIdx, *prog);
+    // 反射元数据
+    for (size_t i = 0; i < fo->fn->local_names.size() && i < fo->fn->n_params; i++) {
+        uint32_t ni = fo->fn->local_names[i];
+        fo->paramNames.push_back(ni == UINT32_MAX ? "" : names()[ni]);
+        uint32_t ai = i < fo->fn->param_anno_idx.size() ? fo->fn->param_anno_idx[i]
+                                                        : UINT32_MAX;
+        fo->paramAnnos.push_back(ai == UINT32_MAX ? "" : prog->consts[ai].s);
+    }
+    if (fo->fn->return_anno_idx != UINT32_MAX)
+        fo->returnAnno = prog->consts[fo->fn->return_anno_idx].s;
+    if (fo->fn->doc_idx != UINT32_MAX)
+        fo->doc = prog->consts[fo->fn->doc_idx].s;
+    fo->typeParams = fo->fn->type_params;
+    f.stackPush(Value(fo));
+}
+
+// JIT 用：直接按指令偏移解码操作数（不动 frame.ip）。
+// 布局：op(1) fidx(4) nDefaults(2) nFree(2) freeIdx(4*nFree)
+void VM::opMakeFunction(Frame& f, uint32_t ipOff) {
+    const uint8_t* p = f.fn->code.data() + ipOff;
+    auto rd32 = [&](size_t o) {
+        return (uint32_t)p[o] | ((uint32_t)p[o + 1] << 8) | ((uint32_t)p[o + 2] << 16) |
+               ((uint32_t)p[o + 3] << 24);
+    };
+    auto rd16 = [&](size_t o) { return (uint16_t)(p[o] | (p[o + 1] << 8)); };
+    const uint32_t fidx = rd32(1);
+    const uint16_t nDefaults = rd16(5);
+    const uint16_t nFree = rd16(7);
+    std::vector<uint32_t> freeIdx(nFree);
+    for (uint16_t i = 0; i < nFree; i++) freeIdx[i] = rd32(9 + (size_t)i * 4);
+    makeFunctionCore(f, fidx, nDefaults, freeIdx);
+}
+
+void VM::opBuildContainer(Frame& f, uint8_t op, uint16_t n) {
+    switch (op) {
+        case OP_BUILD_LIST: {
+            auto* l = new ListObj();
+            l->items.resize(n);
+            for (int i = n - 1; i >= 0; i--) l->items[i] = opPop(f);
+            opPush(f, Value(l));
+            return;
+        }
+        case OP_BUILD_TUPLE: {
+            auto* t = new TupleObj();
+            t->items.resize(n);
+            for (int i = n - 1; i >= 0; i--) t->items[i] = opPop(f);
+            opPush(f, Value(t));
+            return;
+        }
+        case OP_BUILD_SET: {
+            auto* st = new SetObj();
+            std::vector<Value> tmp(n);
+            for (int i = n - 1; i >= 0; i--) tmp[i] = opPop(f);
+            for (auto& v : tmp) st->add(v);
+            opPush(f, Value(st));
+            return;
+        }
+        case OP_BUILD_DICT: {
+            auto* d = new DictObj();
+            std::vector<Value> tmp((size_t)n * 2);
+            for (int i = (int)n * 2 - 1; i >= 0; i--) tmp[(size_t)i] = opPop(f);
+            for (uint16_t i = 0; i < n; i++) d->set(tmp[i * 2], tmp[i * 2 + 1]);
+            opPush(f, Value(d));
+            return;
+        }
+        default: throw RuntimeError("内部错误：未知容器构造");
+    }
+}
+
+void VM::opUnpack(Frame& f, uint16_t n) {
+    Value seq = opPop(f);
+    std::vector<Value> items;
+    if (seq.isObj() && seq.u.obj->type == ObjType::List)
+        items = seq.as<ListObj>()->items;
+    else if (seq.isObj() && seq.u.obj->type == ObjType::Tuple)
+        items = seq.as<TupleObj>()->items;
+    else if (seq.isObj() && seq.u.obj->type == ObjType::Str) {
+        for (char c : seq.as<StrObj>()->s)
+            items.push_back(Value(new StrObj(std::string(1, c))));
+    } else if (seq.isObj() && seq.u.obj->type == ObjType::Set) {
+        items = seq.as<SetObj>()->items;
+    } else {
+        Value it = makeIterator(*this, seq);
+        Value item;
+        bool has = false;
+        while (iterNext(*this, it, item, has)) items.push_back(item);
+    }
+    if (items.size() != n)
+        throw RuntimeError(strfmt("解包错误：期望 ", n, " 个值，得到 ", items.size()));
+    // 最左在栈顶
+    for (int i = (int)n - 1; i >= 0; i--) opPush(f, items[(size_t)i]);
+}
+
 Value VM::execute(Frame& frame) {
     const IRFunc& fn = *frame.fn;
+    // 剖析：本帧执行的指令数（剖析关闭时零成本）
+    uint64_t profInsns = 0;
+    struct ProfGuard {
+        VM* vm; const IRFunc* fn; uint64_t* n;
+        ~ProfGuard() {
+            if (vm->profOn) { auto& e = vm->profData[fn]; e.calls++; e.insns += *n; }
+        }
+    } profGuard{this, &fn, &profInsns};
     const auto& code = fn.code;
     const auto& consts = prog->consts;
     const auto& names = prog->names;
@@ -229,6 +577,7 @@ Value VM::execute(Frame& frame) {
             }
             frame.insnIp = frame.ip;
             uint8_t op = code[frame.ip++];
+            if (profOn) profInsns++;   // 剖析计数（LAX_PROF=1 时才有意义）
             switch (op) {
                 case OP_NOP: break;
                 case OP_POP: {
@@ -255,7 +604,7 @@ Value VM::execute(Frame& frame) {
                         case KC_BOOL: push(Value(c.b)); break;
                         case KC_INT: push(Value(c.i)); break;
                         case KC_FLOAT: push(Value(c.d)); break;
-                        case KC_STR: push(Value(new StrObj(c.s))); break;
+                        case KC_STR: opPushStrConst(frame, idx); break;
                     }
                     break;
                 }
@@ -271,38 +620,10 @@ Value VM::execute(Frame& frame) {
                     frame.locals[i] = pop();
                     break;
                 }
-                case OP_LOAD_CELL: {
-                    uint16_t i = frame.rdU16();
-                    if (i >= frame.cells.size()) throw RuntimeError("内部错误：cell 越界");
-                    push(frame.cells[i].isObj() ? frame.cells[i].as<CellObj>()->v : frame.cells[i]);
-                    break;
-                }
-                case OP_STORE_CELL: {
-                    uint16_t i = frame.rdU16();
-                    if (i >= frame.cells.size()) throw RuntimeError("内部错误：cell 越界");
-                    if (frame.cells[i].isObj() && frame.cells[i].u.obj->type == ObjType::Cell)
-                        frame.cells[i].as<CellObj>()->v = pop();
-                    else
-                        frame.cells[i] = pop();
-                    break;
-                }
-                case OP_LOAD_DEREF: {
-                    uint16_t i = frame.rdU16();
-                    if (i >= frame.derefs.size()) throw RuntimeError("内部错误：自由变量越界");
-                    push(frame.derefs[i].isObj() && frame.derefs[i].u.obj->type == ObjType::Cell
-                             ? frame.derefs[i].as<CellObj>()->v
-                             : frame.derefs[i]);
-                    break;
-                }
-                case OP_STORE_DEREF: {
-                    uint16_t i = frame.rdU16();
-                    if (i >= frame.derefs.size()) throw RuntimeError("内部错误：自由变量越界");
-                    if (frame.derefs[i].isObj() && frame.derefs[i].u.obj->type == ObjType::Cell)
-                        frame.derefs[i].as<CellObj>()->v = pop();
-                    else
-                        frame.derefs[i] = pop();
-                    break;
-                }
+                case OP_LOAD_CELL: opLoadCell(frame, frame.rdU16()); break;
+                case OP_STORE_CELL: opStoreCell(frame, frame.rdU16()); break;
+                case OP_LOAD_DEREF: opLoadDeref(frame, frame.rdU16()); break;
+                case OP_STORE_DEREF: opStoreDeref(frame, frame.rdU16()); break;
                 case OP_LOAD_GLOBAL: {
                     uint32_t ni = frame.rdU32();
                     const std::string& name = names[ni];
@@ -338,86 +659,11 @@ Value VM::execute(Frame& frame) {
                     delIndex(*this, container, idx);
                     break;
                 }
-                case OP_LOAD_ATTR: {
-                    uint32_t ni = frame.rdU32();
-                    Value obj = pop();
-                    Value out;
-                    if (!loadAttr(*this, obj, names[ni], out)) {
-                        // __getattr__ fallback：实例的自定义类可定义 __getattr__
-                        if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
-                            auto* inst = obj.as<InstanceObj>();
-                            if (inst->cls) {
-                                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                                    auto it = c->methods.find("__getattr__");
-                                    if (it != c->methods.end()) {
-                                        BoundMethodObj* bm = new BoundMethodObj();
-                                        bm->self = obj;
-                                        bm->func = it->second;
-                                        Value bmv(bm);
-                                        CallArgs ca;
-                                        ca.pos.push_back(Value(makeStr(names[ni])));
-                                        out = callValue(bmv, ca);
-                                        return true;
-                                    }
-                                    for (auto* b : c->bases) if (find(b)) return true;
-                                    return false;
-                                };
-                                if (inst->cls && find(inst->cls)) { push(out); break; }
-                            }
-                        }
-                        throw RuntimeError(strfmt("AttributeError: '", typeNameOf(obj),
-                                                  "' 没有属性 '", names[ni], "'"));
-                    }
-                    push(out);
-                    break;
-                }
-                case OP_STORE_ATTR: {
-                    uint32_t ni = frame.rdU32();
-                    Value v = pop();
-                    Value obj = pop();
-                    storeAttr(*this, obj, names[ni], v);
-                    break;
-                }
-                case OP_LOAD_METHOD: {
-                    uint32_t ni = frame.rdU32();
-                    Value obj = pop();
-                    Value out;
-                    if (loadAttr(*this, obj, names[ni], out)) {
-                        if (out.isObj() && out.u.obj->type == ObjType::BoundMethod) {
-                            auto* bm = out.as<BoundMethodObj>();
-                            push(bm->func);
-                            push(bm->self);
-                        } else if (out.isObj() && out.u.obj->type == ObjType::Func &&
-                                   out.as<FuncObj>()->fn == nullptr) {
-                            // native 方法（self 已闭包捕获）→ 标记无 self
-                            push(out);
-                            push(Value());
-                        } else {
-                            // 普通属性值
-                            push(out);
-                            push(Value());
-                        }
-                    } else {
-                        throw RuntimeError(strfmt("AttributeError: '", typeNameOf(obj),
-                                                  "' 没有属性 '", names[ni], "'"));
-                    }
-                    break;
-                }
-                case OP_LOAD_INDEX: {
-                    Value idx = pop();
-                    Value container = pop();
-                    Value out;
-                    getIndex(*this, container, idx, out);
-                    push(out);
-                    break;
-                }
-                case OP_STORE_INDEX: {
-                    Value v = pop();
-                    Value idx = pop();
-                    Value container = pop();
-                    setIndex(*this, container, idx, v);
-                    break;
-                }
+                case OP_LOAD_ATTR: opLoadAttr(frame, frame.rdU32()); break;
+                case OP_STORE_ATTR: opStoreAttr(frame, frame.rdU32()); break;
+                case OP_LOAD_METHOD: opLoadMethod(frame, frame.rdU32()); break;
+                case OP_LOAD_INDEX: opLoadIndex(frame); break;
+                case OP_STORE_INDEX: opStoreIndex(frame); break;
                 case OP_CALL: case OP_CALL_METHOD: case OP_CALL_EXPAND: {
                     uint16_t npos = frame.rdU16();
                     uint16_t nkw = frame.rdU16();
@@ -462,32 +708,7 @@ Value VM::execute(Frame& frame) {
                     uint16_t nFree = frame.rdU16();
                     std::vector<uint32_t> freeIdx(nFree);
                     for (uint16_t i = 0; i < nFree; i++) freeIdx[i] = frame.rdU32();
-
-                    auto* f = new FuncObj();
-                    f->fn = &prog->funcs[fidx];
-                    f->ownerProg = prog;   // 记录所属程序，供跨程序调用切换上下文
-                    f->ownerProgRef = frame.progRef;  // 持有程序，避免动态程序被释放
-                    f->name = f->fn->name;
-                    f->module = frame.module;
-                    // 默认值（栈上，最后一个在顶）
-                    std::vector<Value> defs(nDefaults);
-                    for (int i = nDefaults - 1; i >= 0; i--) defs[i] = pop();
-                    f->defaults = std::move(defs);
-                    f->cells = collectCells(frame, freeIdx, *prog);
-                    // 反射元数据
-                    for (size_t i = 0; i < f->fn->local_names.size() && i < f->fn->n_params; i++) {
-                        uint32_t ni = f->fn->local_names[i];
-                        f->paramNames.push_back(ni == UINT32_MAX ? "" : names[ni]);
-                        uint32_t ai = i < f->fn->param_anno_idx.size() ? f->fn->param_anno_idx[i]
-                                                                        : UINT32_MAX;
-                        f->paramAnnos.push_back(ai == UINT32_MAX ? "" : consts[ai].s);
-                    }
-                    if (f->fn->return_anno_idx != UINT32_MAX)
-                        f->returnAnno = consts[f->fn->return_anno_idx].s;
-                    if (f->fn->doc_idx != UINT32_MAX)
-                        f->doc = consts[f->fn->doc_idx].s;
-                    f->typeParams = f->fn->type_params;
-                    push(Value(f));
+                    makeFunctionCore(frame, fidx, nDefaults, freeIdx);
                     break;
                 }
                 case OP_MAKE_CLASS: case OP_MAKE_INTERFACE: {
@@ -553,40 +774,10 @@ Value VM::execute(Frame& frame) {
                     push(Value(cls));
                     break;
                 }
-                case OP_BUILD_LIST: {
-                    uint16_t n = frame.rdU16();
-                    auto* l = new ListObj();
-                    l->items.resize(n);
-                    for (int i = n - 1; i >= 0; i--) l->items[i] = pop();
-                    push(Value(l));
+                case OP_BUILD_LIST: case OP_BUILD_TUPLE:
+                case OP_BUILD_SET: case OP_BUILD_DICT:
+                    opBuildContainer(frame, op, frame.rdU16());
                     break;
-                }
-                case OP_BUILD_TUPLE: {
-                    uint16_t n = frame.rdU16();
-                    auto* t = new TupleObj();
-                    t->items.resize(n);
-                    for (int i = n - 1; i >= 0; i--) t->items[i] = pop();
-                    push(Value(t));
-                    break;
-                }
-                case OP_BUILD_SET: {
-                    uint16_t n = frame.rdU16();
-                    auto* s = new SetObj();
-                    std::vector<Value> tmp(n);
-                    for (int i = n - 1; i >= 0; i--) tmp[i] = pop();
-                    for (auto& v : tmp) s->add(v);
-                    push(Value(s));
-                    break;
-                }
-                case OP_BUILD_DICT: {
-                    uint16_t n = frame.rdU16();
-                    auto* d = new DictObj();
-                    std::vector<Value> tmp(n * 2);
-                    for (int i = n * 2 - 1; i >= 0; i--) tmp[i] = pop();
-                    for (uint16_t i = 0; i < n; i++) d->set(tmp[i * 2], tmp[i * 2 + 1]);
-                    push(Value(d));
-                    break;
-                }
                 case OP_BUILD_OBJECT: {
                     uint16_t n = frame.rdU16();
                     std::vector<uint32_t> nameIdx(n);
@@ -609,32 +800,7 @@ Value VM::execute(Frame& frame) {
                     push(Value(sl));
                     break;
                 }
-                case OP_UNPACK_SEQUENCE: {
-                    uint16_t n = frame.rdU16();
-                    Value seq = pop();
-                    std::vector<Value> items;
-                    if (seq.isObj() && seq.u.obj->type == ObjType::List)
-                        items = seq.as<ListObj>()->items;
-                    else if (seq.isObj() && seq.u.obj->type == ObjType::Tuple)
-                        items = seq.as<TupleObj>()->items;
-                    else if (seq.isObj() && seq.u.obj->type == ObjType::Str) {
-                        for (char c : seq.as<StrObj>()->s)
-                            items.push_back(Value(new StrObj(std::string(1, c))));
-                    } else if (seq.isObj() && seq.u.obj->type == ObjType::Set) {
-                        items = seq.as<SetObj>()->items;
-                    } else {
-                        // 通用迭代
-                        Value it = makeIterator(*this, seq);
-                        Value item;
-                        bool has = false;
-                        while (iterNext(*this, it, item, has)) items.push_back(item);
-                    }
-                    if (items.size() != n)
-                        throw RuntimeError(strfmt("解包错误：期望 ", n, " 个值，得到 ", items.size()));
-                    // 最左在栈顶
-                    for (int i = (int)n - 1; i >= 0; i--) push(items[i]);
-                    break;
-                }
+                case OP_UNPACK_SEQUENCE: opUnpack(frame, frame.rdU16()); break;
                 case OP_JUMP: {
                     int32_t rel = frame.rdI32();
                     frame.ip = (size_t)((int64_t)frame.ip + rel);
@@ -643,26 +809,26 @@ Value VM::execute(Frame& frame) {
                 case OP_JUMP_IF_FALSE: {
                     int32_t rel = frame.rdI32();
                     Value v = pop();
-                    if (!truthy(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
+                    if (!truthyOf(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
                     break;
                 }
                 case OP_JUMP_IF_TRUE: {
                     int32_t rel = frame.rdI32();
                     Value v = pop();
-                    if (truthy(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
+                    if (truthyOf(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
                     break;
                 }
                 case OP_JUMP_IF_FALSE_OR_POP: {
                     int32_t rel = frame.rdI32();
                     Value& v = stack.back();
-                    if (!truthy(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
+                    if (!truthyOf(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
                     else stack.pop_back();
                     break;
                 }
                 case OP_JUMP_IF_TRUE_OR_POP: {
                     int32_t rel = frame.rdI32();
                     Value& v = stack.back();
-                    if (truthy(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
+                    if (truthyOf(v)) frame.ip = (size_t)((int64_t)frame.ip + rel);
                     else stack.pop_back();
                     break;
                 }
@@ -679,7 +845,7 @@ Value VM::execute(Frame& frame) {
                 case OP_UNARY_INVERT: {
                     Value a = pop(), out;
                     if (op == OP_UNARY_NOT) {
-                        out = Value(!truthy(a));
+                        out = Value(!truthyOf(a));
                     } else if (op == OP_UNARY_POS) {
                         if (a.isNum()) out = a;
                         else throw RuntimeError(strfmt("不支持一元 +: ", typeNameOf(a)));
@@ -703,23 +869,10 @@ Value VM::execute(Frame& frame) {
                     push(out);
                     break;
                 }
-                case OP_GET_ITER: {
-                    Value v = pop();
-                    push(makeIterator(*this, v));
-                    break;
-                }
+                case OP_GET_ITER: opGetIter(frame); break;
                 case OP_FOR_ITER: {
                     int32_t rel = frame.rdI32();
-                    Value& itv = stack.back();
-                    Value item;
-                    bool has = false;
-                    bool more = iterNext(*this, itv, item, has);
-                    if (more) {
-                        push(item);
-                    } else {
-                        stack.pop_back();
-                        frame.ip = (size_t)((int64_t)frame.ip + rel);
-                    }
+                    if (!opForIter(frame)) frame.ip = (size_t)((int64_t)frame.ip + rel);
                     break;
                 }
                 case OP_RETURN: {
@@ -760,7 +913,7 @@ Value VM::execute(Frame& frame) {
                     Value msg;
                     if (hasMsg) msg = pop();
                     Value test = pop();
-                    if (!truthy(test)) {
+                    if (!truthyOf(test)) {
                         std::string m = hasMsg ? strValue(msg) : std::string("断言失败");
                         throw RuntimeError(strfmt("AssertionError: ", m));
                     }
@@ -923,6 +1076,8 @@ Value VM::execute(Frame& frame) {
                     if (isMethod && !selfMarker.isNone())
                         args.pos.insert(args.pos.begin(), selfMarker);
                     if (op == OP_GO) {
+                        // 线程即将出现：引用计数从此改走原子路径（见 value.h）
+                        g_sharedRefs.store(true, std::memory_order_relaxed);
                         // 结构化并发：创建带共享状态的任务，go 返回可 join 的句柄。
                         // 共享状态由 shared_ptr 持有，句柄丢弃也不影响任务完成。
                         auto state = std::make_shared<TaskState>();
@@ -1105,7 +1260,7 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                     if (arg.isObj() && arg.u.obj->type == ObjType::Str) return arg;
                     return Value(new StrObj(strValue(arg)));
                 }
-                if (n == "bool") return Value(truthy(arg));
+                if (n == "bool") return Value(truthyOf(arg));
                 if (n == "list") {
                     auto* l = new ListObj();
                     if (arg.isNone()) return Value(l);
@@ -1387,12 +1542,6 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
             if (need == 0) need = jit->stackSlots(&irf);
             if (need > frame.stack.size()) frame.stack.resize(need);
             Value jret;
-            if (getenv("LAX_JIT_TRACE")) {
-                fprintf(stderr, "[jit-call] args:");
-                for (size_t i = 0; i < args.pos.size(); i++)
-                    fprintf(stderr, " %s", reprValue(args.pos[i]).c_str());
-                fprintf(stderr, "\n");
-            }
             // JIT 路径不经过 execute()，必须在这里自行维护调用栈。
             // 注意：push 必须在 jf() 之前 —— 函数内部抛错时，backtrace()
             // 要能看到"当前帧"这一层，否则回溯会比解释器少一行。
@@ -1400,8 +1549,6 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
             int r = jf(this, &frame, &jret);
             if (r != 0 && lastBacktrace.empty()) lastBacktrace = backtrace();
             callStack.pop_back();
-            if (getenv("LAX_JIT_TRACE"))
-                fprintf(stderr, "[jit-call] ret=%s (r=%d)\n", reprValue(jret).c_str(), r);
             if (r == 0) return jret;
             // 助手捕获到的 x-lang 异常：JIT 帧已退出，这里重新抛出
             if (jitHasRaised()) {
@@ -1427,7 +1574,18 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
     size_t varargSlot = (size_t)-1, kwargsSlot = (size_t)-1;
     if (vararg) varargSlot = kwargs ? np - 2 : np - 1;
     if (kwargs) kwargsSlot = np - 1;
-    std::vector<bool> filled(np, false);
+    // 形参是否已绑定：≤64 个用位掩码（绝大多数函数），避免每次调用一次堆分配
+    uint64_t filledMask = 0;
+    std::vector<bool> filledBig;
+    const bool bigParams = np > 64;
+    if (bigParams) filledBig.assign(np, false);
+    auto isFilled = [&](size_t i) -> bool {
+        return bigParams ? (bool)filledBig[i] : ((filledMask >> i) & 1u) != 0;
+    };
+    auto setFilled = [&](size_t i) {
+        if (bigParams) filledBig[i] = true;
+        else filledMask |= (uint64_t)1 << i;
+    };
     if (!vararg && args.pos.size() > fixed)
         throw RuntimeError(strfmt("TypeError: 期望最多 ", fixed, " 个参数，得到 ",
                                   args.pos.size()));
@@ -1435,7 +1593,7 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
     size_t nPosDirect = std::min(args.pos.size(), fixed);
     for (size_t i = 0; i < nPosDirect; i++) {
         locals[i] = args.pos[i];
-        filled[i] = true;
+        setFilled(i);
     }
     // *args 打包（即使没有多余实参，也要绑定为空元组）
     if (vararg) {
@@ -1443,7 +1601,7 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
         for (size_t i = fixed; i < args.pos.size(); i++)
             t->items.push_back(args.pos[i]);
         locals[varargSlot] = Value(t);
-        filled[varargSlot] = true;
+        setFilled(varargSlot);
     }
     // **kwargs 收集
     auto* kwDict = kwargs ? new DictObj() : nullptr;
@@ -1459,18 +1617,18 @@ void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,
             if (vararg) continue;   // 忽略未知 kw（宽松）
             throw RuntimeError(strfmt("TypeError: 关键字参数 '", k, "' 无效"));
         }
-        if (filled[idx])
+        if (isFilled(idx))
             throw RuntimeError(strfmt("TypeError: 参数 '", k, "' 重复"));
         locals[idx] = v;
-        filled[idx] = true;
+        setFilled(idx);
     }
     if (kwDict) {
         locals[kwargsSlot] = Value(kwDict);
-        filled[kwargsSlot] = true;
+        setFilled(kwargsSlot);
     }
     size_t nDefaults = defaults.size();
     for (size_t i = 0; i < fixed; i++) {
-        if (filled[i]) continue;
+        if (isFilled(i)) continue;
         if (i >= fixed - nDefaults) {
             locals[i] = defaults[i - (fixed - nDefaults)];
         } else {

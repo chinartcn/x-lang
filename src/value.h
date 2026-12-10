@@ -30,16 +30,36 @@ enum class ObjType : uint8_t {
     Int, Float, Bool, NoneType,
 };
 
-// 所有堆对象基类：侵入式原子引用计数
-// 说明：goroutine 之间可能共享对象（如把同一个 list 传给多个 go），
-// 因此引用计数必须是原子的，否则 TSAN 能稳定复现 incref/decref 数据竞争。
+// 所有堆对象基类：侵入式引用计数
+// goroutine 之间可能共享对象（如把同一个 list 传给多个 go），此时引用计数
+// 必须是原子的，否则 TSAN 能稳定复现 incref/decref 数据竞争。
+// 全局开关：程序里一旦出现 go（真线程），引用计数必须切换到原子操作。
+// 单线程程序（绝大多数脚本）用普通加减就够 —— 这正是 CPython 的成本模型；
+// 而 x86 的 lock 前缀 RMW 实测占运行时间 10% 以上。
+// 写入时机：OP_GO 在创建线程**之前**置位，此后不再回退，因此
+// "先单线程非原子、后多线程原子" 的切换不会丢失任何一次计数修改。
+extern std::atomic<bool> g_sharedRefs;
+
 struct Obj {
     ObjType type;
     std::atomic<uint32_t> refcount;
     explicit Obj(ObjType t) : type(t), refcount(1) {}
     virtual ~Obj() = default;
-    void incref() { refcount.fetch_add(1, std::memory_order_relaxed); }
+    void incref() {
+        if (!g_sharedRefs.load(std::memory_order_relaxed)) {
+            refcount.store(refcount.load(std::memory_order_relaxed) + 1,
+                           std::memory_order_relaxed);
+            return;
+        }
+        refcount.fetch_add(1, std::memory_order_relaxed);
+    }
     void decref() {
+        if (!g_sharedRefs.load(std::memory_order_relaxed)) {
+            uint32_t n = refcount.load(std::memory_order_relaxed) - 1;
+            refcount.store(n, std::memory_order_relaxed);
+            if (n == 0) delete this;
+            return;
+        }
         // acq_rel：确保最后一个持有者看到其它线程对该对象的所有写入
         if (refcount.fetch_sub(1, std::memory_order_acq_rel) == 1)
             delete this;

@@ -70,7 +70,7 @@ extern "C" int lax_jit_unary(VM* vm, int op, Value* a) {
     try {
         Value out;
         if (op == OP_UNARY_NOT) {
-            out = Value(!a->isTrue());
+            out = Value(!vm->truthyOf(*a));
         } else if (op == OP_UNARY_POS) {
             if (a->isNum()) out = *a;
             else throw RuntimeError(strfmt("不支持一元 +: ", typeNameOf(*a)));
@@ -96,11 +96,26 @@ extern "C" int lax_jit_unary(VM* vm, int op, Value* a) {
 }
 
 // 真值判断（不改变槽）
-extern "C" int lax_jit_truthy(VM*, Value* v) { return v->isTrue() ? 1 : 0; }
+// 走 VM::truthyOf 而不是 Value::isTrue：实例的 __bool__ / __len__ 要能生效
+extern "C" int lax_jit_truthy(VM* vm, Value* v) {
+    try {
+        return vm->truthyOf(*v) ? 1 : 0;
+    } catch (XError& e) {
+        // 真值助手没法把错误码和布尔结果一起返回：记下错误，按真处理
+        g_jitError = e.what();
+        return 1;
+    }
+}
 
 // 真值判断并消费该槽：释放对象引用并清空槽
-extern "C" int lax_jit_truthy_pop(VM*, Value* v) {
-    int r = v->isTrue() ? 1 : 0;
+extern "C" int lax_jit_truthy_pop(VM* vm, Value* v) {
+    int r = 0;
+    try {
+        r = vm->truthyOf(*v) ? 1 : 0;
+    } catch (XError& e) {
+        g_jitError = e.what();
+        r = 1;
+    }
     if (v->tag == TAG_OBJ) v->u.obj->decref();
     v->tag = TAG_NONE;
     v->u.i = 0;
@@ -224,6 +239,109 @@ extern "C" int64_t lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, i
     }
 }
 
+// 通用辅助指令：语义直接复用 VM::opXxx（和解释器同一份实现）。
+// 约定：sp 为字节偏移；返回新的 sp（<0 = 出错）。
+//
+// 关键（性能）：frame->stack 在进入 JIT 前已被 VM resize 成定长槽区，
+// 这里**绝不 resize** —— 早先的实现每次助手调用都 resize(spN) + resize(cap)，
+// 那会把 spN 以上的所有槽析构/重建一遍，O(maxStack)/条指令，属性访问这种
+// 高频指令直接慢到比解释器还差。现在只设 frame->spHint = spN，让 VM::opXxx
+// 里的 stackPush/stackPop 直接按下标读写（O(1)），退出时恢复 -1。
+namespace {
+struct SpScope {
+    Frame* f;
+    explicit SpScope(Frame* fr, int64_t spN) : f(fr) { f->spHint = spN; }
+    ~SpScope() { f->spHint = -1; }
+};
+}   // namespace
+
+extern "C" int64_t lax_jit_op(VM* vm, Frame* f, int64_t sp, int64_t opAndOperand) {
+    try {
+        const uint32_t op = (uint32_t)(opAndOperand & 0xFF);
+        const uint32_t operand = (uint32_t)((uint64_t)opAndOperand >> 8);
+        const size_t cap = f->stack.size();
+        const int64_t spN = sp / 16;
+        if (spN < 0 || (size_t)spN > cap) {
+            g_jitError = "内部错误：值栈溢出";
+            return -1;
+        }
+        SpScope scope(f, spN);
+        switch (op) {
+            case OP_PUSH_CONST: vm->opPushStrConst(*f, operand); break;
+            case OP_LOAD_ATTR: vm->opLoadAttr(*f, operand); break;
+            case OP_STORE_ATTR: vm->opStoreAttr(*f, operand); break;
+            case OP_LOAD_METHOD: vm->opLoadMethod(*f, operand); break;
+            case OP_LOAD_INDEX: vm->opLoadIndex(*f); break;
+            case OP_STORE_INDEX: vm->opStoreIndex(*f); break;
+            case OP_LOAD_CELL: vm->opLoadCell(*f, (uint16_t)operand); break;
+            case OP_STORE_CELL: vm->opStoreCell(*f, (uint16_t)operand); break;
+            case OP_LOAD_DEREF: vm->opLoadDeref(*f, (uint16_t)operand); break;
+            case OP_STORE_DEREF: vm->opStoreDeref(*f, (uint16_t)operand); break;
+            case OP_GET_ITER: vm->opGetIter(*f); break;
+            case OP_BUILD_LIST: case OP_BUILD_TUPLE:
+            case OP_BUILD_SET: case OP_BUILD_DICT:
+                vm->opBuildContainer(*f, (uint8_t)op, (uint16_t)operand);
+                break;
+            case OP_UNPACK_SEQUENCE: vm->opUnpack(*f, (uint16_t)operand); break;
+            // operand 这里是"指令起始偏移"：nDefaults/nFree 是变长操作数，
+            // 由助手按 ipOff 重新解码（和 lax_jit_call 同一套做法）。
+            case OP_MAKE_FUNCTION: vm->opMakeFunction(*f, (uint32_t)operand); break;
+            case OP_DUP2: {
+                if (spN < 2) throw RuntimeError("内部错误：栈下溢");
+                Value a = f->stack[(size_t)spN - 2];
+                Value b = f->stack[(size_t)spN - 1];
+                f->stackPush(a);
+                f->stackPush(b);
+                break;
+            }
+            case OP_DELETE_INDEX: {
+                Value idx = f->stackPop();
+                Value container = f->stackPop();
+                delIndex(*vm, container, idx);
+                break;
+            }
+            case OP_DELETE_ATTR: {
+                Value obj = f->stackPop();
+                delAttr(*vm, obj, vm->names()[operand]);
+                break;
+            }
+            default:
+                g_jitError = "内部错误：JIT 不支持的辅助指令";
+                return -1;
+        }
+        if ((size_t)f->spHint > cap) { g_jitError = "内部错误：值栈溢出"; return -1; }
+        return (int64_t)f->spHint * 16;
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        return -1;
+    } catch (XError& e) {
+        g_jitError = e.what();
+        return -1;
+    }
+}
+
+// for 循环迭代：返回 (newsp << 1) | hasMore；-1 表示出错
+extern "C" int64_t lax_jit_for_iter(VM* vm, Frame* f, int64_t sp) {
+    try {
+        const size_t cap = f->stack.size();
+        const int64_t spN = sp / 16;
+        if (spN < 0 || (size_t)spN > cap) { g_jitError = "内部错误：值栈溢出"; return -1; }
+        SpScope scope(f, spN);
+        const bool more = vm->opForIter(*f);
+        if ((size_t)f->spHint > cap) { g_jitError = "内部错误：值栈溢出"; return -1; }
+        return (((int64_t)f->spHint * 16) << 1) | (more ? 1 : 0);
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        return -1;
+    } catch (XError& e) {
+        g_jitError = e.what();
+        return -1;
+    }
+}
+
+// 丢弃栈顶槽（`and`/`or` 未走分支时）
+extern "C" void lax_jit_drop(Value* v) { *v = Value(); }
+
 extern "C" const char* jitLastError() { return g_jitError.c_str(); }
 
 bool jitHasRaised() { return !g_jitRaised.isNone(); }
@@ -234,12 +352,30 @@ void jitTakeRaised(Value* out) {
 
 
 // ---------------------------------------------------------------- 支持的指令子集
+// 调试用：LAX_JIT_DENY=OP_XXX,OP_YYY 让这些指令不进 JIT（用于二分定位）
+static bool jitDenied(uint8_t op) {
+    static const char* deny = getenv("LAX_JIT_DENY");
+    if (!deny) return false;
+    std::string want = opName(op);
+    std::string list = deny;
+    size_t p = 0;
+    while (p <= list.size()) {
+        size_t q = list.find(',', p);
+        std::string tok = list.substr(p, q == std::string::npos ? std::string::npos : q - p);
+        if (tok == want) return true;
+        if (q == std::string::npos) break;
+        p = q + 1;
+    }
+    return false;
+}
+
 bool jitSupports(const IRFunc& fn) {
     const auto& code = fn.code;
     size_t ip = 0;
     while (ip < code.size()) {
         DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
         if (d.op == OP__COUNT) return false;
+        if (jitDenied(d.op)) return false;
         switch (d.op) {
             case OP_PUSH_CONST: {
                 if (d.u32a == UINT32_MAX) return false;
@@ -256,8 +392,24 @@ bool jitSupports(const IRFunc& fn) {
             case OP_COMPARE_EQ: case OP_COMPARE_NE:
             case OP_COMPARE_LT: case OP_COMPARE_LE:
             case OP_COMPARE_GT: case OP_COMPARE_GE:
+            case OP_COMPARE_IS: case OP_COMPARE_IS_NOT:
+            case OP_COMPARE_IN: case OP_COMPARE_NOT_IN:
             case OP_UNARY_NEG: case OP_UNARY_POS: case OP_UNARY_NOT:
             case OP_STORE_LOCAL:
+            case OP_NOP:
+            // 以下走"通用辅助指令"：属性/下标/cell/容器/解包/迭代，
+            // 每一步都调 VM::opXxx（解释器同一份语义），不会与解释器漂移。
+            case OP_LOAD_ATTR: case OP_STORE_ATTR: case OP_LOAD_METHOD:
+            case OP_LOAD_INDEX: case OP_STORE_INDEX:
+            case OP_LOAD_CELL: case OP_STORE_CELL:
+            case OP_LOAD_DEREF: case OP_STORE_DEREF:
+            case OP_GET_ITER: case OP_FOR_ITER:
+            case OP_BUILD_LIST: case OP_BUILD_TUPLE:
+            case OP_BUILD_SET: case OP_BUILD_DICT:
+            case OP_UNPACK_SEQUENCE:
+            case OP_MAKE_FUNCTION:
+            case OP_JUMP_IF_FALSE_OR_POP: case OP_JUMP_IF_TRUE_OR_POP:
+            case OP_DUP2: case OP_DELETE_INDEX: case OP_DELETE_ATTR:
                 break;
             // 函数调用。CALL_EXPAND 会按可迭代对象展开参数，实际个数运行期
             // 才确定，栈上界无法静态计算 → 不进入 JIT（留给解释器）。
@@ -270,6 +422,9 @@ bool jitSupports(const IRFunc& fn) {
             case OP_RETURN:
                 break;
             default:
+                if (getenv("LAX_JIT_STATS"))
+                    fprintf(stderr, "[jit] %s 含不支持的指令 %s\n",
+                            fn.name.c_str(), opName(d.op));
                 return false;
         }
         ip += d.length;
@@ -300,49 +455,114 @@ static bool hasLoop(const IRFunc& fn) {
 }
 
 // ---------------------------------------------------------------- 栈深计算
+// 沿控制流做数据流分析求"最大栈深"（JIT 用它预留 frame->stack 的槽位）。
+// 早先的实现只是线性累加，遇到分支/循环就会低估，助手一 push_back 就可能让
+// vector 重新分配、JIT 缓存的 R_STACK 变悬空指针 —— 这里按 CFG 正确求解。
+static int insnStackEffect(const DecodedInsn& d, const uint8_t* code, size_t ip) {
+    switch (d.op) {
+        case OP_PUSH_CONST: case OP_LOAD_LOCAL: case OP_LOAD_GLOBAL:
+        case OP_LOAD_CELL: case OP_LOAD_DEREF:
+            return 1;
+        case OP_DUP: return 1;
+        case OP_DUP2: return 2;
+        case OP_STORE_GLOBAL: case OP_STORE_LOCAL:
+        case OP_STORE_CELL: case OP_STORE_DEREF:
+        case OP_POP: case OP_RETURN:
+            return -1;
+        case OP_BINARY_ADD: case OP_BINARY_SUB: case OP_BINARY_MUL:
+        case OP_BINARY_DIV: case OP_BINARY_MOD: case OP_BINARY_FLOORDIV:
+        case OP_BINARY_LSHIFT: case OP_BINARY_RSHIFT:
+        case OP_BINARY_BAND: case OP_BINARY_BOR: case OP_BINARY_BXOR:
+        case OP_BINARY_POW:
+            return -1;
+        case OP_COMPARE_EQ: case OP_COMPARE_NE:
+        case OP_COMPARE_LT: case OP_COMPARE_LE:
+        case OP_COMPARE_GT: case OP_COMPARE_GE:
+        case OP_COMPARE_IS: case OP_COMPARE_IS_NOT:
+        case OP_COMPARE_IN: case OP_COMPARE_NOT_IN:
+            return -1;
+        case OP_UNARY_NEG: case OP_UNARY_POS: case OP_UNARY_NOT:
+            return 0;
+        case OP_LOAD_ATTR: return 0;
+        case OP_STORE_ATTR: return -2;
+        case OP_LOAD_METHOD: return 1;         // obj → (func, self)
+        case OP_LOAD_INDEX: return -1;
+        case OP_STORE_INDEX: return -3;
+        case OP_DELETE_INDEX: return -2;
+        case OP_DELETE_ATTR: return -1;
+        case OP_GET_ITER: return 0;
+        case OP_FOR_ITER: return 1;            // 取到值时 +1（跳转边单独处理）
+        case OP_BUILD_LIST: case OP_BUILD_TUPLE: case OP_BUILD_SET:
+            return 1 - (int)d.u16a;
+        case OP_BUILD_DICT:
+            return 1 - 2 * (int)d.u16a;
+        case OP_BUILD_SLICE: return -2;
+        case OP_UNPACK_SEQUENCE: return (int)d.u16a - 1;
+        case OP_MAKE_FUNCTION:                    // 弹出 nDefaults 个默认值，压入闭包
+            return 1 - (int)(uint16_t)(code[ip + 5] | (code[ip + 6] << 8));
+        case OP_CALL: case OP_CALL_METHOD: {
+            int extra = (d.op == OP_CALL_METHOD) ? 2 : 1;
+            return -(int)d.u16a - (int)d.u16b - extra + 1;
+        }
+        case OP_CALL_EXPAND: return -(int)d.u16a - (int)d.u16b - 1;   // 保守估计
+        case OP_JUMP_IF_FALSE: case OP_JUMP_IF_TRUE:
+        case OP_JUMP_IF_FALSE_OR_POP: case OP_JUMP_IF_TRUE_OR_POP:
+            return -1;
+        case OP_JUMP: return 0;
+        default: return 0;
+    }
+}
+
 static int computeMaxStack(const IRFunc& fn) {
     const auto& code = fn.code;
-    int depth = 0, maxDepth = 0;
-    auto bump = [&](int d) {
-        depth += d;
-        if (depth > maxDepth) maxDepth = depth;
-        if (depth < 0) depth = 0;
-    };
-    size_t ip = 0;
-    while (ip < code.size()) {
-        DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
-        if (d.op == OP__COUNT) break;
-        switch (d.op) {
-            case OP_PUSH_CONST: bump(1); break;
-            case OP_LOAD_LOCAL: bump(1); break;
-            case OP_LOAD_GLOBAL: bump(1); break;
-            case OP_STORE_GLOBAL: bump(-1); break;
-            case OP_STORE_LOCAL: bump(-1); break;
-            case OP_POP: bump(-1); break;
-            case OP_DUP: bump(1); break;
-            case OP_BINARY_ADD: case OP_BINARY_SUB: case OP_BINARY_MUL:
-            case OP_BINARY_DIV: case OP_BINARY_MOD: case OP_BINARY_FLOORDIV:
-            case OP_BINARY_LSHIFT: case OP_BINARY_RSHIFT:
-            case OP_BINARY_BAND: case OP_BINARY_BOR: case OP_BINARY_BXOR:
-            case OP_BINARY_POW:
-            case OP_COMPARE_EQ: case OP_COMPARE_NE:
-            case OP_COMPARE_LT: case OP_COMPARE_LE:
-            case OP_COMPARE_GT: case OP_COMPARE_GE:
-                bump(-1); break;
-            case OP_UNARY_NEG: case OP_UNARY_POS: case OP_UNARY_NOT:
-                break;
-            case OP_CALL: case OP_CALL_METHOD: {
-                size_t extra = (d.op == OP_CALL_METHOD) ? 2 : 1;
-                bump(-(int)((size_t)d.u16a + (size_t)d.u16b + extra - 1));
+    const int UNSEEN = -2147483647 - 1;
+    std::vector<int> depth(code.size() + 1, UNSEEN);
+    depth[0] = 0;
+    std::vector<size_t> work{0};
+    int maxDepth = 0;
+    while (!work.empty()) {
+        size_t ip = work.back();
+        work.pop_back();
+        int cur = depth[ip];              // 该入口处的栈深
+        while (ip < code.size()) {
+            DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
+            if (d.op == OP__COUNT) break;
+            int after = cur + insnStackEffect(d, code.data(), ip);
+            if (after < 0) after = 0;
+            if (after > maxDepth) maxDepth = after;
+            size_t fall = ip + d.length;
+            bool isCond = (d.op == OP_JUMP_IF_FALSE || d.op == OP_JUMP_IF_TRUE ||
+                           d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP ||
+                           d.op == OP_FOR_ITER);
+            if (isCond) {
+                size_t tgt = fall + (size_t)d.i32a;
+                int tgtDepth = after;
+                if (d.op == OP_FOR_ITER) tgtDepth = cur - 1;   // 退出边：迭代器已弹出
+                if (d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP)
+                    tgtDepth = cur;                            // 分支边：保留栈顶值
+                if (tgtDepth < 0) tgtDepth = 0;
+                if (tgt < depth.size() && (depth[tgt] == UNSEEN || tgtDepth > depth[tgt])) {
+                    depth[tgt] = tgtDepth;
+                    work.push_back(tgt);
+                }
+            } else if (d.op == OP_RETURN) {
+                break;                                          // 无后继
+            } else if (d.op == OP_JUMP) {
+                size_t tgt = fall + (size_t)d.i32a;
+                if (tgt < depth.size() && (depth[tgt] == UNSEEN || after > depth[tgt])) {
+                    depth[tgt] = after;
+                    work.push_back(tgt);
+                }
                 break;
             }
-            case OP_JUMP_IF_FALSE: case OP_JUMP_IF_TRUE: bump(-1); break;
-            case OP_RETURN: bump(-1); break;
-            default: break;
+            // 顺序执行：继续沿 fall 走
+            ip = fall;
+            cur = after;
+            if (ip < depth.size() && depth[ip] != UNSEEN && cur <= depth[ip]) break;
+            if (ip < depth.size()) depth[ip] = cur;
         }
-        ip += d.length;
     }
-    return maxDepth + 4;   // 余量
+    return maxDepth + 8;   // 余量
 }
 
 // ---------------------------------------------------------------- 编译
@@ -353,22 +573,22 @@ namespace {
 JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* stackNeed) {
     if (!jitSupports(fn)) return nullptr;
     if (consts) {
-        // 验证常量均为标量（字符串常量交给解释器）
+        // 只校验常量下标合法。字符串常量也走 JIT（由 lax_jit_op 建对象）：
+        // 之前"含字符串常量就整函数放弃"这一条，等于把几乎所有真实代码
+        // 挡在 JIT 外面（任何一条提示字符串、字典键都会命中）。
         const auto& code = fn.code;
         size_t ip = 0;
         while (ip < code.size()) {
             DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
             if (d.op == OP__COUNT) return nullptr;
-            if (d.op == OP_PUSH_CONST) {
-                if (d.u32a >= consts->size()) return nullptr;
-                const auto& c = (*consts)[d.u32a];
-                if (c.type == KC_STR) return nullptr;
-            }
+            if (d.op == OP_PUSH_CONST && d.u32a >= consts->size()) return nullptr;
             ip += d.length;
         }
     }
 
     int maxStack = computeMaxStack(fn);
+    if (getenv("LAX_JIT_DUMP"))
+        fprintf(stderr, "[jit] %s code=%zu maxStack=%d\n", fn.name.c_str(), fn.code.size(), maxStack);
     Assembler* a = createAssembler();
     if (!a) return nullptr;          // 该目标不支持 JIT（如 32 位平台）
     std::unique_ptr<Assembler> holder(a);
@@ -383,7 +603,9 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
         while (ip < code.size()) {
             DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
             if (d.op == OP__COUNT) break;
-            if (d.op == OP_JUMP || d.op == OP_JUMP_IF_FALSE || d.op == OP_JUMP_IF_TRUE)
+            if (d.op == OP_JUMP || d.op == OP_JUMP_IF_FALSE || d.op == OP_JUMP_IF_TRUE ||
+                d.op == OP_JUMP_IF_FALSE_OR_POP || d.op == OP_JUMP_IF_TRUE_OR_POP ||
+                d.op == OP_FOR_ITER)
                 targets.push_back(ip + d.length + d.i32a);
             ip += d.length;
         }
@@ -405,7 +627,8 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             case OP_PUSH_CONST: {
                 if (!consts) { ok = false; break; }
                 const auto& c = (*consts)[d.u32a];
-                if (c.type == KC_INT) a->pushConstInt(c.i);
+                if (c.type == KC_STR) a->auxOp(OP_PUSH_CONST, d.u32a, (uint32_t)(ip + 1), a->errLabel);
+                else if (c.type == KC_INT) a->pushConstInt(c.i);
                 else if (c.type == KC_FLOAT) a->pushConstFloat(c.d);
                 else if (c.type == KC_BOOL) a->pushConstBool(c.b);
                 else if (c.type == KC_NONE) a->pushConstNone();
@@ -514,6 +737,46 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                 a->truthyBranch(true, lit->second);
                 break;
             }
+            case OP_NOP: break;
+            // ---- 通用辅助指令（语义 = VM::opXxx，与解释器同一份实现）----
+            case OP_LOAD_ATTR: case OP_STORE_ATTR: case OP_LOAD_METHOD:
+            case OP_DELETE_ATTR:
+                a->auxOp(d.op, d.u32a, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_LOAD_INDEX: case OP_STORE_INDEX: case OP_GET_ITER:
+            case OP_DUP2: case OP_DELETE_INDEX:
+                a->auxOp(d.op, 0, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_LOAD_CELL: case OP_STORE_CELL:
+            case OP_LOAD_DEREF: case OP_STORE_DEREF:
+            case OP_BUILD_LIST: case OP_BUILD_TUPLE:
+            case OP_BUILD_SET: case OP_BUILD_DICT:
+            case OP_UNPACK_SEQUENCE:
+                a->auxOp(d.op, d.u16a, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_MAKE_FUNCTION:   // 变长操作数：把指令偏移交给助手
+                a->auxOp(d.op, (uint64_t)ip, (uint32_t)(ip + 1), a->errLabel);
+                break;
+            case OP_COMPARE_IS: case OP_COMPARE_IS_NOT:
+            case OP_COMPARE_IN: case OP_COMPARE_NOT_IN: {
+                // 这四种没有标量快路径，直接交给 C 助手（compareOpValues 同一份语义）
+                a->setIp((uint32_t)(ip + 1));
+                a->compareHelper(d.op);
+                break;
+            }
+            case OP_FOR_ITER: {
+                auto lit = ipLabel.find(ip + d.length + d.i32a);
+                if (lit == ipLabel.end()) { ok = false; break; }
+                a->forIter((uint32_t)(ip + 1), lit->second, a->errLabel);
+                break;
+            }
+            case OP_JUMP_IF_FALSE_OR_POP: case OP_JUMP_IF_TRUE_OR_POP: {
+                auto lit = ipLabel.find(ip + d.length + d.i32a);
+                if (lit == ipLabel.end()) { ok = false; break; }
+                a->setIp((uint32_t)(ip + 1));
+                a->truthyPeekBranch(d.op == OP_JUMP_IF_TRUE_OR_POP, lit->second);
+                break;
+            }
             case OP_CALL: case OP_CALL_METHOD: {
                 size_t errL = a->newLabel(), doneL = a->newLabel();
                 a->setIp((uint32_t)(ip + 1));
@@ -526,7 +789,12 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             case OP_RETURN: a->ret(); break;
             default: ok = false; break;
         }
-        if (!ok) break;
+        if (!ok) {
+            if (getenv("LAX_JIT_STATS"))
+                fprintf(stderr, "[jit] %s 翻译失败于 ip=%zu op=%s\n",
+                        fn.name.c_str(), ip, opName(d.op));
+            break;
+        }
         ip += d.length;
     }
     if (!ok) return nullptr;
@@ -677,9 +945,13 @@ void JitEngine::recordCall(const IRFunc* fn) {
         slotCache[fn] = need;
         regions.push_back((void*)f);
         compiledCount++;
+        if (getenv("LAX_JIT_STATS"))
+            fprintf(stderr, "[jit] 编译成功 %s (%zu 槽)\n", fn->name.c_str(), need);
     } else {
         counts[fn] = 0;
         disabled.insert(fn);
+        if (getenv("LAX_JIT_STATS"))
+            fprintf(stderr, "[jit] 放弃编译 %s\n", fn->name.c_str());
     }
 }
 

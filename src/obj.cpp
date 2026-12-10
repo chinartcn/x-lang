@@ -8,6 +8,10 @@
 
 namespace lax {
 
+// 见 value.h：单线程走非原子引用计数，出现 go 之后切成原子
+std::atomic<bool> g_sharedRefs{false};
+
+
 // ---------------------------------------------------------------- 基础辅助
 std::string typeNameOf(const Value& v) {
     switch (v.tag) {
@@ -2502,7 +2506,8 @@ static Value fieldValueToValue(const ast::FieldValue& v, std::shared_ptr<void> a
     return Value();
 }
 
-bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out) {
+bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
+              Value* methodSelf) {
     if (!obj.isObj()) {
         if (name == "__class__") {
             if (obj.isInt()) { out = builtinTypeClass(ObjType::Int); return true; }
@@ -2559,6 +2564,12 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out) {
                 std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
                     auto mit = c->methods.find(name);
                     if (mit != c->methods.end()) {
+                        if (methodSelf) {
+                            // 方法调用：直接 (func, self)，省掉一次 BoundMethod 分配
+                            out = mit->second;
+                            *methodSelf = obj;
+                            return true;
+                        }
                         auto* bm = new BoundMethodObj();
                         bm->self = obj;
                         bm->func = mit->second;
@@ -3311,26 +3322,36 @@ Value makeIterator(VM& vm, const Value& v) {
                 return Value(it);
             }
             case ObjType::Instance: {
-                // __iter__
+                // __iter__：类方法链优先，其次实例上的 native 方法（collections.deque 等）
                 auto* inst = v.as<InstanceObj>();
+                Value fn;
                 if (inst->cls) {
-                    std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
+                    std::function<Value(ClassObj*)> find = [&](ClassObj* c) -> Value {
                         auto it2 = c->methods.find("__iter__");
                         if (it2 != c->methods.end()) {
-                            CallArgs ca;
                             BoundMethodObj* bm = new BoundMethodObj();
                             bm->self = v;
                             bm->func = it2->second;
-                            Value bmv(bm);
-                            Value r = vm.callValue(bmv, ca);
-                            return true;
+                            return Value(bm);
                         }
-                        for (auto* b : c->bases) if (find(b)) return true;
-                        return false;
+                        for (auto* b : c->bases) {
+                            Value r = find(b);
+                            if (!r.isNone()) return r;
+                        }
+                        return Value();
                     };
-                    if (inst->cls && find(inst->cls)) {
-                        // 找到 __iter__ 的结果——上面的 lambda 没返回结果，重新实现
-                    }
+                    fn = find(inst->cls);
+                }
+                if (fn.isNone()) {
+                    auto it3 = inst->attrs.find("__iter__");
+                    if (it3 != inst->attrs.end()) fn = it3->second;
+                }
+                if (!fn.isNone()) {
+                    CallArgs ca;
+                    Value r = vm.callValue(fn, ca);
+                    if (r.isObj() && r.u.obj == v.u.obj)
+                        vm.runtimeError(strfmt("TypeError: ", typeNameOf(v), " 的 __iter__ 返回了自身"));
+                    return makeIterator(vm, r);
                 }
                 // fallback：报错
                 vm.runtimeError(strfmt("类型 '", typeNameOf(v), "' 不可迭代"));

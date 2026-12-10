@@ -443,7 +443,7 @@ void registerBuiltins(VM& vm) {
         Value v;
         bool has = false;
         while (iterNext(vm2, it, v, has))
-            if (!truthy(v)) return Value(false);
+            if (!vm2.truthyOf(v)) return Value(false);
         return Value(true);
     });
     vm.registerBuiltin("any", [](VM& vm2, CallArgs& a) -> Value {
@@ -451,7 +451,7 @@ void registerBuiltins(VM& vm) {
         Value v;
         bool has = false;
         while (iterNext(vm2, it, v, has))
-            if (truthy(v)) return Value(true);
+            if (vm2.truthyOf(v)) return Value(true);
         return Value(false);
     });
     vm.registerBuiltin("hash", [](VM&, CallArgs& a) -> Value {

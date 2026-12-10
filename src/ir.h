@@ -112,6 +112,7 @@ struct DecodedInsn {
 
 // 解码一条指令（code 为字节流，ip 为偏移）
 DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip);
+const char* opName(uint8_t op);
 
 // ---------------------------------------------------------------- IR 数据结构
 enum IRConstType : uint8_t { KC_NONE = 0, KC_BOOL, KC_INT, KC_FLOAT, KC_STR };

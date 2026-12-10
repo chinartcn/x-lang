@@ -41,6 +41,14 @@ int64_t lax_jit_call(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
 // 全局变量读写：返回新的 spBytes；出错返回 -1。
 int64_t lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
 int64_t lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
+// 通用辅助指令：执行一条"非标量"指令（属性/下标/cell/容器/解包/字符串常量）。
+//   packed : (operand << 8) | opcode
+// 语义直接调用 VM::opXxx —— 与解释器共用同一份实现。
+int64_t lax_jit_op(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
+// for 循环迭代：返回 (newsp << 1) | hasMore；出错返回 -1。
+int64_t lax_jit_for_iter(VM* vm, Frame* frame, int64_t spBytes);
+// 丢弃一个栈槽（释放引用并清空），用于 `and`/`or` 未命中分支
+void lax_jit_drop(Value* v);
 // 最近一次 JIT 错误信息
 const char* jitLastError();
 // 异常跨 JIT 帧传递：JIT 生成的机器码没有展开信息（unwind table），
@@ -121,6 +129,16 @@ public:
     // 全局变量读写。nameIdx 为 IR 名字表下标；失败跳 helperL。
     virtual void loadGlobal(uint32_t nameIdx, size_t helperL) = 0;
     virtual void storeGlobal(uint32_t nameIdx, size_t helperL) = 0;
+    // 通用"辅助指令"：属性/下标/cell/构建容器/解包/字符串常量等，
+    // 统一调 lax_jit_op(vm, frame, sp, (operand<<8)|op) —— 内部就是解释器
+    // 那一份语义（VM::opXxx），所以两边行为逐字节一致。
+    // 返回新 sp；<0 表示出错（跳 helperL）。ipOff 用于出错时的行号。
+    virtual void auxOp(uint32_t op, uint64_t operand, uint32_t ipOff, size_t helperL) = 0;
+    // for 循环：lax_jit_for_iter 返回 (newsp<<1)|hasMore，-1 出错；
+    // hasMore==0 时跳 exitL（迭代器已被助手弹出）。
+    virtual void forIter(uint32_t ipOff, size_t exitL, size_t helperL) = 0;
+    // `and`/`or`：真值判断但"命中分支时保留栈顶值"，不命中则丢弃栈顶。
+    virtual void truthyPeekBranch(bool ifTrue, size_t target) = 0;
     // 生成可执行代码：返回代码指针（由引擎负责释放）；失败返回 nullptr
     virtual void* finalize() = 0;
 

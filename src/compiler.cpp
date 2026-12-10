@@ -1092,6 +1092,11 @@ void Compiler::genStmt(AST* node, Gen& g) {
     if (auto* s = dynamic_cast<Pass*>(node)) { emit(g, OP_NOP); return; }
     if (auto* s = dynamic_cast<Break*>(node)) {
         if (g.loops.empty()) err("break 只能出现在循环/switch 内", s->line);
+        // break 要跨越的循环（含目标本身）：从最内层往外，逐个弹掉 for 的迭代器
+        auto popIters = [&](size_t from) {
+            for (size_t i = g.loops.size(); i-- > from;)
+                if (g.loops[i]->isFor) emit(g, OP_POP);
+        };
         if (!s->label.empty()) {
             // 带标签：查找命名循环
             LoopCtx* target = nullptr;
@@ -1099,9 +1104,11 @@ void Compiler::genStmt(AST* node, Gen& g) {
             for (size_t i = g.loops.size(); i-- > 0;)
                 if (g.loops[i]->label == s->label) { target = g.loops[i]; depth = i; break; }
             if (!target) err(strfmt("未找到标签 '", s->label, "'"), s->line);
+            popIters(depth);
             emitFinallyInline(g, depth, false);
             target->breakJumps.push_back(emitJump(g, OP_JUMP));
         } else {
+            popIters(g.loops.size() - 1);
             emitFinallyInline(g, g.loops.size() - 1, false);
             g.loops.back()->breakJumps.push_back(emitJump(g, OP_JUMP));
         }
@@ -1329,6 +1336,7 @@ void Compiler::genStmt(AST* node, Gen& g) {
         } else bindTargetStore(t, g);
 
         LoopCtx lc;
+        lc.isFor = true;
         lc.continueTarget = loopStart;
         lc.label = g.pendingLabel;
         g.pendingLabel.clear();

@@ -263,6 +263,50 @@ public:
         globalIo((const void*)&lax_jit_store_global, (int64_t)nameIdx, helperL);
     }
 
+    // 通用辅助指令：lax_jit_op(vm, frame, sp, (operand<<8)|op)
+    void auxOp(uint32_t op, uint64_t operand, uint32_t ipOff, size_t helperL) override {
+        if (!c) return;
+        storeImm(R_FRAME, (sljit_sw)g_ipOff, (sljit_sw)ipOff);
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
+        op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
+        op1(SLJIT_MOV, SLJIT_R3, 0, SLJIT_IMM,
+            (sljit_sw)(int64_t)(((uint64_t)operand << 8) | (uint64_t)(op & 0xFF)));
+        callC((const void*)&lax_jit_op, SLJIT_ARGS4(W, W, W, W, W));
+        jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
+        op1(SLJIT_MOV, R_SP, 0, SLJIT_R0, 0);
+    }
+
+    // for 循环：返回值 = (newsp << 1) | hasMore，-1 出错
+    void forIter(uint32_t ipOff, size_t exitL, size_t helperL) override {
+        if (!c) return;
+        storeImm(R_FRAME, (sljit_sw)g_ipOff, (sljit_sw)ipOff);
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        op1(SLJIT_MOV, SLJIT_R1, 0, R_FRAME, 0);
+        op1(SLJIT_MOV, SLJIT_R2, 0, R_SP, 0);
+        callC((const void*)&lax_jit_for_iter, SLJIT_ARGS3(W, W, W, W));
+        jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, helperL);
+        op2(SLJIT_AND, SLJIT_R1, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+        op2(SLJIT_LSHR, R_SP, 0, SLJIT_R0, 0, SLJIT_IMM, 1);
+        jumpIfImm(SLJIT_EQUAL, SLJIT_R1, 0, 0, exitL);
+    }
+
+    // `and`/`or`：真值判断，命中时保留栈顶，否则丢弃栈顶
+    void truthyPeekBranch(bool ifTrue, size_t target) override {
+        if (!c) return;
+        // 槽地址必须放进 R1 之后再把 vm 装进 R0：T0 就是 R0，
+        // 先写 R0=vm 会把刚算出来的槽地址冲掉（lax_jit_truthy 会拿到 vm 当 Value*）。
+        topAddr(T1);
+        op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
+        callC((const void*)&lax_jit_truthy, SLJIT_ARGS2(W, W, W));
+        jumpIfImm(ifTrue ? SLJIT_NOT_EQUAL : SLJIT_EQUAL, SLJIT_R0, 0, 0, target);
+        // 未命中：丢弃栈顶（释放引用并清空槽）
+        topAddr(T0);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T0, 0);
+        callC((const void*)&lax_jit_drop, SLJIT_ARGS1(W, W));
+        popSlot();
+    }
+
     // 记录当前 IR 偏移（供出错时的行号回溯使用）
     void setIp(uint32_t off) override {
         if (!c) return;

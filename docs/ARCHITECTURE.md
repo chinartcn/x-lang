@@ -106,10 +106,11 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 触发与缓存：
 
 - `recordCall(fn)` 统计调用次数；**含向后跳转（循环）的函数首次调用即编译**，其余达到可配置阈值（默认 8，`--jit-threshold N` 可调）后编译；
-- `jitSupports(fn)` 检查函数字节码是否落在可编译子集（含 `OP_CALL`/`OP_CALL_METHOD`/`OP_LOAD_GLOBAL`/`OP_STORE_GLOBAL`；不含 `CALL_EXPAND`、对象操作等）；
+- `jitSupports(fn)` 检查函数字节码是否落在可编译子集。除了标量运算/比较/跳转，属性读写、下标读写、cell/闭包变量、容器构造、解包、`for` 迭代、`and`/`or` 短路、`MAKE_FUNCTION` 都已放行——它们统一走「通用辅助指令」`lax_jit_op`，内部直接调用解释器那份 `VM::opXxx`，因此不可能与解释器语义漂移。字符串常量也参与编译（早先"含字符串常量就整函数放弃"等于把几乎所有真实代码挡在 JIT 外）。仍不支持：`CALL_EXPAND`、`YIELD`、异常表非空的函数；
 - 热路径通过 `resolve()` 的 `thread_local` 无锁缓存命中，未编译函数不碰互斥锁；
 - `compileWithConsts()` 由 `SljitAssembler` 生成机器码，`sljit_generate_code()` 分配可执行内存，`JitEngine` 析构时统一释放；
-- 生成的 `JitFn` 签名为 `int (*)(VM*, Frame*, Value*)`，返回 0 正常、1 错误、2 回退解释执行。
+- 生成的 `JitFn` 签名为 `int (*)(VM*, Frame*, Value*)`，返回 0 正常、1 错误、2 回退解释执行；
+- 值栈：进入 JIT 前把 `frame->stack` 一次性 `resize` 到 `computeMaxStack()` 的上界，JIT 用 `sp`（字节偏移）单独跟踪高度，并把 `stack.data()` 缓存在 saved 寄存器里。因此**助手绝不能让 `stack` 重新分配**；`computeMaxStack()` 沿 CFG 做数据流分析（分支/循环正确取上界），低估会导致缓冲区溢出。
 
 代码生成：
 
@@ -119,6 +120,20 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 - 32 位目标已启用 JIT：寄存器重映射 + 8 字节安全搬运 + 标量运算回退助手；仅含函数调用的函数回退解释器（ABI 交互保守处理）。goroutine 内、生成器函数同样禁用，保证正确性优先。
 
 语义一致性由 `make test` 的「JIT 三模式一致性」保证：同一脚本在强制 JIT（`--jit-threshold 1`）、默认、禁用 JIT 下输出必须逐字节相同。审计细节见 [JIT-AUDIT.md](Achieve/JIT-AUDIT.md)。
+
+### 4.4 性能剖析工具
+
+都是环境变量开关，关闭时不装计时器、不打日志，遗留代码里也没有每指令一次 `getenv` 的调用。
+
+| 变量 | 作用 |
+|------|------|
+| `LAX_SAMPLE=1` | 1ms 一次 `SIGPROF` 采 PC，退出时按符号聚合打印自身时间占比（JIT 代码归到 `[JIT/未知]`）。回答"时间花在哪"用这个，不受 JIT 影响 |
+| `LAX_PROF=1` | 按函数统计**解释执行**的指令数与指令频次（JIT 帧不计） |
+| `LAX_JIT_STATS=1` | 打印哪些函数编译成功/失败及原因（编译期一次性输出） |
+| `LAX_JIT_DENY=OP_XXX,OP_YYY` | 让指定指令不进 JIT，用于二分定位"JIT 与解释器结果不一致" |
+| `LAX_JIT_DUMP=1` | 打印每个函数的 `maxStack`、生成代码长度、未绑定标签等 |
+
+派生工具：`sljit` 后端新增一条指令时，先用 `LAX_JIT_DENY` 单独禁用它跑 `tests/jit_semantics.x`，再放开跑三模式一致性。
 
 ## 5. 并发模型
 
@@ -130,7 +145,7 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 | `await` | `OP_AWAIT` 驱动生成器执行到完成，取最后一个 `yield` 值；非生成器直接返回 |
 | `defer` | 调用与参数压入当前帧的 `defers`，`OP_RETURN` 时逆序执行 |
 
-线程安全方面（经 TSAN 验证无 data race）：对象引用计数为原子操作；`callStack` 与 `inGoroutine` 为 `thread_local`；`ModuleObj.attrs` 与 `JitEngine` 状态均加锁保护；模块加载使用 `modMutex`；用户级共享可变状态通过 `Lock()` 同步原语显式保护。
+线程安全方面：对象引用计数默认走**非原子**加减（单线程程序的成本与 CPython 相同），`OP_GO` 在创建线程之前把 `g_sharedRefs` 置位，此后所有 incref/decref 切换到原子路径，且永不回退——所以切换不会丢失任何一次计数修改。`callStack` 与 `inGoroutine` 为 `thread_local`；`ModuleObj.attrs` 与 `JitEngine` 状态均加锁保护；模块加载使用 `modMutex`；用户级共享可变状态通过 `Lock()` 同步原语显式保护。
 
 ## 6. 模块与扩展
 

@@ -25,6 +25,33 @@ struct Frame {
     Frame* prev = nullptr;
     GeneratorObj* gen = nullptr;  // 非空：属于该生成器（YIELD 时保存状态）
     std::vector<std::pair<Value, CallArgs>> defers;   // defer 列表（LIFO）
+    // 值栈高度的"第二真相"：
+    //   -1  → 解释器帧，stack.size() 就是高度（vector 语义，push_back/pop_back）
+    //   >=0 → JIT 帧，stack 是进入 JIT 前一次性 resize 好的定长槽区，
+    //         高度由 spHint（槽数）单独跟踪；JIT 助手在调用 VM::opXxx 期间
+    //         临时设置它，让那些函数用 O(1) 的下标操作而不是 resize。
+    int64_t spHint = -1;
+
+    // 值栈操作（解释器与 JIT 助手共用，两条路径都是 O(1)）
+    // 解释器路径（spHint<0）内联成一次 back()+pop_back()；
+    // JIT 路径（spHint>=0）转到 vm.cpp 里的 out-of-line 实现。
+    Value stackPop() {
+        if (spHint >= 0) return stackPopHint();
+        Value v = std::move(stack.back());
+        stack.pop_back();
+        return v;
+    }
+    void stackPush(const Value& v) {
+        if (spHint >= 0) { stackPushHint(v); return; }
+        stack.push_back(v);
+    }
+    Value& stackPeek() {
+        if (spHint >= 0) return stackPeekHint();
+        return stack.back();
+    }
+    Value stackPopHint();
+    void stackPushHint(const Value& v);
+    Value& stackPeekHint();
 
     // 读写操作数
     uint8_t rdU8() { return fn->code[ip++]; }
@@ -82,6 +109,26 @@ public:
     Value getGlobal(const std::string& name, Frame* frame);
     void setGlobal(const std::string& name, const Value& v, Frame* frame);
 
+    // ---- 单条指令语义（解释器主循环与 JIT 助手共用同一份实现）----
+    // 传进来的操作数已由调用方从指令流读出，ip 也已越过操作数。
+    void opPushStrConst(Frame& f, uint32_t idx);
+    void opLoadAttr(Frame& f, uint32_t nameIdx);
+    void opStoreAttr(Frame& f, uint32_t nameIdx);
+    void opLoadMethod(Frame& f, uint32_t nameIdx);
+    void opLoadIndex(Frame& f);
+    void opStoreIndex(Frame& f);
+    void opLoadCell(Frame& f, uint16_t i);
+    void opStoreCell(Frame& f, uint16_t i);
+    void opLoadDeref(Frame& f, uint16_t i);
+    void opStoreDeref(Frame& f, uint16_t i);
+    void opGetIter(Frame& f);
+    bool opForIter(Frame& f);            // true=取到一个值；false=迭代器耗尽（已弹出）
+    void opBuildContainer(Frame& f, uint8_t op, uint16_t n);
+    void opUnpack(Frame& f, uint16_t n);
+    void opMakeFunction(Frame& f, uint32_t ipOff);   // ipOff = 该指令起始偏移
+    void makeFunctionCore(Frame& f, uint32_t fidx, uint16_t nDefaults,
+                          const std::vector<uint32_t>& freeIdx);
+
     // 生成器
     Value generatorNext(GeneratorObj* g);   // 无更多值时抛 StopIteration
 
@@ -97,7 +144,17 @@ public:
     [[noreturn]] void throwException(const Value& exc);
     // 异常分发：在帧的异常表中查找匹配 handler，命中则就地跳转
     bool dispatchException(Frame& frame, const Value& exc);
+    // ---- 简易剖析（LAX_PROF=1）：按函数统计调用次数与执行指令数 ----
+    bool profOn = false;
+    struct ProfEntry { uint64_t calls = 0, insns = 0; };
+    uint64_t profOps[256] = {0};   // 指令频次直方图
+    std::unordered_map<const IRFunc*, ProfEntry> profData;
+    void profDump() const;
+
     std::string backtrace();
+    // 真值判定（Python 语义）：实例先看 __bool__，再看 __len__，都没有才算真。
+    // 纯 Value::isTrue 只知道内建容器，无法调用用户/native 方法。
+    bool truthyOf(const Value& v);
     std::string lastBacktrace;   // 最内层异常回溯（顶层打印）
     // 出错位置（最内层帧的文件 / 行），供顶层打印源码行原文
     std::string lastErrorFile;

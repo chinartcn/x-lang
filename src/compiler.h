@@ -74,6 +74,9 @@ private:
         std::vector<size_t> continueJumps;
         size_t continueTarget = 0;
         std::string label;    // 标签（break label 用）
+        // for 循环在栈上留一个迭代器；break 出去必须先弹掉它，
+        // 否则外层循环的 FOR_ITER 会拿到内层泄漏的迭代器（见 genStmt Break）
+        bool isFor = false;
     };
 
     struct Gen {

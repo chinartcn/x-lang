@@ -4,6 +4,7 @@
 #include "parser.h"
 #include "compiler.h"
 #include "ir.h"
+#include "sampler.h"
 #include "vm.h"
 #include <sys/stat.h>
 #include <unistd.h>
@@ -291,19 +292,24 @@ int main(int argc, char** argv) {
         VM vm;
         vm.argv = std::move(args);
         vm.traceMode = trace;
+        vm.profOn = getenv("LAX_PROF") != nullptr;
         if (noJit && vm.jit) vm.jit->enabled = false;
         if (jitThreshold > 0 && vm.jit) vm.jit->threshold = jitThreshold;
+        samplerStart();   // LAX_SAMPLE=1 时启用，否则零开销
         try {
             for (auto& e : extPaths) vm.loadExtension(e);
             vm.loadEmbeddedExtensions(prog.extensions);
             vm.run(prog);
+            if (vm.profOn) vm.profDump();
         } catch (UncaughtException& e) {
             printRuntimeError(vm, "未捕获的异常", e.what());
             return 1;
         } catch (XError& e) {
             printRuntimeError(vm, "运行时错误", e.what());
+            samplerStop();
             return 1;
         }
+        samplerStop();
         return 0;
     }
 
