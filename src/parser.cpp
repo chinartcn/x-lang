@@ -526,6 +526,10 @@ AST* Parser::parseImport() {
         n->module = modName;
         if (!checkName("import")) err("期望 'import'");
         pos++;
+        // 支持括号包裹的跨行列表：from m import (a, b,
+        //                                    c)
+        bool paren = false;
+        if (checkOp("(")) { paren = true; pos++; }
         while (true) {
             Alias* a = make<Alias>();
             a->name = expectName("导入名").text;
@@ -533,7 +537,9 @@ AST* Parser::parseImport() {
             n->names.push_back(a);
             if (!checkOp(",")) break;
             pos++;
+            if (paren && checkOp(")")) break;   // 允许尾逗号
         }
+        if (paren) expectOp(")");
         return n;
     }
     Import* n = make<Import>();

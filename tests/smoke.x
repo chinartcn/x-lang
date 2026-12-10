@@ -10,6 +10,13 @@ def decorator2(arg=0):
 # 全语法冒烟测试
 import os
 from sys import argv
+# 括号包裹的跨行导入列表（含尾逗号与 as 别名）
+from os import (sep,
+                name,)
+from sys import (argv as _argv_alias)
+assert sep == os.sep
+assert name == os.name
+assert _argv_alias is argv
 
 interface Shape:
     def area(self) -> float:

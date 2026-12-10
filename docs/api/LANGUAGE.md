@@ -407,6 +407,15 @@ print(os.getcwd(), argv, m.sqrt(4))
 
 - 内置模块（28 个）：`sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize`、`hashlib`、`base64`、`binascii`、`uuid`、`urllib.parse`、`struct`、`csv`、`pathlib`、`collections`、`itertools`、`functools`、`statistics`、`heapq`、`bisect`、`string`、`textwrap`、`datetime`、`shutil`
 - 文件模块：`import mymodule` 会在当前目录（及编译搜索目录）查找 `mymodule.x`
+- `from` 导入的名单可以用括号包裹并跨行书写（允许尾逗号与 `as` 别名）：
+
+```python
+from sandbox import (Game, WALL, DOOR,
+                     EXTRACT, ENTRY,)        # 尾逗号可有可无
+from sandbox import Game as G
+```
+
+目前不支持 `from m import *`（请显式列出名字）。
 
 ## 9. 并发
 
