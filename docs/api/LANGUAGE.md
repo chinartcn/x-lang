@@ -195,7 +195,7 @@ switch x:
 ### 4.5 断言与作用域
 
 ```python
-assert x >= 0, "x must be non-negative"
+assert x >= 0, "x must be non-negative"   # 失败抛 AssertionError（可捕获）
 
 g = 0
 def f():
@@ -425,17 +425,66 @@ def run():
 
 `select` 语法见 [特性总览](../FEATURES.md)；通道方法见 [内建类型方法](TYPES.md)。
 
-## 10. 异常与回溯
+## 10. 异常处理与回溯
 
-运行时错误（如未定义名称、类型错误、断言失败）会终止程序并打印：
+### 10.1 try / except / else / finally
+
+```python
+try:
+    v = int(text)
+except ValueError as e:          # 按类型捕获，e 为异常对象
+    print("不是整数:", e)
+except (TypeError, KeyError):    # 元组：任一命中即可
+    print("类型或键错误")
+except:                          # 裸 except：捕获全部
+    print("兜底")
+else:
+    print("仅在无异常时执行")     # 其内部异常不被本 try 捕获
+finally:
+    print("恒执行")               # 正常 / 异常 / return / break / continue 都会执行
+```
+
+| 规则 | 说明 |
+|------|------|
+| 匹配顺序 | 自上而下，只执行第一个命中的子句 |
+| 继承匹配 | `except Exception` 捕获所有；`except ArithmeticError` 可捕获 `ZeroDivisionError` |
+| 传播 | 没有匹配的 handler 时异常向外层帧传播，直至被捕获或抵达顶层 |
+| 清理 | `finally` 在 `return` / `break` / `continue` 离开 try 时也会执行 |
+| 作用域 | `as` 绑定的变量是语句所在的普通变量（不额外建立作用域） |
+
+### 10.2 raise
+
+```python
+raise ValueError("坏值")          # 抛出新异常
+raise                             # 裸 raise：重新抛出当前异常（仅限 except 内）
+raise MyError("自定义")           # 自定义异常类实例
+```
+
+内建异常类（均可直接 `except` / `raise`）：
+
+```
+Exception ├ ArithmeticError ├ ZeroDivisionError  └ OverflowError
+          ├ LookupError     ├ IndexError         └ KeyError
+          ├ TypeError  ValueError  NameError  AttributeError  AssertionError
+          ├ RuntimeError    ├ NotImplementedError └ RecursionError
+          └ OSError ├ IOError ├ ImportError ├ StopIteration
+                    ├ KeyboardInterrupt └ SystemExit
+```
+
+异常对象接口：`str(e)` → 消息、`repr(e)` → `ValueError('坏值')`、
+`e.type` / `e.message` / `e.args`、`type(e)` → 异常类、`isinstance(e, ValueError)`。
+
+内置的运行时错误（除零、越界、缺键、未定义名、类型错误、断言失败…）与 `raise`
+走同一条通路，因此同样可以捕获。
+
+### 10.3 未捕获异常与回溯
+
+未被捕获的异常会终止程序（退出码 1）并打印：
 
 ```text
-运行时错误: NameError: 名 'foo' 未定义
+未捕获的异常: NameError: 名 'foo' 未定义
 回溯 (最近调用在上):
   File "app.x", line 10, in <module>
 ```
 
-错误信息含文件名、行号与列号。
-
-x-lang 目前**没有** `try` / `except` / `raise` 语法（见 [特性总览](../FEATURES.md) 的"已知限制"）；
-需要在脚本内做"尽力而为"的调用时，可用 `compile` + `exec` 单独执行代码片段。
+纯运行时错误（不属于任何 x-lang 异常的场景，例如内部错误）打印 `运行时错误: ...`。

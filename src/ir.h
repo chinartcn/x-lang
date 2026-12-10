@@ -78,6 +78,11 @@ enum Op : uint8_t {
     OP_GO,                // go call（异步执行）
     OP_DEFER,             // 压入帧 defer 列表
     OP_AWAIT,             // await（协程驱动）
+    // ---- 异常处理 ----
+    OP_PUSH_TRY,          // u32 handler_idx（压入活动异常处理器）
+    OP_POP_TRY,           // 弹出活动异常处理器
+    OP_RAISE,             // 抛出栈顶 ExceptionObj
+    OP_RERAISE,           // 重新抛出当前异常
     OP_HALT,              // 主程序结束
     OP__COUNT
 };
@@ -125,6 +130,14 @@ enum FuncFlags : uint8_t {
     FF_KWARGS = 1 << 6,       // 最后一个参数是 **kwargs
 };
 
+// 异常处理器表项：描述 try 体覆盖的字节码区间及对应 handler
+struct ExcHandlerEntry {
+    uint32_t start = 0;       // try 体起始 ip（含）
+    uint32_t end = 0;         // try 体结束 ip（不含）
+    uint32_t target = 0;      // handler 代码起始 ip
+    uint32_t typeIdx = UINT32_MAX;  // 类型名的 name 索引；UINT32_MAX = 裸 except
+};
+
 struct IRFunc {
     std::string name;
     uint32_t name_idx = UINT32_MAX;
@@ -146,6 +159,7 @@ struct IRFunc {
     int line = 0;
     // 行号表：(code_offset, line)，只在变化时记录
     std::vector<std::pair<uint32_t, uint32_t>> lineTable;
+    std::vector<ExcHandlerEntry> excTable;   // 异常处理器表
 };
 
 // 类标志

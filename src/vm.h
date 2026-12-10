@@ -16,6 +16,10 @@ struct Frame {
     std::vector<Value> derefs;    // 继承的外层 cell
     std::vector<Value> stack;
     size_t ip = 0;
+    size_t insnIp = 0;            // 当前指令起始偏移（异常表需要）
+    // 活动异常处理器栈：(excTable 下标, 进入时的值栈深度)
+    std::vector<std::pair<uint32_t, uint32_t>> tryStack;
+    Value curExc;                 // 当前正在处理的异常（裸 raise 重新抛出用）
     ModuleObj* module = nullptr;
     std::shared_ptr<const IRProgram> progRef;  // 保持动态编译程序存活（跨 exec 调用）
     Frame* prev = nullptr;
@@ -89,6 +93,10 @@ public:
 
     // 错误
     [[noreturn]] void runtimeError(const std::string& msg);
+    // 抛出 x-lang 级异常（栈展开由 execute 的异常表完成）
+    [[noreturn]] void throwException(const Value& exc);
+    // 异常分发：在帧的异常表中查找匹配 handler，命中则就地跳转
+    bool dispatchException(Frame& frame, const Value& exc);
     std::string backtrace();
     std::string lastBacktrace;   // 最内层异常回溯（顶层打印）
 

@@ -139,6 +139,7 @@ struct ClassObj : Obj {
     std::unordered_map<std::string, Value> attrs;     // 类属性
     bool isInterface = false;
     bool isEnum = false;
+    bool isException = false;     // 内建/用户定义的异常类（可被 raise / except）
     bool isConcept = false;       // 概念（结构化类型）：满足方法集即视为实例
     std::string conceptMethods;   // 逗号分隔的方法名（isConcept 时有效）
     bool isBuiltin = false;       // 内建类型类对象（int/str/...）
@@ -175,6 +176,9 @@ struct GeneratorObj : Obj {
     std::vector<Value> derefs;
     std::vector<Value> stack;
     size_t ip = 0;
+    // 挂起期间保留的异常处理状态（try/except 里 yield 时必须延续）
+    std::vector<std::pair<uint32_t, uint32_t>> tryStack;
+    Value curExc;
     ModuleObj* module = nullptr;
     GeneratorObj() : Obj(ObjType::Generator) {}
 };
@@ -214,6 +218,37 @@ struct ExceptionObj : Obj {
     std::string message;
     ExceptionObj(std::string t, std::string m)
         : Obj(ObjType::ExceptionObj), type(std::move(t)), message(std::move(m)) {}
+};
+
+// x-lang 级异常在 C++ 侧的载体：raise/RERAISE 抛出它，VM 每层帧捕获后
+// 查异常表决定「就地跳转到 handler」还是「继续向外层帧传播」。
+
+// ---------------------------------------------------------------- 异常支持
+// 内建异常类层次表：类型名 → 父类型名（"" 表示根）
+const char* exceptionParent(const std::string& type);
+bool isBuiltinExceptionName(const std::string& name);
+// 类型名 → 由内到外的继承链（含自身）
+std::vector<std::string> exceptionChainOf(const std::string& type);
+// 任意异常值（ExceptionObj / 异常类实例 / 异常类）→ 继承链
+std::vector<std::string> excTypeChain(const Value& exc);
+// 是否为可抛出的异常值
+bool isExceptionValue(const Value& v);
+// 构造异常对象
+Value makeException(const std::string& type, const std::string& msg);
+// 异常匹配：except <want> 是否命中 exc
+bool excTypeMatch(const Value& exc, const std::string& want);
+// 异常 → 可读文本（"ValueError: 消息"）
+std::string exceptionToString(const Value& exc);
+// 注册内建异常类（Exception/ValueError/...）到全局
+void registerExceptionClasses(VM& vm);
+
+// 供 VM 抛出；继承 std::exception 让既有的 catch(...)/catch(std::exception&)
+// 兜底路径也能拿到文本（不会 std::terminate）
+struct RaisedException : std::exception {
+    Value exc;
+    std::string text;
+    explicit RaisedException(Value e) : exc(std::move(e)), text(exceptionToString(exc)) {}
+    const char* what() const noexcept override { return text.c_str(); }
 };
 
 struct TokenObj : Obj {
@@ -315,6 +350,7 @@ struct TaskState {
     bool done = false;
     Value result;                 // 任务返回值
     std::string error;            // 任务异常文本（空 = 无错误）
+    Value exc;                    // 未捕获的 x-lang 异常（join 时原样重抛）
 };
 
 struct TaskObj : Obj {

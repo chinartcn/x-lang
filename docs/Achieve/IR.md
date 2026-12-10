@@ -66,6 +66,27 @@
 | `OP_CHAN_SEND` / `OP_CHAN_RECV` | — | 阻塞收发 |
 | `OP_CHAN_TRY_RECV` / `OP_CHAN_TRY_SEND` | — | 非阻塞，select 用 |
 | `OP_GO` / `OP_DEFER` | u8 isMethod, u16 npos, u16 nkw, nkw*u32 | 新线程/延迟调用 |
+| `OP_PUSH_TRY` | u32 handler_idx | 压入活动异常处理器（同时记录当前值栈深度） |
+| `OP_POP_TRY` | — | 弹出活动异常处理器 |
+| `OP_RAISE` | — | 抛出栈顶异常对象 |
+| `OP_RERAISE` | — | 重新抛出当前异常（裸 `raise` / finally 结束时） |
+
+### 1.10 异常表（excTable）
+
+每个 `IRFunc` 带一张异常处理器表，条目为
+`ExcHandlerEntry { start, end, target, typeIdx }`：
+
+| 字段 | 含义 |
+|------|------|
+| `start` / `end` | 该条目覆盖的字节码区间 `[start, end)` |
+| `target` | 命中后跳转的 handler 起始 ip |
+| `typeIdx` | `except` 类型名的名字池下标；`UINT32_MAX` = 裸 `except` |
+
+运行时 `Frame` 维护 `tryStack`（活动条目 + 进入时的值栈深度）。异常发生时
+VM 从栈顶向下查找「区间覆盖出错指令且类型匹配」的条目，命中则把值栈回滚到
+记录深度、把异常对象压栈并跳到 `target`，未命中则原样抛给调用者帧。
+`finally` 用一条覆盖整个 try 区域的裸条目实现，其 `target` 块末尾是 `OP_RERAISE`。
+含异常表的函数不进入 JIT（`OP_RAISE` 等指令也不在 JIT 支持子集内）。
 
 ## 2. 操作数编码与解码
 

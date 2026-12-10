@@ -33,6 +33,12 @@ struct XError : std::runtime_error {
         : std::runtime_error(msg), filename(file), line(l), col(c) {}
 };
 
+// 未被任何 try/except 接住的 x-lang 异常（顶层打印用）
+struct UncaughtException : XError {
+    UncaughtException(const std::string& msg, const std::string& file = "", int l = 0, int c = 0)
+        : XError(msg, file, l, c) {}
+};
+
 // 运行时错误（在 VM 中抛出，携带回溯）
 struct RuntimeError : XError {
     RuntimeError(const std::string& msg, const std::string& file = "", int l = 0, int c = 0)

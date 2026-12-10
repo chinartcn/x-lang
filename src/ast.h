@@ -64,7 +64,8 @@ public:
     X(Instanceof) X(ConceptDef) X(ConstexprDecl) \
     X(TypeName) X(TypeLiteral) X(TypeOptional) X(TypeUnion) X(TypeIntersect) \
     X(TypeKeyof) X(TypeConditional) X(TypeMapped) X(TypeInfer) X(TypeTemplate) \
-    X(ChanRecv) X(ChanSend)
+    X(ChanRecv) X(ChanSend) \
+    X(Try) X(ExceptHandler) X(Raise)
 
 #define LAX_FWD(T) class T;
 LAX_AST_NODES(LAX_FWD)
@@ -109,6 +110,7 @@ public:
     LAX_VISIT_DEFAULT(TypeKeyof) LAX_VISIT_DEFAULT(TypeConditional) LAX_VISIT_DEFAULT(TypeMapped)
     LAX_VISIT_DEFAULT(TypeInfer) LAX_VISIT_DEFAULT(TypeTemplate)
     LAX_VISIT_DEFAULT(ChanRecv) LAX_VISIT_DEFAULT(ChanSend)
+    LAX_VISIT_DEFAULT(Try) LAX_VISIT_DEFAULT(ExceptHandler) LAX_VISIT_DEFAULT(Raise)
 #undef LAX_VISIT_DEFAULT
 };
 
@@ -590,6 +592,74 @@ public:
     std::vector<AST*> children() const override { return {}; }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("label", label) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("label", label) LAX_SETFIELD_END
+};
+
+// ---- 异常处理 ----
+class ExceptHandler : public AST {
+public:
+    AST* type = nullptr;        // 类型表达式，nullptr = 裸 except
+    std::string name;           // as 绑定的变量名（空 = 不绑定）
+    std::vector<AST*> body;
+    const char* clsName() const override { return "ExceptHandler"; }
+    LAX_ACCEPT(ExceptHandler)
+    std::vector<std::string> fields() const override { return {"type", "name", "body"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr?", "identifier", "stmt*"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        if (type) c.push_back(type);
+        c.insert(c.end(), body.begin(), body.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("type", type) LAX_GETFIELD("name", name)
+    LAX_GETFIELD("body", body) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("type", type) LAX_SETFIELD("name", name)
+    LAX_SETFIELD("body", body) LAX_SETFIELD_END
+};
+
+class Try : public AST {
+public:
+    std::vector<AST*> body;
+    std::vector<AST*> handlers;   // ExceptHandler*
+    std::vector<AST*> orelse;
+    std::vector<AST*> finalbody;
+    const char* clsName() const override { return "Try"; }
+    LAX_ACCEPT(Try)
+    std::vector<std::string> fields() const override {
+        return {"body", "handlers", "orelse", "finalbody"};
+    }
+    std::vector<std::string> fieldTypes() const override {
+        return {"stmt*", "excepthandler*", "stmt*", "stmt*"};
+    }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        c.insert(c.end(), body.begin(), body.end());
+        c.insert(c.end(), handlers.begin(), handlers.end());
+        c.insert(c.end(), orelse.begin(), orelse.end());
+        c.insert(c.end(), finalbody.begin(), finalbody.end());
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("body", body) LAX_GETFIELD("handlers", handlers)
+    LAX_GETFIELD("orelse", orelse) LAX_GETFIELD("finalbody", finalbody) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("body", body) LAX_SETFIELD("handlers", handlers)
+    LAX_SETFIELD("orelse", orelse) LAX_SETFIELD("finalbody", finalbody) LAX_SETFIELD_END
+};
+
+class Raise : public AST {
+public:
+    AST* exc = nullptr;         // 抛出的表达式，nullptr = 裸 raise（重新抛出）
+    AST* cause = nullptr;       // from cause（预留）
+    const char* clsName() const override { return "Raise"; }
+    LAX_ACCEPT(Raise)
+    std::vector<std::string> fields() const override { return {"exc", "cause"}; }
+    std::vector<std::string> fieldTypes() const override { return {"expr?", "expr?"}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> c;
+        if (exc) c.push_back(exc);
+        if (cause) c.push_back(cause);
+        return c;
+    }
+    LAX_GETFIELD_BEGIN LAX_GETFIELD("exc", exc) LAX_GETFIELD("cause", cause) LAX_GETFIELD_END
+    LAX_SETFIELD_BEGIN LAX_SETFIELD("exc", exc) LAX_SETFIELD("cause", cause) LAX_SETFIELD_END
 };
 
 // ---- 表达式 ----
@@ -1489,6 +1559,7 @@ LAX_VISIT_IMPL(TypeUnion) LAX_VISIT_IMPL(TypeIntersect)
 LAX_VISIT_IMPL(TypeKeyof) LAX_VISIT_IMPL(TypeConditional) LAX_VISIT_IMPL(TypeMapped)
 LAX_VISIT_IMPL(TypeInfer) LAX_VISIT_IMPL(TypeTemplate)
 LAX_VISIT_IMPL(ChanRecv) LAX_VISIT_IMPL(ChanSend)
+LAX_VISIT_IMPL(Try) LAX_VISIT_IMPL(ExceptHandler) LAX_VISIT_IMPL(Raise)
 #undef LAX_VISIT_IMPL
 
 // 所有节点类型名列表（反射用）

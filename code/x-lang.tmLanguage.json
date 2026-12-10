@@ -10,6 +10,7 @@
     { "include": "#constants" },
     { "include": "#keywords" },
     { "include": "#type-keywords" },
+    { "include": "#exception-types" },
     { "include": "#builtin-functions" },
     { "include": "#builtin-types" },
     { "include": "#definition-names" },
@@ -193,6 +194,10 @@
         {
           "name": "keyword.control.async.xlang",
           "match": "\\b(async|await|go|defer|select|chan)\\b"
+        },
+        {
+          "name": "keyword.control.exception.xlang",
+          "match": "\\b(try|except|finally|raise)\\b"
         }
       ]
     },
@@ -211,6 +216,10 @@
     "builtin-functions": {
       "name": "support.function.builtin.xlang",
       "match": "\\b(abs|all|any|bin|callable|chr|compile|delattr|dir|enumerate|eval|exec|filter|format|getattr|globals|hasattr|hash|hex|id|input|int|isinstance|issubclass|iter|len|locals|Lock|make|map|max|min|next|object|oct|open|ord|pow|print|repr|reversed|round|setattr|sleep1ms|sorted|sum|type|zip)\\b(?=\\s*\\()"
+    },
+    "exception-types": {
+      "name": "support.class.exception.xlang",
+      "match": "\\b(Exception|ArithmeticError|ZeroDivisionError|OverflowError|LookupError|IndexError|KeyError|TypeError|ValueError|NameError|AttributeError|RuntimeError|NotImplementedError|RecursionError|AssertionError|OSError|IOError|ImportError|StopIteration|KeyboardInterrupt|SystemExit)\\b"
     },
     "builtin-types": {
       "name": "support.type.builtin.xlang",

@@ -150,6 +150,9 @@
         {match: keywordsToRegex("import from as global nonlocal lambda assert"), 0: "keyword"}
         {match: keywordsToRegex("and or not in is"), 0: "keyword"}
         {match: keywordsToRegex("async await go defer select chan"), 0: "keyword"}
+        // 异常处理
+        {match: keywordsToRegex("try except finally raise"), 0: "keyword"}
+        {match: keywordsToRegex("Exception ValueError TypeError NameError IndexError KeyError ZeroDivisionError RuntimeError AssertionError AttributeError OSError ImportError StopIteration ArithmeticError LookupError NotImplementedError OverflowError RecursionError KeyboardInterrupt SystemExit"), 0: "type"}
         // 声明与类型关键字
         {match: keywordsToRegex("def class interface enum concept constexpr"), 0: "keyword2"}
         {match: keywordsToRegex("implements satisfies instanceof Object"), 0: "keyword2"}

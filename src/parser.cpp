@@ -95,6 +95,7 @@ std::vector<AST*> Parser::parseStatement() {
     if (checkName("while")) return {parseWhile()};
     if (checkName("for")) return {parseFor()};
     if (checkName("match")) return {parseMatch()};
+    if (checkName("try")) return {parseTry()};
     if (checkName("go")) {
         AST* n = parseGo();
         expectNewline();
@@ -136,6 +137,8 @@ std::vector<AST*> Parser::parseStatement() {
         return {lab};
     }
     if (checkName("case")) err("case 只能出现在 match/switch 语句中");
+    if (checkName("except") || checkName("finally"))
+        err("意外的 'except'/'finally'（没有匹配的 try）");
     if (checkName("elif") || checkName("else")) err("意外的 'else'/'elif'（没有匹配的 if）");
 
     // 简单语句行（可含分号）
@@ -172,6 +175,7 @@ AST* Parser::parseSimpleStmt() {
     if (checkName("global")) return parseGlobalNonlocal(true);
     if (checkName("nonlocal")) return parseGlobalNonlocal(false);
     if (checkName("assert")) return parseAssert();
+    if (checkName("raise")) return parseRaise();
     if (checkName("import")) return parseImport();
     if (checkName("from")) return parseImport();
 
@@ -257,6 +261,46 @@ AST* Parser::parseAssert() {
     pos++;
     n->test = parseTest();
     if (matchOp(",")) n->msg = parseTest();
+    return n;
+}
+
+AST* Parser::parseRaise() {
+    Raise* n = make<Raise>();
+    pos++;   // raise
+    // 裸 raise：后面无表达式（行尾/分号/EOF）
+    if (!checkType(TokType::NEWLINE) && !atEnd() && !checkOp(";")) {
+        n->exc = parseTest();
+        if (matchName("from")) n->cause = parseTest();
+    }
+    return n;
+}
+
+AST* Parser::parseTry() {
+    Try* n = make<Try>();
+    pos++;   // try
+    n->body = parseBlock();
+
+    while (checkName("except")) {
+        pos++;   // except
+        ExceptHandler* h = make<ExceptHandler>();
+        if (!checkOp(":")) {
+            // 类型可以是元组：except (A, B):  注意不能走 parseTest——
+            // 那会把 "A as e" 里的 as 当成类型断言吃掉。
+            h->type = parseOr();
+            if (matchName("as")) {
+                if (cur().type != TokType::NAME) err("except ... as 后需要变量名");
+                h->name = cur().text;
+                pos++;
+            }
+        }
+        h->body = parseBlock();
+        n->handlers.push_back(h);
+    }
+    if (n->handlers.empty() && !checkName("finally") && !checkName("else"))
+        err("try 块必须至少有一个 except 或 finally");
+
+    if (checkName("else")) { pos++; n->orelse = parseBlock(); }
+    if (checkName("finally")) { pos++; n->finalbody = parseBlock(); }
     return n;
 }
 

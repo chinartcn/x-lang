@@ -287,7 +287,10 @@ lock.release()
 counter = 0
 def bump():
     global counter
+    # 共享状态必须加锁：counter += 1 是非原子读改写
+    lock.acquire()
     counter += 1
+    lock.release()
 tasks = []
 for i in range(4):
     tasks.append(go bump())

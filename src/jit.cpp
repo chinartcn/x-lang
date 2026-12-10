@@ -7,6 +7,14 @@ namespace lax {
 
 // JIT 内调用的错误状态
 static thread_local std::string g_jitError;
+// 助手内部捕获到的 x-lang 异常（跨 JIT 帧无法用 C++ 展开直接传递）
+static thread_local Value g_jitRaised;
+// 各助手的异常出口统一走这里：x-lang 异常暂存，其它错误记入 g_jitError
+static void jitCatchRaised(const RaisedException& e) {
+    g_jitRaised = e.exc;
+    g_jitError = e.text;
+}
+
 
 // ---------------------------------------------------------------------------
 // 帮助函数
@@ -26,6 +34,10 @@ extern "C" int lax_jit_binary(VM* vm, int op, Value* a, Value* b) {
         *b = Value();      // 释放 b 的旧引用
         *a = std::move(out);
         return 0;
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        (void)vm;
+        return 1;
     } catch (XError& e) {
         g_jitError = e.what();
         (void)vm;
@@ -42,6 +54,10 @@ extern "C" int lax_jit_compare(VM* vm, int op, Value* a, Value* b) {
         *b = Value();
         *a = std::move(out);
         return 0;
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        (void)vm;
+        return 1;
     } catch (XError& e) {
         g_jitError = e.what();
         (void)vm;
@@ -68,6 +84,10 @@ extern "C" int lax_jit_unary(VM* vm, int op, Value* a) {
         *a = Value();      // 释放旧引用
         *a = std::move(out);
         return 0;
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        (void)vm;
+        return 1;
     } catch (XError& e) {
         g_jitError = e.what();
         (void)vm;
@@ -147,6 +167,9 @@ extern "C" int64_t lax_jit_call(VM* vm, Frame* frame, int64_t spBytes, int64_t p
         Value result = vm->callValue(callable, args);
         st[funcIdx] = std::move(result);      // 结果落在原 callable 的位置
         return (int64_t)((funcIdx + 1) * 16);
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        return -1;
     } catch (XError& e) {
         g_jitError = e.what();
         return -1;
@@ -172,6 +195,9 @@ extern "C" int64_t lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, in
         }
         g_jitError = strfmt("NameError: 名 '", name, "' 未定义");
         return -1;
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        return -1;
     } catch (XError& e) {
         g_jitError = e.what();
         return -1;
@@ -189,6 +215,9 @@ extern "C" int64_t lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, i
         st[n - 1] = Value();                 // 所有权已转移，清空槽
         frame->module->setGlobal(vm->names()[(size_t)nameIdx], v);
         return (int64_t)((n - 1) * 16);
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        return -1;
     } catch (XError& e) {
         g_jitError = e.what();
         return -1;
@@ -196,6 +225,13 @@ extern "C" int64_t lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, i
 }
 
 extern "C" const char* jitLastError() { return g_jitError.c_str(); }
+
+bool jitHasRaised() { return !g_jitRaised.isNone(); }
+void jitTakeRaised(Value* out) {
+    *out = std::move(g_jitRaised);
+    g_jitRaised = Value();
+}
+
 
 // ---------------------------------------------------------------- 支持的指令子集
 bool jitSupports(const IRFunc& fn) {

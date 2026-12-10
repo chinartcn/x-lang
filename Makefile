@@ -152,7 +152,8 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	@echo "== 功能测试 =="
 	@for t in tests/new_features.x tests/advanced_features.x tests/full_test.x tests/regression.x tests/jit_semantics.x tests/stdlib.x \
 	          tests/smoke.x tests/language_core.x tests/patterns_features.x tests/oop_types.x \
-	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x; do \
+	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
+	          tests/exceptions.x; do \
 		out=$$($(BUILD)/lax run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -163,7 +164,8 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	@for t in tests/regression.x tests/jit_semantics.x tests/full_test.x \
 	          tests/new_features.x tests/advanced_features.x tests/smoke.x tests/stdlib.x \
 	          tests/language_core.x tests/patterns_features.x tests/oop_types.x \
-	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x; do \
+	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
+	          tests/exceptions.x; do \
 		$(BUILD)/lax run --jit-threshold 1 $$t > /tmp/lax_jit_hot.txt 2>&1; \
 		$(BUILD)/lax run $$t > /tmp/lax_jit_on.txt 2>&1; \
 		$(BUILD)/lax run --no-jit $$t > /tmp/lax_jit_off.txt 2>&1; \

@@ -12,6 +12,8 @@ static const std::vector<std::string> KEYWORDS = {
     // 新特性关键字
     "async", "await", "go", "defer", "select", "chan", "implements",
     "satisfies", "instanceof", "switch", "concept", "constexpr",
+    // 异常处理
+    "try", "except", "finally", "raise",
 };
 
 bool isKeyword(const std::string& s) {

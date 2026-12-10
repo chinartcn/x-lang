@@ -43,8 +43,55 @@
 | 中断 | `break`、`continue`、标签 break（`outer:` + `break outer`） |
 | 模式匹配 | `match x:` + `case 1:` / `case [a, b]:` / `case {"key": k}:` / `case _:` |
 | 多分支 | `switch x:` + `case 1, 2:` / `default:` |
-| 断言 | `assert cond, "message"` |
+| 断言 | `assert cond, "message"`（失败抛 `AssertionError`，可被捕获） |
+| 异常 | `try:` / `except T as e:` / `else:` / `finally:`、`raise X("msg")`、裸 `raise` 重抛 |
 | 其他 | `pass`、`return`、`yield` |
+
+### 2.1 异常处理
+
+异常是语言级一等对象：`try/except/else/finally` 语义与 Python 一致，
+`raise` 抛出异常对象，未捕获时由顶层打印 `未捕获的异常: <类型>: <消息>` 并附调用回溯
+（退出码 1）。
+
+```python
+def parse(text):
+    try:
+        return int(text)
+    except ValueError as e:
+        print("不是整数:", e)
+        return 0
+    finally:
+        print("解析完成")
+```
+
+| 能力 | 说明 |
+|------|------|
+| 捕获 | `except ValueError:`、`except ValueError as e:`（`e` 为异常对象） |
+| 类型匹配 | 按类继承链匹配：`except ArithmeticError` 能抓到 `ZeroDivisionError` |
+| 多有分支 | 依次匹配，只执行第一个命中的子句；`except (ValueError, TypeError):` 支持元组 |
+| 兜底 | 裸 `except:` 捕获所有异常（等价于 `except Exception:`） |
+| 正常路径 | `else:` 仅在 try 体无异常时执行，且其内部异常不被本 try 捕获 |
+| 清理 | `finally:` 恒执行（正常 / 异常 / `return` / `break` / `continue` 路径都会展开） |
+| 抛出 | `raise ValueError("坏值")`、`raise MyError(...)`；裸 `raise` 重新抛出当前异常 |
+| 运行时错误可捕获 | `ZeroDivisionError` / `IndexError` / `KeyError` / `NameError` / `TypeError` / `AttributeError` / `AssertionError` 等统一进入异常机制 |
+| 自定义异常 | `class AppError(Exception): pass`，支持多层继承与额外属性 |
+| 跨帧传播 | 异常穿过任意层函数调用 / 生成器 / JIT 帧后由最近的匹配 handler 接手 |
+
+内建异常层次（`except` 按此链匹配）：
+
+```
+Exception
+├── ArithmeticError ├── ZeroDivisionError └── OverflowError
+├── LookupError     ├── IndexError        └── KeyError
+├── TypeError  ValueError  NameError  AttributeError  AssertionError
+├── RuntimeError    ├── NotImplementedError  └── RecursionError
+└── OSError ├── IOError   ├── ImportError  ├── StopIteration
+    ├── KeyboardInterrupt  └── SystemExit
+```
+
+异常对象接口：`str(e)` 取消息、`repr(e)` 形如 `ValueError('坏值')`、
+`e.type` / `e.message` / `e.args`、`type(e)` 返回对应异常类、
+`isinstance(e, ValueError)` 按继承链判断。
 
 ## 3. 函数与作用域
 
@@ -146,7 +193,6 @@
 
 | 限制 | 说明 |
 |------|------|
-| 异常处理 | 没有 `try` / `except` / `finally` / `raise`；运行时错误只能由宿主捕获（`exec` 可单独执行代码片段） |
 | `super()` | 子类无法直接调用父类方法；可写作 `Base.method(self, ...)` |
 | 仅关键字参数 | 不支持 `def f(a, *, k=1)` 语法 |
 | 类型别名 | `type X = int` 只在编译期展开，不产生运行时名字 |

@@ -80,6 +80,8 @@ private:
     ast::AST* parseImport();
     ast::AST* parseReturn();
     ast::AST* parseAssert();
+    ast::AST* parseRaise();
+    ast::AST* parseTry();
     ast::AST* parseGlobalNonlocal(bool isGlobal);
 
     // ---- 表达式 ----

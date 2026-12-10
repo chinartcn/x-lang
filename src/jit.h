@@ -43,6 +43,11 @@ int64_t lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameI
 int64_t lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, int64_t nameIdx);
 // 最近一次 JIT 错误信息
 const char* jitLastError();
+// 异常跨 JIT 帧传递：JIT 生成的机器码没有展开信息（unwind table），
+// C++ 异常无法穿过它，因此助手捕获到 x-lang 异常后先暂存到线程局部，
+// 由 callFunction 在 JIT 帧退出之后重新抛出。
+bool jitHasRaised();
+void jitTakeRaised(Value* out);
 }
 
 // 释放 JIT 生成的代码（可执行内存由后端分配）

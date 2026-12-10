@@ -235,6 +235,11 @@ int main(int argc, char** argv) {
             for (auto& e : extPaths) vm.loadExtension(e);
             vm.loadEmbeddedExtensions(prog.extensions);
             vm.run(prog);
+        } catch (UncaughtException& e) {
+            fprintf(stderr, "未捕获的异常: %s\n", e.what());
+            std::string bt = vm.lastBacktrace.empty() ? vm.backtrace() : vm.lastBacktrace;
+            if (!bt.empty()) fprintf(stderr, "回溯 (最近调用在上):\n%s", bt.c_str());
+            return 1;
         } catch (XError& e) {
             fprintf(stderr, "运行时错误: %s\n", e.what());
             std::string bt = vm.lastBacktrace.empty() ? vm.backtrace() : vm.lastBacktrace;

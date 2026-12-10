@@ -38,6 +38,7 @@ static const OpInfo INFOS[OP__COUNT] = {
     {"CHAN_SEND", "none"}, {"CHAN_RECV", "none"},
     {"CHAN_TRY_RECV", "none"}, {"CHAN_TRY_SEND", "none"},
     {"GO", "none"}, {"DEFER", "none"}, {"AWAIT", "none"},
+    {"PUSH_TRY", "u32"}, {"POP_TRY", "none"}, {"RAISE", "none"}, {"RERAISE", "none"},
     {"HALT", "none"},
 };
 
@@ -66,6 +67,7 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
         case OP_PUSH_CONST:
         case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL:
         case OP_LOAD_ATTR: case OP_STORE_ATTR: case OP_LOAD_METHOD:
+        case OP_PUSH_TRY:
             if (!need(4)) break;
             d.u32a = rdU32(p); d.length = 5; return d;
         case OP_LOAD_LOCAL: case OP_STORE_LOCAL:
@@ -287,7 +289,7 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
     // magic + version
     const char magic[6] = {'L', 'A', 'X', 'I', 'R', '\0'};
     b.insert(b.end(), magic, magic + 6);
-    w.u16(1);              // version
+    w.u16(2);              // version（2: 新增异常处理器表）
     w.u32(prog.flags);
     w.str(prog.source_name);
     w.u32(prog.main_func);
@@ -333,6 +335,12 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
         for (auto& t : f.type_params) w.str(t);
         w.u32((uint32_t)f.lineTable.size());
         for (auto& lp : f.lineTable) { w.u32(lp.first); w.u32(lp.second); }
+        // 异常处理器表（version 2）
+        w.u32((uint32_t)f.excTable.size());
+        for (auto& e : f.excTable) {
+            w.u32(e.start); w.u32(e.end); w.u32(e.target);
+            w.u32(e.typeIdx);
+        }
     }
     // 类表
     w.u32((uint32_t)prog.classes.size());
@@ -377,7 +385,7 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
     if (memcmp(r.p, magic, 6) != 0) throw XError("不是有效的 lax IR 文件");
     r.off = 6;
     uint16_t ver = r.u16();
-    if (ver != 1) throw XError(strfmt("不支持的 IR 版本: ", ver));
+    if (ver < 1 || ver > 2) throw XError(strfmt("不支持的 IR 版本: ", ver));
 
     IRProgram p;
     p.flags = r.u32();
@@ -432,6 +440,14 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
         uint32_t nlt = r.u32();
         f.lineTable.resize(nlt);
         for (auto& lp : f.lineTable) { lp.first = r.u32(); lp.second = r.u32(); }
+        if (ver >= 2) {
+            uint32_t ne = r.u32();
+            f.excTable.resize(ne);
+            for (auto& e : f.excTable) {
+                e.start = r.u32(); e.end = r.u32(); e.target = r.u32();
+                e.typeIdx = r.u32();
+            }
+        }
         if (f.name_idx != UINT32_MAX && f.name_idx < p.names.size())
             f.name = p.names[f.name_idx];
     }
@@ -551,6 +567,7 @@ std::string disassemble(const IRProgram& prog) {
                 case OP_FOR_ITER:
                     os << " -> " << (long long)(ip + d.length + d.i32a); break;
                 case OP_ASSERT: os << " has_msg=" << (int)d.u8a; break;
+                case OP_PUSH_TRY: os << " handler=" << d.u32a; break;
                 case OP_IMPORT_MODULE:
                     os << " module=" << prog.modules[d.u32a].name; break;
                 case OP_IMPORT_ATTR:
@@ -561,6 +578,19 @@ std::string disassemble(const IRProgram& prog) {
             }
             os << "\n";
             ip += d.length;
+        }
+        if (!f.excTable.empty()) {
+            os << "  excTable:\n";
+            for (size_t ei = 0; ei < f.excTable.size(); ei++) {
+                const auto& e = f.excTable[ei];
+                os << "    [" << ei << "] " << e.start << ".." << e.end
+                   << " -> " << e.target
+                   << " type=" << (e.typeIdx == UINT32_MAX
+                                        ? std::string("*")
+                                        : (e.typeIdx < prog.names.size() ? prog.names[e.typeIdx]
+                                                                         : std::string("?")))
+                   << "\n";
+            }
         }
         os << "\n";
     }

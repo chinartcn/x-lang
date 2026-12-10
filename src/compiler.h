@@ -87,6 +87,14 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> lineTable;
         int compContainerSlot = -1;            // 推导式容器 slot
         std::string pendingLabel;              // 待附加到下一循环的标签
+        // ---- 异常处理 ----
+        std::vector<ExcHandlerEntry> excTable; // 本函数异常处理器表
+        // finally 上下文：return/break/continue 离开 try 时需要就地执行
+        struct FinallyScope {
+            std::vector<ast::AST*>* body = nullptr;
+            size_t loopDepth = 0;              // 进入 try 时的循环嵌套层数
+        };
+        std::vector<FinallyScope> finallys;
     };
 
     // ---------- 成员 ----------
@@ -105,6 +113,12 @@ private:
     void assignIRIndices(FnCtx* ctx);
     void genFunction(FnCtx* ctx);
     void genStmt(ast::AST* node, Gen& g);
+    void genTry(ast::AST* node, Gen& g);
+    void genRaise(ast::AST* node, Gen& g);
+    // 生成 except 子句的类型名（元组展开为多个）
+    void collectExceptTypes(ast::AST* t, std::vector<std::string>& out, int line);
+    // 离开 try（return/break/continue）时就地展开 finally 体
+    void emitFinallyInline(Gen& g, size_t untilLoopDepth, bool isReturn);
     void genExpr(ast::AST* node, Gen& g, bool needValue);
     void genIndexValue(ast::AST* index, Gen& g);   // 下标/切片值（Slice → BUILD_SLICE）
     void genListComp(ast::AST* node, Gen& g, bool needValue);

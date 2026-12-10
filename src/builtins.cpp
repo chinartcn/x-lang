@@ -96,13 +96,18 @@ void registerBuiltins(VM& vm) {
         vm2.runtimeError(strfmt("TypeError: 对象没有长度: ", typeNameOf(v)));
     });
 
-    vm.registerBuiltin("type", [](VM&, CallArgs& a) -> Value {
+    vm.registerBuiltin("type", [](VM& vm2, CallArgs& a) -> Value {
         Value v = argAt(a, 0, "obj");
         if (v.isInt()) return builtinTypeClass(ObjType::Int);
         if (v.isFloat()) return builtinTypeClass(ObjType::Float);
         if (v.isBool()) return builtinTypeClass(ObjType::Bool);
         if (v.isNone()) return builtinTypeClass(ObjType::NoneType);
         if (v.isObj()) {
+            // 内建异常对象：type(e) 返回对应异常类（ValueError / KeyError ...）
+            if (v.u.obj->type == ObjType::ExceptionObj) {
+                auto it = vm2.builtins.find(v.as<ExceptionObj>()->type);
+                if (it != vm2.builtins.end()) return it->second;
+            }
             if (v.u.obj->type == ObjType::Instance) {
                 ClassObj* c = v.as<InstanceObj>()->cls;
                 if (c) {
@@ -133,6 +138,9 @@ void registerBuiltins(VM& vm) {
         if (!clsV.isObj() || clsV.u.obj->type != ObjType::Class)
             vm2.runtimeError("isinstance() 的第二个参数必须是类型");
         auto* target = clsV.as<ClassObj>();
+        // 内建异常对象按类型链匹配（ValueError 实例的 isinstance 走类链）
+        if (target->isException && obj.isObj() && obj.u.obj->type == ObjType::ExceptionObj)
+            return Value(excTypeMatch(obj, target->name));
         // 概念（结构化类型）：对象具备 concept 声明的方法集即视为其实例
         if (target->isConcept)
             return Value(typeCheckDesc(vm2, target->name, obj));
@@ -656,6 +664,9 @@ void registerBuiltins(VM& vm) {
     vm.registerBuiltin("Lock", [](VM&, CallArgs&) -> Value {
         return Value(new LockObj());
     });
+
+    // 内建异常类层次：Exception / ValueError / TypeError / ...
+    registerExceptionClasses(vm);
     (void)vm;
 }
 

@@ -45,6 +45,36 @@ range(1, 10, 2) # 1,3,5,7,9
 
 装箱类型：`Integer(x)`、`Double(x)`、`Boolean(x)`、`String(x)` 创建带 `.value` 属性的包装实例，可与标量互转/比较。
 
+### 2.1 内建异常类
+
+以下名称是异常类对象，可 `raise`、可作 `except` 的类型、可 `isinstance` 判断，
+也可被用户类继承（`class MyError(ValueError): ...`）：
+
+| 类 | 父类 |
+|----|------|
+| `Exception` | —（根） |
+| `ArithmeticError` | `Exception` |
+| `ZeroDivisionError` / `OverflowError` | `ArithmeticError` |
+| `LookupError` | `Exception` |
+| `IndexError` / `KeyError` | `LookupError` |
+| `TypeError` / `ValueError` / `NameError` / `AttributeError` / `AssertionError` | `Exception` |
+| `RuntimeError` | `Exception` |
+| `NotImplementedError` / `RecursionError` | `RuntimeError` |
+| `OSError` / `ImportError` / `StopIteration` / `KeyboardInterrupt` / `SystemExit` | `Exception` |
+| `IOError` | `OSError` |
+
+```python
+try:
+    raise ValueError("坏值")
+except ArithmeticError:      # 不命中
+    pass
+except ValueError as e:      # 命中
+    print(e.type, str(e))    # ValueError 坏值
+```
+
+异常对象接口：`e.type`、`e.message`、`e.args`、`str(e)`、`repr(e)`；
+`type(e)` 返回对应异常类；`isinstance(e, Exception)` 沿继承链判断。
+
 ## 3. 反射与类型检查
 
 | 函数 | 说明 |

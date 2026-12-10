@@ -714,6 +714,162 @@ void Compiler::bindTargetStore(AST* target, Gen& g) {
     err(strfmt("无效的赋值目标: ", target->clsName()), target->line);
 }
 
+// ---------------------------------------------------------------- 异常处理
+void Compiler::collectExceptTypes(AST* t, std::vector<std::string>& out, int line) {
+    if (auto* n = dynamic_cast<Name*>(t)) { out.push_back(n->id); return; }
+    if (auto* tp = dynamic_cast<Tuple*>(t)) {
+        for (auto* e : tp->elts) collectExceptTypes(e, out, line);
+        return;
+    }
+    if (auto* at = dynamic_cast<Attribute*>(t)) { out.push_back(at->attr); return; }
+    err("except 的类型必须是异常类名、属性名或它们的元组", line);
+}
+
+void Compiler::emitFinallyInline(Gen& g, size_t loopDepth, bool isReturn) {
+    // 由内向外：越靠内的 try 越先执行 finally
+    std::vector<std::vector<AST*>*> bodies;
+    for (auto it = g.finallys.rbegin(); it != g.finallys.rend(); ++it) {
+        if (!isReturn && it->loopDepth <= loopDepth) break;
+        bodies.push_back(it->body);
+    }
+    if (bodies.empty()) return;
+    // 展开期间屏蔽 finally 栈：finally 体内部的 return/break 不应再次展开
+    // （否则 finally 里有 return 会无限递归展开）
+    std::vector<Gen::FinallyScope> saved = std::move(g.finallys);
+    g.finallys.clear();
+    for (auto* body : bodies)
+        for (auto* s : *body) genStmt(s, g);
+    g.finallys = std::move(saved);
+}
+
+void Compiler::genRaise(AST* node, Gen& g) {
+    auto* r = dynamic_cast<Raise*>(node);
+    if (!r) return;
+    if (!r->exc) { emit(g, OP_RERAISE); return; }   // 裸 raise：重新抛出当前异常
+    genExpr(r->exc, g, true);
+    emit(g, OP_RAISE);
+}
+
+// try/except/else/finally 的字节码布局：
+//
+//   PUSH_TRY fin            ; 覆盖 [bodyStart, finallyNorm)，target=finallyExc
+//   PUSH_TRY cN ... PUSH_TRY c0   ; except 条目倒序压栈 → 栈顶是第一个子句
+//   <body>
+//   POP_TRY × n             ; 弹出 except 条目（保留 fin）
+//   JUMP else/finallyNorm
+// handler_0: <绑定 as 名字> <body> JUMP finallyNorm
+// ...
+// else:      <orelse>                    ; 正常路径，不经过 handler
+// finallyNorm:
+//   POP_TRY                 ; 统一弹掉 fin
+//   <finalbody>
+//   JUMP end
+// finallyExc:               ; 异常路径：fin 已被 dispatch 弹出
+//   <finalbody>
+//   RERAISE
+// end:
+void Compiler::genTry(AST* node, Gen& g) {
+    auto* t = dynamic_cast<Try*>(node);
+    if (!t) return;
+    bool hasFinally = !t->finalbody.empty();
+    bool hasElse = !t->orelse.empty();
+
+    // 1) finally 保护条目
+    size_t bodyStart = g.code.size();
+    int finIdx = -1;
+    if (hasFinally) {
+        finIdx = (int)g.excTable.size();
+        ExcHandlerEntry e;
+        e.start = (uint32_t)bodyStart;
+        g.excTable.push_back(e);
+        emit(g, OP_PUSH_TRY);
+        emitU32(g, (uint32_t)finIdx);
+    }
+
+    // 2) except 条目（倒序压栈）
+    struct Clause {
+        ExceptHandler* h = nullptr;
+        std::vector<std::string> types;
+    };
+    std::vector<Clause> clauses;
+    for (auto* hn : t->handlers) {
+        auto* h = dynamic_cast<ExceptHandler*>(hn);
+        if (!h) continue;
+        Clause c;
+        c.h = h;
+        if (h->type) collectExceptTypes(h->type, c.types, h->line);
+        clauses.push_back(std::move(c));
+    }
+    std::vector<std::vector<int>> entries(clauses.size());
+    size_t nExceptEntries = 0;
+    for (int ci = (int)clauses.size() - 1; ci >= 0; --ci) {
+        auto& c = clauses[ci];
+        for (size_t ti = 0; ti < (c.types.empty() ? 1u : c.types.size()); ti++) {
+            int idx = (int)g.excTable.size();
+            ExcHandlerEntry e;
+            e.start = (uint32_t)bodyStart;
+            if (!c.types.empty()) e.typeIdx = prog.addName(c.types[c.types.size() - 1 - ti]);
+            g.excTable.push_back(e);
+            entries[ci].push_back(idx);
+            emit(g, OP_PUSH_TRY);
+            emitU32(g, (uint32_t)idx);
+            nExceptEntries++;
+        }
+    }
+
+    // 3) try 体
+    g.finallys.push_back({&t->finalbody, g.loops.size()});
+    for (auto* s : t->body) genStmt(s, g);
+    g.finallys.pop_back();
+
+    uint32_t bodyEnd = (uint32_t)g.code.size();
+    for (auto& v : entries)
+        for (int idx : v) g.excTable[idx].end = bodyEnd;
+    for (size_t k = 0; k < nExceptEntries; k++) emit(g, OP_POP_TRY);
+    size_t jumpAfterBody = emitJump(g, OP_JUMP);
+
+    // 4) handler 代码
+    std::vector<size_t> handlerJumps;
+    for (size_t ci = 0; ci < clauses.size(); ci++) {
+        size_t hip = g.code.size();
+        for (int idx : entries[ci]) g.excTable[idx].target = (uint32_t)hip;
+        // dispatch 已把异常对象压栈
+        if (!clauses[ci].h->name.empty())
+            emitStoreName(g, clauses[ci].h->name, clauses[ci].h->line);
+        else
+            emit(g, OP_POP);
+        g.finallys.push_back({&t->finalbody, g.loops.size()});
+        for (auto* s : clauses[ci].h->body) genStmt(s, g);
+        g.finallys.pop_back();
+        handlerJumps.push_back(emitJump(g, OP_JUMP));
+    }
+
+    // 5) else：正常出口（此处 except 条目已弹出，异常不再被本 try 捕获）
+    if (hasElse) {
+        patchTo(g, jumpAfterBody, g.code.size());
+        g.finallys.push_back({&t->finalbody, g.loops.size()});
+        for (auto* s : t->orelse) genStmt(s, g);
+        g.finallys.pop_back();
+    }
+
+    size_t finallyNorm = g.code.size();
+    for (size_t j : handlerJumps) patchTo(g, j, finallyNorm);
+    if (!hasElse) patchTo(g, jumpAfterBody, finallyNorm);
+
+    // 6) finally
+    if (hasFinally) {
+        g.excTable[finIdx].end = (uint32_t)finallyNorm;
+        emit(g, OP_POP_TRY);
+        for (auto* s : t->finalbody) genStmt(s, g);
+        size_t jumpOver = emitJump(g, OP_JUMP);
+        size_t finallyExc = g.code.size();
+        g.excTable[finIdx].target = (uint32_t)finallyExc;
+        for (auto* s : t->finalbody) genStmt(s, g);
+        emit(g, OP_RERAISE);
+        patchTo(g, jumpOver, g.code.size());
+    }
+}
+
 // ---------------------------------------------------------------- 语句生成
 void Compiler::genStmt(AST* node, Gen& g) {
     if (node->line != g.lastLine) {
@@ -730,11 +886,14 @@ void Compiler::genStmt(AST* node, Gen& g) {
         if (!s->label.empty()) {
             // 带标签：查找命名循环
             LoopCtx* target = nullptr;
-            for (auto it = g.loops.rbegin(); it != g.loops.rend(); ++it)
-                if ((*it)->label == s->label) { target = *it; break; }
+            size_t depth = 0;
+            for (size_t i = g.loops.size(); i-- > 0;)
+                if (g.loops[i]->label == s->label) { target = g.loops[i]; depth = i; break; }
             if (!target) err(strfmt("未找到标签 '", s->label, "'"), s->line);
+            emitFinallyInline(g, depth, false);
             target->breakJumps.push_back(emitJump(g, OP_JUMP));
         } else {
+            emitFinallyInline(g, g.loops.size() - 1, false);
             g.loops.back()->breakJumps.push_back(emitJump(g, OP_JUMP));
         }
         return;
@@ -743,11 +902,14 @@ void Compiler::genStmt(AST* node, Gen& g) {
         if (g.loops.empty()) err("continue 只能出现在循环内", s->line);
         if (!s->label.empty()) {
             LoopCtx* target = nullptr;
-            for (auto it = g.loops.rbegin(); it != g.loops.rend(); ++it)
-                if ((*it)->label == s->label) { target = *it; break; }
+            size_t depth = 0;
+            for (size_t i = g.loops.size(); i-- > 0;)
+                if (g.loops[i]->label == s->label) { target = g.loops[i]; depth = i; break; }
             if (!target) err(strfmt("未找到标签 '", s->label, "'"), s->line);
+            emitFinallyInline(g, depth, false);
             target->continueJumps.push_back(emitJump(g, OP_JUMP));
         } else {
+            emitFinallyInline(g, g.loops.size() - 1, false);
             g.loops.back()->continueJumps.push_back(emitJump(g, OP_JUMP));
         }
         return;
@@ -755,9 +917,19 @@ void Compiler::genStmt(AST* node, Gen& g) {
     if (auto* s = dynamic_cast<Return*>(node)) {
         if (s->value) genExpr(s->value, g, true);
         else { IRConst c; c.type = KC_NONE; emit(g, OP_PUSH_CONST); emitU32(g, prog.addConst(c)); }
+        // 值已在栈上；就地执行 finally（不能先弹，否则返回值丢失）
+        if (!g.finallys.empty()) {
+            // 先把返回值挪到临时 slot，跑完 finally 再放回栈顶
+            int tmp = g.scope->allocSlot();
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)tmp);
+            emitFinallyInline(g, 0, true);
+            emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)tmp);
+        }
         emit(g, OP_RETURN);
         return;
     }
+    if (auto* s = dynamic_cast<Raise*>(node)) { genRaise(node, g); return; }
+    if (auto* s = dynamic_cast<Try*>(node)) { genTry(node, g); return; }
     if (auto* s = dynamic_cast<Assert*>(node)) {
         genExpr(s->test, g, true);
         if (s->msg) { genExpr(s->msg, g, true); emit(g, OP_ASSERT); emitU8(g, 1); }
@@ -1461,14 +1633,16 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
         return;
     }
     if (auto* nm = dynamic_cast<Name*>(node)) {
-        if (needValue) emitLoadName(g, nm->id, nm->line);
+        // 语句位置也要真正求值一次：未定义名字应抛 NameError（与 Python 一致）
+        emitLoadName(g, nm->id, nm->line);
+        if (!needValue) emit(g, OP_POP);
         return;
     }
 
     if (auto* b = dynamic_cast<BinOp*>(node)) {
-        genExpr(b->left, g, needValue);
-        genExpr(b->right, g, needValue);
-        if (!needValue) return;
+        // 二元运算可能抛异常（除零、类型不匹配…）：语句位置也必须真正求值
+        genExpr(b->left, g, true);
+        genExpr(b->right, g, true);
         uint8_t op;
         switch ((int64_t)b->op) {
             case Add: op = OP_BINARY_ADD; break;
@@ -1486,12 +1660,12 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
             default: err("无效的二元运算符", b->line);
         }
         emit(g, op);
+        if (!needValue) emit(g, OP_POP);
         return;
     }
 
     if (auto* u = dynamic_cast<UnaryOp*>(node)) {
-        genExpr(u->operand, g, needValue);
-        if (!needValue) return;
+        genExpr(u->operand, g, true);
         uint8_t op;
         switch ((int64_t)u->op) {
             case USub: op = OP_UNARY_NEG; break;
@@ -1501,6 +1675,7 @@ void Compiler::genExpr(AST* node, Gen& g, bool needValue) {
             default: err("无效的一元运算符", u->line);
         }
         emit(g, op);
+        if (!needValue) emit(g, OP_POP);
         return;
     }
 
@@ -2171,6 +2346,7 @@ void Compiler::genFunction(FnCtx* ctx) {
         f.local_names[i] = prog.addName(ctx->scope->params[i]);
     f.code = std::move(g.code);
     f.lineTable = std::move(g.lineTable);
+    f.excTable = std::move(g.excTable);
 }
 
 // ---------------------------------------------------------------- import 注册

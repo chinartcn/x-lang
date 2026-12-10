@@ -123,6 +123,63 @@ static std::vector<Value> collectCells(Frame& frame, const std::vector<uint32_t>
 }
 
 // ---------------------------------------------------------------- 主循环
+// 运行时错误消息通常已带 "TypeError: ..." 前缀；没有可识别前缀的归为 RuntimeError
+static Value runtimeErrorToException(const RuntimeError& e) {
+    std::string msg = e.what();
+    size_t p = msg.find(':');
+    if (p != std::string::npos && p > 0 && p < 40) {
+        std::string prefix = msg.substr(0, p);
+        while (!prefix.empty() && prefix.back() == ' ') prefix.pop_back();
+        if (isBuiltinExceptionName(prefix)) {
+            size_t b = p + 1;
+            while (b < msg.size() && msg[b] == ' ') b++;
+            return makeException(prefix, msg.substr(b));
+        }
+    }
+    return makeException("RuntimeError", msg);
+}
+
+void VM::throwException(const Value& exc) {
+    throw RaisedException(exc);
+}
+
+bool VM::dispatchException(Frame& frame, const Value& exc) {
+    const IRFunc* fn = frame.fn;
+    if (!fn || fn->excTable.empty() || frame.tryStack.empty()) return false;
+    const auto& nm = prog->names;
+    for (int i = (int)frame.tryStack.size() - 1; i >= 0; --i) {
+        uint32_t hi = frame.tryStack[i].first;
+        if (hi >= fn->excTable.size()) continue;
+        const ExcHandlerEntry& e = fn->excTable[hi];
+        // 只处理覆盖「出错指令」的条目
+        if (frame.insnIp < e.start || frame.insnIp >= e.end) continue;
+        // handler 自身入口处再抛 → 交给外层，避免同一处理器自我循环
+        if (e.target == frame.insnIp) continue;
+        if (e.typeIdx != UINT32_MAX && e.typeIdx < nm.size() &&
+            !excTypeMatch(exc, nm[e.typeIdx]))
+            continue;
+        // 值栈回滚到进入 try 时的深度，并把异常对象压栈供 handler 绑定
+        uint32_t base = frame.tryStack[i].second;
+        if (base <= frame.stack.size()) frame.stack.resize(base);
+        frame.tryStack.resize(i);
+        frame.curExc = exc;
+        frame.ip = e.target;
+        frame.insnIp = e.target;
+        frame.stack.push_back(exc);
+        return true;
+    }
+    return false;
+}
+
+// raise 的取值归一化：允许异常对象 / 异常类（类 → 无消息实例）
+static Value normalizeExceptionValue(const Value& v) {
+    if (v.isObj() && v.u.obj->type == ObjType::Class && v.as<ClassObj>()->isException)
+        return makeException(v.as<ClassObj>()->name, "");
+    if (isExceptionValue(v)) return v;
+    throw RuntimeError(strfmt("TypeError: 只能抛出异常对象（ExceptionObj / 异常类实例），得到 ",
+                              typeNameOf(v)));
+}
+
 Value VM::execute(Frame& frame) {
     const IRFunc& fn = *frame.fn;
     const auto& code = fn.code;
@@ -139,13 +196,17 @@ Value VM::execute(Frame& frame) {
     };
     auto push = [&](const Value& v) { stack.push_back(v); };
 
-    try {
+    // 异常进入本帧时：若能就地分发到 handler 就重置 ip 重新进入主循环，
+    // 否则原样向上抛（callStack 由下方统一弹出）。
+    for (;;) {
+      try {
         while (true) {
             if (frame.ip >= code.size()) {
                 // 隐式返回 None
                 callStack.pop_back();
                 return Value();
             }
+            frame.insnIp = frame.ip;
             uint8_t op = code[frame.ip++];
             switch (op) {
                 case OP_NOP: break;
@@ -445,6 +506,7 @@ Value VM::execute(Frame& frame) {
                             auto* bc = b.as<ClassObj>();
                             cls->bases.push_back(bc);
                             if (bc->isInterface) cls->interfaces.push_back(bc->name);
+                            if (bc->isException) cls->isException = true;
                         }
                     }
                     push(Value(cls));
@@ -644,6 +706,8 @@ Value VM::execute(Frame& frame) {
                     g->derefs = std::move(frame.derefs);
                     g->stack = std::move(frame.stack);
                     g->ip = frame.ip;
+                    g->tryStack = frame.tryStack;
+                    g->curExc = frame.curExc;
                     g->module = frame.module;
                     g->started = true;
                     callStack.pop_back();
@@ -827,8 +891,13 @@ Value VM::execute(Frame& frame) {
                             inGoroutine = true;
                             Value result;
                             std::string error;
+                            Value raised;
                             try {
                                 result = callValue(callable, args);
+                            } catch (RaisedException& e) {
+                                // 保留异常对象本身，join() 时按原类型重抛
+                                raised = e.exc;
+                                error = e.text;
                             } catch (XError& e) {
                                 error = e.what();
                             } catch (std::exception& e) {
@@ -838,6 +907,7 @@ Value VM::execute(Frame& frame) {
                                 std::lock_guard<std::mutex> lk(state->mu);
                                 state->result = std::move(result);
                                 state->error = std::move(error);
+                                state->exc = std::move(raised);
                                 state->done = true;
                             }
                             state->cv.notify_all();
@@ -863,6 +933,26 @@ Value VM::execute(Frame& frame) {
                     }
                     break;
                 }
+                case OP_PUSH_TRY: {
+                    uint32_t hi = frame.rdU32();
+                    frame.tryStack.emplace_back(hi, (uint32_t)stack.size());
+                    break;
+                }
+                case OP_POP_TRY: {
+                    if (!frame.tryStack.empty()) frame.tryStack.pop_back();
+                    break;
+                }
+                case OP_RAISE: {
+                    Value exc = pop();
+                    throwException(normalizeExceptionValue(exc));
+                    break;
+                }
+                case OP_RERAISE: {
+                    if (frame.curExc.isNone())
+                        throw RuntimeError("RuntimeError: 没有活动的异常可重新抛出");
+                    throwException(frame.curExc);
+                    break;
+                }
                 case OP_HALT: {
                     callStack.pop_back();
                     return Value();
@@ -872,10 +962,29 @@ Value VM::execute(Frame& frame) {
                     throw RuntimeError(strfmt("未知指令: ", (int)op));
             }
         }
-    } catch (...) {
+      } catch (RaisedException& re) {
+        if (dispatchException(frame, re.exc)) { lastBacktrace.clear(); continue; }
+        if (lastBacktrace.empty()) lastBacktrace = backtrace();
+        // goroutine 线程里本帧就是"最外层"，但异常要交回 join() 重新抛出
+        bool outermost = (callStack.size() <= 1) && !inGoroutine;
+        callStack.pop_back();
+        // 最外层无人接手：转成 XError 交给 main 打印（含退出码 / 回溯）
+        if (outermost) throw UncaughtException(re.text);
+        throw;
+      } catch (RuntimeError& e) {
+        // 运行时错误同样是可捕获的异常：按消息前缀归类（"ZeroDivisionError: ..."）
+        if (!fn.excTable.empty() && dispatchException(frame, runtimeErrorToException(e))) {
+            lastBacktrace.clear();
+            continue;
+        }
         if (lastBacktrace.empty()) lastBacktrace = backtrace();
         callStack.pop_back();
         throw;
+      } catch (...) {
+        if (lastBacktrace.empty()) lastBacktrace = backtrace();
+        callStack.pop_back();
+        throw;
+      }
     }
 }
 
@@ -929,10 +1038,10 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                                 throw std::invalid_argument("");
                             return Value((int64_t)v);
                         } catch (...) {
-                            throw RuntimeError(strfmt("无效的字面量: '", s, "'"));
+                            throw RuntimeError(strfmt("ValueError: 无效的字面量: '", s, "'"));
                         }
                     }
-                    throw RuntimeError(strfmt("无法转换为 int: ", typeNameOf(arg)));
+                    throw RuntimeError(strfmt("ValueError: 无法转换为 int: ", typeNameOf(arg)));
                 }
                 if (n == "float") {
                     if (arg.isFloat()) return arg;
@@ -946,10 +1055,10 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                             if (pos != s.size()) throw std::invalid_argument("");
                             return Value(v);
                         } catch (...) {
-                            throw RuntimeError(strfmt("无法转换为 float: '", s, "'"));
+                            throw RuntimeError(strfmt("ValueError: 无效的字面量: '", s, "'"));
                         }
                     }
-                    throw RuntimeError(strfmt("无法转换为 float: ", typeNameOf(arg)));
+                    throw RuntimeError(strfmt("ValueError: 无法转换为 float: ", typeNameOf(arg)));
                 }
                 if (n == "str") {
                     if (arg.isObj() && arg.u.obj->type == ObjType::Str) return arg;
@@ -1042,6 +1151,22 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                 }
                 throw RuntimeError(strfmt("无法构造 ", n));
             }
+            // 内建异常类：直接构造轻量异常对象（带类型名与消息）
+            if (cls->isException && isBuiltinExceptionName(cls->name)) {
+                std::string m;
+                if (!args.pos.empty()) {
+                    if (args.pos.size() == 1) m = strValue(args.pos[0]);
+                    else {
+                        m = "(";
+                        for (size_t i = 0; i < args.pos.size(); i++) {
+                            if (i) m += ", ";
+                            m += reprValue(args.pos[i]);
+                        }
+                        m += ")";
+                    }
+                }
+                return makeException(cls->name, m);
+            }
             // 用户类：创建实例 + __init__
             {
                 auto* inst = new InstanceObj();
@@ -1062,6 +1187,18 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                     return false;
                 };
                 if (cls->methods.count("__init__") || !cls->bases.empty()) findInit(cls);
+                if (cls->isException) {
+                    // 异常实例：暴露 message / args，方便 except ... as e 里读取
+                    if (!inst->attrs.count("message")) {
+                        std::string m = args.pos.empty() ? std::string() : strValue(args.pos[0]);
+                        inst->attrs["message"] = Value(makeStr(m));
+                    }
+                    if (!inst->attrs.count("args")) {
+                        auto* argl = new ListObj();
+                        for (auto& x : args.pos) argl->items.push_back(x);
+                        inst->attrs["args"] = Value(argl);
+                    }
+                }
                 return self;
             }
         }
@@ -1178,7 +1315,7 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
     syncCellParams(frame.locals, frame.cells, irf);
     // ---- JIT：热点函数编译执行 ----
     if (jit && jit->enabled && !inGoroutine && !(irf.flags & FF_GENERATOR) &&
-        !jit->isDisabled(&irf)) {
+        irf.excTable.empty() && !jit->isDisabled(&irf)) {
         // resolve 内部走 thread_local 无锁缓存：热路径（已编译函数/已判定
         // 不可编译函数）完全不碰互斥锁。
         size_t need = 0;
@@ -1205,6 +1342,12 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
             if (getenv("LAX_JIT_TRACE"))
                 fprintf(stderr, "[jit-call] ret=%s (r=%d)\n", reprValue(jret).c_str(), r);
             if (r == 0) return jret;
+            // 助手捕获到的 x-lang 异常：JIT 帧已退出，这里重新抛出
+            if (jitHasRaised()) {
+                Value ex;
+                jitTakeRaised(&ex);
+                throw RaisedException(std::move(ex));
+            }
             if (r == 1) throw RuntimeError(jitLastError());
             // r == 2 → 回退解释执行
         }
@@ -1301,6 +1444,8 @@ Value VM::generatorNext(GeneratorObj* g) {
         frame.derefs = std::move(g->derefs);
         frame.stack = std::move(g->stack);
         frame.ip = g->ip;
+        frame.tryStack = g->tryStack;
+        frame.curExc = g->curExc;
         frame.module = g->module;
     }
     Value result = execute(frame);

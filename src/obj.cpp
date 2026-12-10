@@ -354,7 +354,7 @@ static void reprInto(const Value& v, std::string& out, int depth) {
                 }
                 case ObjType::ExceptionObj: {
                     auto* e = v.as<ExceptionObj>();
-                    out += e->type + "(" + e->message + ")";
+                    out += e->type + "('" + e->message + "')";
                     return;
                 }
                 case ObjType::AstNode: {
@@ -425,8 +425,17 @@ std::string strValue(const Value& v) {
             // 实例的 __str__ 方法？
             Obj* o = v.u.obj;
             if (o->type == ObjType::Str) return v.as<StrObj>()->s;
+            // 异常对象：str(e) 只给消息（与 Python 一致）
+            if (o->type == ObjType::ExceptionObj) {
+                auto* e = v.as<ExceptionObj>();
+                return e->message.empty() ? e->type : e->message;
+            }
             if (o->type == ObjType::Instance) {
                 auto* inst = v.as<InstanceObj>();
+                if (inst->cls && inst->cls->isException) {
+                    auto it = inst->attrs.find("message");
+                    if (it != inst->attrs.end()) return strValue(it->second);
+                }
                 if (inst->cls) {
                     auto it = inst->cls->methods.find("__str__");
                     if (it != inst->cls->methods.end()) {
@@ -591,7 +600,7 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
         if (idx.isInt()) {
             size_t i;
             if (!normalizeIndex(idx.u.i, s.size(), i)) {
-                vm.runtimeError(strfmt("字符串下标越界: ", idx.u.i));
+                vm.runtimeError(strfmt("IndexError: 字符串下标越界: ", idx.u.i));
             }
             out = Value(makeStr(std::string(1, s[i])));
             return true;
@@ -600,7 +609,7 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             auto* sl = idx.as<SliceObj>();
             int64_t len = (int64_t)s.size();
             int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
-            if (step == 0) vm.runtimeError("切片步长不能为 0");
+            if (step == 0) vm.runtimeError("ValueError: 切片步长不能为 0");
             int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i
                           : (sl->lower.tag == TAG_NONE ? (step > 0 ? 0 : len - 1) : -1);
             int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i
@@ -621,14 +630,14 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             out = Value(makeStr(r));
             return true;
         }
-        vm.runtimeError("字符串下标必须是整数或切片");
+        vm.runtimeError("TypeError: 字符串下标必须是整数或切片");
     }
     if (container.isObj() && container.u.obj->type == ObjType::List) {
         auto& items = container.as<ListObj>()->items;
         if (idx.isInt()) {
             size_t i;
             if (!normalizeIndex(idx.u.i, items.size(), i))
-                vm.runtimeError(strfmt("列表下标越界: ", idx.u.i));
+                vm.runtimeError(strfmt("IndexError: 列表下标越界: ", idx.u.i));
             out = items[i];
             return true;
         }
@@ -636,7 +645,7 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             auto* sl = idx.as<SliceObj>();
             int64_t len = (int64_t)items.size();
             int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
-            if (step == 0) vm.runtimeError("切片步长不能为 0");
+            if (step == 0) vm.runtimeError("ValueError: 切片步长不能为 0");
             int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i
                           : (sl->lower.tag == TAG_NONE ? (step > 0 ? 0 : len - 1) : -1);
             int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i
@@ -656,14 +665,14 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             out = Value(r);
             return true;
         }
-        vm.runtimeError("列表下标必须是整数或切片");
+        vm.runtimeError("TypeError: 列表下标必须是整数或切片");
     }
     if (container.isObj() && container.u.obj->type == ObjType::Tuple) {
         auto& items = container.as<TupleObj>()->items;
         if (idx.isInt()) {
             size_t i;
             if (!normalizeIndex(idx.u.i, items.size(), i))
-                vm.runtimeError(strfmt("元组下标越界: ", idx.u.i));
+                vm.runtimeError(strfmt("IndexError: 元组下标越界: ", idx.u.i));
             out = items[i];
             return true;
         }
@@ -688,11 +697,11 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             out = Value(r);
             return true;
         }
-        vm.runtimeError("元组下标必须是整数或切片");
+        vm.runtimeError("TypeError: 元组下标必须是整数或切片");
     }
     if (container.isObj() && container.u.obj->type == ObjType::Dict) {
         if (!container.as<DictObj>()->get(idx, out))
-            vm.runtimeError(strfmt("字典键不存在: ", reprValue(idx)));
+            vm.runtimeError(strfmt("KeyError: ", reprValue(idx)));
         return true;
     }
     if (container.isObj() && container.u.obj->type == ObjType::Instance) {
@@ -724,7 +733,7 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             out = vm.callValue(bmv, a);
             return true;
         }
-        vm.runtimeError("对象不支持下标访问");
+        vm.runtimeError("TypeError: 对象不支持下标访问");
     }
     vm.runtimeError(strfmt("类型 '", typeNameOf(container), "' 不支持下标访问"));
 }
@@ -737,7 +746,7 @@ void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v) 
             int64_t n = idx.u.i;
             if (n < 0) n += (int64_t)list->items.size();
             if (n < 0 || n >= (int64_t)list->items.size())
-                vm.runtimeError(strfmt("列表下标越界: ", idx.u.i));
+                vm.runtimeError(strfmt("IndexError: 列表下标越界: ", idx.u.i));
             list->items[n] = v;
             return;
         }
@@ -762,20 +771,20 @@ void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v) 
             if (v.isObj() && v.u.obj->type == ObjType::List) {
                 auto& src = v.as<ListObj>()->items;
                 if (src.size() != positions.size())
-                    vm.runtimeError("切片赋值长度不匹配");
+                    vm.runtimeError("ValueError: 切片赋值长度不匹配");
                 for (size_t i = 0; i < positions.size(); i++) items[positions[i]] = src[i];
                 return;
             }
             if (v.isObj() && v.u.obj->type == ObjType::Tuple) {
                 auto& src = v.as<TupleObj>()->items;
                 if (src.size() != positions.size())
-                    vm.runtimeError("切片赋值长度不匹配");
+                    vm.runtimeError("ValueError: 切片赋值长度不匹配");
                 for (size_t i = 0; i < positions.size(); i++) items[positions[i]] = src[i];
                 return;
             }
-            vm.runtimeError("切片赋值需要列表或元组");
+            vm.runtimeError("TypeError: 切片赋值需要列表或元组");
         }
-        vm.runtimeError("列表下标必须是整数或切片");
+        vm.runtimeError("TypeError: 列表下标必须是整数或切片");
     }
     if (container.isObj() && container.u.obj->type == ObjType::Dict) {
         container.as<DictObj>()->set(idx, v);
@@ -797,7 +806,7 @@ void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v) 
                 return;
             }
         }
-        vm.runtimeError("对象不支持下标赋值");
+        vm.runtimeError("TypeError: 对象不支持下标赋值");
     }
     vm.runtimeError(strfmt("类型 '", typeNameOf(container), "' 不支持下标赋值"));
 }
@@ -1248,12 +1257,12 @@ const std::unordered_map<std::string, NativeMethod>& listMethods() {
         }},
         {"pop", [](VM& vm, Value self, CallArgs& a) -> Value {
             auto& items = self.as<ListObj>()->items;
-            if (items.empty()) vm.runtimeError("pop from empty list");
+            if (items.empty()) vm.runtimeError("IndexError: pop from empty list");
             if (a.get("index", 0, Value()).isInt()) {
                 int64_t idx = a.get("index", 0, Value()).u.i;
                 if (idx < 0) idx += (int64_t)items.size();
                 if (idx < 0 || idx >= (int64_t)items.size())
-                    vm.runtimeError("pop index out of range");
+                    vm.runtimeError("IndexError: pop index out of range");
                 Value v = items[idx];
                 items.erase(items.begin() + idx);
                 return v;
@@ -1386,11 +1395,11 @@ const std::unordered_map<std::string, NativeMethod>& dictMethods() {
                 return out;
             }
             if (a.has("default")) return a.get("default", 1, Value());
-            vm.runtimeError(strfmt("dict.pop: 键不存在: ", reprValue(key)));
+            vm.runtimeError(strfmt("KeyError: ", reprValue(key)));
         }},
         {"popitem", [](VM& vm, Value self, CallArgs&) -> Value {
             auto* d = self.as<DictObj>();
-            if (d->entries.empty()) vm.runtimeError("popitem from empty dict");
+            if (d->entries.empty()) vm.runtimeError("KeyError: popitem from empty dict");
             auto* t = new TupleObj();
             t->items.push_back(d->entries.back().first);
             t->items.push_back(d->entries.back().second);
@@ -1442,7 +1451,7 @@ const std::unordered_map<std::string, NativeMethod>& setMethods() {
         }},
         {"remove", [](VM& vm, Value self, CallArgs& a) -> Value {
             if (!self.as<SetObj>()->remove(a.get("item", 0, Value())))
-                vm.runtimeError("set.remove: 元素不存在");
+                vm.runtimeError("KeyError: set.remove: 元素不存在");
             return Value();
         }},
         {"discard", [](VM&, Value self, CallArgs& a) -> Value {
@@ -1451,7 +1460,7 @@ const std::unordered_map<std::string, NativeMethod>& setMethods() {
         }},
         {"pop", [](VM& vm, Value self, CallArgs&) -> Value {
             auto* s = self.as<SetObj>();
-            if (s->items.empty()) vm.runtimeError("pop from empty set");
+            if (s->items.empty()) vm.runtimeError("KeyError: pop from empty set");
             Value v = s->items.back();
             s->remove(v);
             return v;
@@ -1560,7 +1569,7 @@ const std::unordered_map<std::string, NativeMethod>& fileMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
         {"read", [](VM& vm, Value self, CallArgs& a) -> Value {
             auto* f = self.as<FileObj>();
-            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
             if (a.get("size", 0, Value()).isInt()) {
                 size_t n = (size_t)a.get("size", 0, Value()).u.i;
                 std::string buf(n, '\0');
@@ -1576,7 +1585,7 @@ const std::unordered_map<std::string, NativeMethod>& fileMethods() {
         }},
         {"readline", [](VM& vm, Value self, CallArgs&) -> Value {
             auto* f = self.as<FileObj>();
-            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
             std::string line;
             int c = 0;
             while ((c = fgetc(f->fp)) != EOF) {
@@ -1587,7 +1596,7 @@ const std::unordered_map<std::string, NativeMethod>& fileMethods() {
         }},
         {"readlines", [](VM& vm, Value self, CallArgs&) -> Value {
             auto* f = self.as<FileObj>();
-            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
             auto* r = new ListObj();
             std::string line;
             int c;
@@ -1600,7 +1609,7 @@ const std::unordered_map<std::string, NativeMethod>& fileMethods() {
         }},
         {"write", [](VM& vm, Value self, CallArgs& a) -> Value {
             auto* f = self.as<FileObj>();
-            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
             std::string s = strValue(a.get("data", 0, Value()));
             size_t n = fwrite(s.data(), 1, s.size(), f->fp);
             return Value((int64_t)n);
@@ -1617,12 +1626,12 @@ const std::unordered_map<std::string, NativeMethod>& fileMethods() {
         }},
         {"tell", [](VM& vm, Value self, CallArgs&) -> Value {
             auto* f = self.as<FileObj>();
-            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
             return Value((int64_t)ftell(f->fp));
         }},
         {"seek", [](VM& vm, Value self, CallArgs& a) -> Value {
             auto* f = self.as<FileObj>();
-            if (f->closed || !f->fp) vm.runtimeError("文件已关闭");
+            if (f->closed || !f->fp) vm.runtimeError("ValueError: 文件已关闭");
             int64_t off = a.get("offset", 0, Value(0)).isInt() ? a.get("offset", 0, Value(0)).u.i : 0;
             int whence = a.get("whence", 1, Value(0)).isInt() ? (int)a.get("whence", 1, Value(0)).u.i : 0;
             fseek(f->fp, (long)off, whence);
@@ -2173,6 +2182,10 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out) {
             out = Value(static_cast<InstanceObj*>(o)->cls);
             return true;
         }
+        if (o->type == ObjType::ExceptionObj) {
+            auto it = vm.builtins.find(static_cast<ExceptionObj*>(o)->type);
+            if (it != vm.builtins.end()) { out = it->second; return true; }
+        }
         out = builtinTypeClass(o->type);
         return true;
     }
@@ -2201,6 +2214,29 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out) {
             }
             return false;
         }
+        case ObjType::ExceptionObj: {
+            auto* e = static_cast<ExceptionObj*>(o);
+            if (name == "type" || name == "exc_type" || name == "__name__") {
+                out = Value(makeStr(e->type));
+                return true;
+            }
+            if (name == "message" || name == "msg") {
+                out = Value(makeStr(e->message));
+                return true;
+            }
+            if (name == "args") {
+                auto* l = new ListObj();
+                if (!e->message.empty()) l->items.push_back(Value(makeStr(e->message)));
+                out = Value(l);
+                return true;
+            }
+            if (name == "str" || name == "text") {
+                out = Value(makeStr(exceptionToString(obj)));
+                return true;
+            }
+            if (name == "with_traceback" || name == "add_note") return false;
+            return false;
+        }
         case ObjType::Class: {
             auto* cls = static_cast<ClassObj*>(o);
             auto it = cls->attrs.find(name);
@@ -2208,6 +2244,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out) {
             auto mit = cls->methods.find(name);
             if (mit != cls->methods.end()) { out = mit->second; return true; }
             // 反射元数据：类文档字符串与类级变量注解
+            if (name == "__name__") { out = Value(makeStr(cls->name)); return true; }
             if (name == "__doc__") { out = Value(makeStr(cls->doc)); return true; }
             if (name == "__annotations__") {
                 auto* d = new DictObj();
@@ -2602,10 +2639,10 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
                 if (bothInt) { out = Value(a.u.i * b.u.i); return true; }
                 out = Value(x * y); return true;
             case OP_BINARY_DIV:
-                if (y == 0) vm.runtimeError("除零错误");
+                if (y == 0) vm.runtimeError("ZeroDivisionError: 除零错误");
                 out = Value(x / y); return true;
             case OP_BINARY_FLOORDIV:
-                if (y == 0) vm.runtimeError("除零错误");
+                if (y == 0) vm.runtimeError("ZeroDivisionError: 除零错误");
                 if (bothInt) {
                     int64_t q = a.u.i / b.u.i;
                     if ((a.u.i % b.u.i != 0) && ((a.u.i < 0) != (b.u.i < 0))) q--;
@@ -2614,7 +2651,7 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
                 }
                 out = Value(floor(x / y)); return true;
             case OP_BINARY_MOD:
-                if (y == 0) vm.runtimeError("除零错误");
+                if (y == 0) vm.runtimeError("ZeroDivisionError: 除零错误");
                 if (bothInt) {
                     int64_t r = a.u.i % b.u.i;
                     if (r != 0 && ((r < 0) != (b.u.i < 0))) r += b.u.i;
@@ -2639,25 +2676,25 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
                 }
                 out = Value(pow(x, y)); return true;
             case OP_BINARY_LSHIFT:
-                if (!bothInt) vm.runtimeError("位移运算需要整数");
-                if (b.u.i < 0 || b.u.i >= 63) vm.runtimeError("无效的位移量");
+                if (!bothInt) vm.runtimeError("TypeError: 位移运算需要整数");
+                if (b.u.i < 0 || b.u.i >= 63) vm.runtimeError("ValueError: 无效的位移量");
                 out = Value(a.u.i << b.u.i); return true;
             case OP_BINARY_RSHIFT:
-                if (!bothInt) vm.runtimeError("位移运算需要整数");
-                if (b.u.i < 0 || b.u.i >= 63) vm.runtimeError("无效的位移量");
+                if (!bothInt) vm.runtimeError("TypeError: 位移运算需要整数");
+                if (b.u.i < 0 || b.u.i >= 63) vm.runtimeError("ValueError: 无效的位移量");
                 out = Value(a.u.i >> b.u.i); return true;
             case OP_BINARY_BAND:
-                if (!bothInt) vm.runtimeError("位运算需要整数");
+                if (!bothInt) vm.runtimeError("TypeError: 位运算需要整数");
                 out = Value(a.u.i & b.u.i); return true;
             case OP_BINARY_BOR:
-                if (!bothInt) vm.runtimeError("位运算需要整数");
+                if (!bothInt) vm.runtimeError("TypeError: 位运算需要整数");
                 out = Value(a.u.i | b.u.i); return true;
             case OP_BINARY_BXOR:
-                if (!bothInt) vm.runtimeError("位运算需要整数");
+                if (!bothInt) vm.runtimeError("TypeError: 位运算需要整数");
                 out = Value(a.u.i ^ b.u.i); return true;
         }
     }
-    vm.runtimeError(strfmt("不支持的二元运算: ", typeNameOf(a), " 和 ", typeNameOf(b)));
+    vm.runtimeError(strfmt("TypeError: 不支持的二元运算: ", typeNameOf(a), " 和 ", typeNameOf(b)));
 }
 
 // ---------------------------------------------------------------- 比较
@@ -2788,7 +2825,7 @@ bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm)
             vm.runtimeError(strfmt("不支持比较: ", typeNameOf(a), " 和 ", typeNameOf(b)));
         }
     }
-    vm.runtimeError("无效的比较操作");
+    vm.runtimeError("TypeError: 无效的比较操作");
 }
 
 // ---------------------------------------------------------------- 迭代
@@ -3064,7 +3101,10 @@ Value TaskObj::join() {
         state->cv.wait(lk, [&] { return state->done; });
         if (!state->error.empty()) {
             std::string err = state->error;   // 拷出，避免持锁抛异常
+            Value exc = state->exc;
             lk.unlock();
+            // 任务内的 x-lang 异常按原类型重抛，调用方可用同样的 except 捕获
+            if (exc.isObj()) throw RaisedException(std::move(exc));
             throw RuntimeError("goroutine 错误: " + err);
         }
         Value out = state->result;   // 拷贝（incref）
@@ -3389,6 +3429,162 @@ const std::unordered_map<std::string, NativeMethod>& taskMethods() {
         }},
     };
     return m;
+}
+
+// ==================== 异常层次与匹配 ====================
+//
+// 内建异常类层次（对齐 Python 常用集合）：
+//
+//   Exception
+//   ├── ArithmeticError ── ZeroDivisionError / OverflowError
+//   ├── LookupError     ── IndexError / KeyError
+//   ├── TypeError / ValueError / NameError / AttributeError
+//   ├── RuntimeError    ── NotImplementedError / RecursionError
+//   ├── AssertionError / OSError / ImportError / StopIteration
+//   └── KeyboardInterrupt / SystemExit
+struct ExcClsDef { const char* name; const char* parent; };
+static const ExcClsDef kExcClasses[] = {
+    {"Exception", ""},
+    {"ArithmeticError", "Exception"},
+    {"ZeroDivisionError", "ArithmeticError"},
+    {"OverflowError", "ArithmeticError"},
+    {"LookupError", "Exception"},
+    {"IndexError", "LookupError"},
+    {"KeyError", "LookupError"},
+    {"TypeError", "Exception"},
+    {"ValueError", "Exception"},
+    {"NameError", "Exception"},
+    {"AttributeError", "Exception"},
+    {"RuntimeError", "Exception"},
+    {"NotImplementedError", "RuntimeError"},
+    {"RecursionError", "RuntimeError"},
+    {"AssertionError", "Exception"},
+    {"OSError", "Exception"},
+    {"IOError", "OSError"},
+    {"ImportError", "Exception"},
+    {"StopIteration", "Exception"},
+    {"KeyboardInterrupt", "Exception"},
+    {"SystemExit", "Exception"},
+};
+
+const char* exceptionParent(const std::string& type) {
+    for (auto& d : kExcClasses)
+        if (type == d.name) return d.parent[0] ? d.parent : nullptr;
+    return nullptr;
+}
+
+bool isBuiltinExceptionName(const std::string& name) {
+    for (auto& d : kExcClasses)
+        if (name == d.name) return true;
+    return false;
+}
+
+std::vector<std::string> exceptionChainOf(const std::string& type) {
+    std::vector<std::string> chain;
+    std::string cur = type;
+    while (!cur.empty()) {
+        chain.push_back(cur);
+        const char* p = exceptionParent(cur);
+        if (!p) break;
+        cur = p;
+    }
+    return chain;
+}
+
+// 类对象 → 由内到外的类名链（含自身）
+static void classChainInto(ClassObj* c, std::vector<std::string>& out, int depth = 0) {
+    if (!c || depth > 32) return;
+    for (auto& s : out) if (s == c->name) return;
+    out.push_back(c->name);
+    for (auto* b : c->bases) classChainInto(b, out, depth + 1);
+    // 用户类继承内建异常类后，链上补全内建祖先（如 Exception）
+    if (c->bases.empty() && isBuiltinExceptionName(c->name))
+        for (auto& s : exceptionChainOf(c->name))
+            if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+}
+
+std::vector<std::string> excTypeChain(const Value& exc) {
+    std::vector<std::string> chain;
+    if (!exc.isObj()) return chain;
+    Obj* o = exc.u.obj;
+    if (o->type == ObjType::ExceptionObj) {
+        return exceptionChainOf(exc.as<ExceptionObj>()->type);
+    }
+    if (o->type == ObjType::Instance) {
+        classChainInto(exc.as<InstanceObj>()->cls, chain);
+        return chain;
+    }
+    if (o->type == ObjType::Class) {
+        classChainInto(exc.as<ClassObj>(), chain);
+        return chain;
+    }
+    return chain;
+}
+
+bool isExceptionValue(const Value& v) {
+    if (!v.isObj()) return false;
+    Obj* o = v.u.obj;
+    if (o->type == ObjType::ExceptionObj) return true;
+    if (o->type == ObjType::Class) return v.as<ClassObj>()->isException;
+    if (o->type == ObjType::Instance) {
+        auto* inst = v.as<InstanceObj>();
+        if (!inst->cls) return false;
+        if (inst->cls->isException) return true;
+        // 兜底：类链中包含内建异常名
+        for (auto& n : excTypeChain(v))
+            if (isBuiltinExceptionName(n)) return true;
+        return false;
+    }
+    return false;
+}
+
+Value makeException(const std::string& type, const std::string& msg) {
+    return Value(new ExceptionObj(type, msg));
+}
+
+bool excTypeMatch(const Value& exc, const std::string& want) {
+    if (want.empty() || want == "Exception") return true;   // 裸 except / 基类全捕获
+    for (auto& n : excTypeChain(exc))
+        if (n == want) return true;
+    return false;
+}
+
+std::string exceptionToString(const Value& exc) {
+    if (!exc.isObj()) return "Exception: " + strValue(exc);
+    Obj* o = exc.u.obj;
+    if (o->type == ObjType::ExceptionObj) {
+        auto* e = exc.as<ExceptionObj>();
+        if (e->message.empty()) return e->type;
+        return e->type + ": " + e->message;
+    }
+    if (o->type == ObjType::Instance) {
+        auto* inst = exc.as<InstanceObj>();
+        std::string tn = inst->cls ? inst->cls->name : "Exception";
+        auto it = inst->attrs.find("message");
+        std::string m = (it != inst->attrs.end()) ? strValue(it->second) : "";
+        return m.empty() ? tn : tn + ": " + m;
+    }
+    if (o->type == ObjType::Class) return exc.as<ClassObj>()->name;
+    return strValue(exc);
+}
+
+void registerExceptionClasses(VM& vm) {
+    std::unordered_map<std::string, ClassObj*> made;
+    for (auto& d : kExcClasses) {
+        auto* c = new ClassObj();
+        c->name = d.name;
+        c->isException = true;
+        c->doc = "内建异常类型";
+        made[d.name] = c;   // 表持有裸指针，VM 全局持有引用
+    }
+    for (auto& d : kExcClasses) {
+        ClassObj* c = made[d.name];
+        if (d.parent[0]) {
+            auto it = made.find(d.parent);
+            if (it != made.end()) c->bases.push_back(it->second);
+        }
+        vm.builtins[d.name] = Value(c);
+    }
 }
 
 } // namespace lax
