@@ -2,6 +2,7 @@
 #pragma once
 #include "common.h"
 #include "value.h"
+#include <random>
 #include "ir.h"
 
 namespace lax {
@@ -348,6 +349,15 @@ struct LockObj : Obj {
     static const ObjType TYPE = ObjType::Lock;
     std::recursive_mutex mu;
     LockObj() : Obj(ObjType::Lock) {}
+};
+
+// random.Random(seed)：带独立状态的随机源。
+// 模块级 random.xxx 共用一个默认实例，实例方法各用各的 —— 与 Python 语义一致
+// （random.seed(1) 只影响模块级函数，不影响已创建的 Random 对象）。
+struct RandomObj : Obj {
+    static const ObjType TYPE = ObjType::Random;
+    std::mt19937_64 eng;
+    explicit RandomObj(uint64_t seed) : Obj(ObjType::Random), eng(seed) {}
 };
 
 // 结构化并发任务：go 返回的可 join 句柄

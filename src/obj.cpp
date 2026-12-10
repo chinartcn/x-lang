@@ -47,6 +47,7 @@ std::string typeNameOf(const Value& v) {
                 case ObjType::EnumItem: return "enumitem";
                 case ObjType::Task: return "task";
                 case ObjType::Lock: return "lock";
+                case ObjType::Random: return "random.Random";
             }
             return "object";
         }
@@ -335,6 +336,7 @@ static void reprInto(const Value& v, std::string& out, int depth) {
                 case ObjType::Module:
                     out += "<module '" + v.as<ModuleObj>()->name + "'>";
                     return;
+                case ObjType::Random: out += "<random.Random object>"; return;
                 case ObjType::Generator: out += "<generator>"; return;
                 case ObjType::Iterator: out += "<iterator>"; return;
                 case ObjType::File: {

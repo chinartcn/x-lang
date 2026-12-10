@@ -539,71 +539,235 @@ static ModuleObj* modMath(VM& vm) {
 // ===========================================================================
 // random —— 全量随机数
 // ===========================================================================
+static int64_t rvInt(const Value& v) {
+    if (v.isInt()) return v.u.i;
+    if (v.isFloat()) return (int64_t)v.u.d;
+    if (v.isBool()) return v.u.b ? 1 : 0;
+    return 0;
+}
+
+// 熵种子：时间 + 自增序号 —— 同一微秒内创建多个 Random 也拿到不同序列
+static uint64_t entropySeed() {
+    static std::atomic<uint64_t> seq{0};
+    uint64_t t = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+    return (t * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)++seq * 0xD1B54A32D192ED03ull);
+}
+
+// seed 参数 → 64 位种子：int/float/bool 取数值，字符串走 FNV-1a（跨平台稳定），
+// None / 省略则用系统熵
+static uint64_t seedKey(const Value& v) {
+    if (v.isInt()) return (uint64_t)v.u.i;
+    if (v.isFloat()) return (uint64_t)(int64_t)v.u.d;
+    if (v.isBool()) return (uint64_t)(v.u.b ? 1 : 0);
+    if (v.isObj() && v.u.obj->type == ObjType::Str) {
+        uint64_t h = 1469598103934665603ull;
+        for (unsigned char c : v.as<StrObj>()->s) { h ^= c; h *= 1099511628211ull; }
+        return h;
+    }
+    return entropySeed();
+}
+
+// 模块级函数共用的默认随机源（random.seed 只影响它）
+static RandomObj* defaultRng() {
+    static RandomObj* r = new RandomObj(entropySeed());
+    return r;
+}
+
+// 实例方法：从 self 取随机源
+static RandomObj* selfRng(VM& vm, CallArgs& a, const char* who) {
+    if (!a.pos.empty() && a.pos[0].isObj() && a.pos[0].u.obj->type == ObjType::Instance) {
+        auto* inst = a.pos[0].as<InstanceObj>();
+        auto it = inst->attrs.find("_rng");
+        if (it != inst->attrs.end() && it->second.isObj() &&
+            it->second.u.obj->type == ObjType::Random)
+            return it->second.as<RandomObj>();
+    }
+    vm.runtimeError(strfmt("TypeError: ", who, "() 需要一个 random.Random 实例"));
+    return nullptr;
+}
+
+static int64_t rInt(RandomObj* r, int64_t lo, int64_t hi) {
+    return std::uniform_int_distribution<int64_t>(lo, hi)(r->eng);
+}
+
+static double rReal(RandomObj* r) {
+    return std::uniform_real_distribution<double>(0.0, 1.0)(r->eng);
+}
+
+// 每个操作统一写成 fn(VM&, 随机源, 实参, 实参起始下标)：
+// 模块级函数从 0 开始，Random 实例方法从 1 开始（下标 0 是 self）。
+static Value opRandom(VM&, RandomObj* r, CallArgs&, size_t) {
+    return Value(rReal(r));
+}
+
+static Value opRandint(VM& vm, RandomObj* r, CallArgs& a, size_t b) {
+    if (a.pos.size() < b + 2) vm.runtimeError("randint() 需要 a, b 两个参数");
+    int64_t lo = rvInt(a.pos[b]), hi = rvInt(a.pos[b + 1]);
+    if (lo > hi) throw RuntimeError(strfmt("ValueError: randint() 空范围 ", lo, " > ", hi));
+    return Value(rInt(r, lo, hi));
+}
+
+static Value opRandrange(VM& vm, RandomObj* r, CallArgs& a, size_t b) {
+    if (a.pos.size() <= b) vm.runtimeError("randrange() 需要参数");
+    size_t n = a.pos.size() - b;
+    int64_t start = 0, stop = 0, step = 1;
+    if (n == 1) {
+        stop = rvInt(a.pos[b]);
+    } else {
+        start = rvInt(a.pos[b]);
+        stop = rvInt(a.pos[b + 1]);
+        if (n >= 3) step = rvInt(a.pos[b + 2]);
+    }
+    if (step == 0) throw RuntimeError("ValueError: randrange() step 不能为 0");
+    int64_t cnt;
+    if (step > 0) cnt = (stop > start) ? (stop - start + step - 1) / step : 0;
+    else cnt = (stop < start) ? (start - stop - step - 1) / (-step) : 0;
+    if (cnt <= 0)
+        throw RuntimeError(strfmt("ValueError: randrange() 空范围 (", start, ", ", stop, ", ", step, ")"));
+    return Value(start + step * rInt(r, 0, cnt - 1));
+}
+
+static Value opUniform(VM& vm, RandomObj* r, CallArgs& a, size_t b) {
+    if (a.pos.size() < b + 2) vm.runtimeError("uniform() 需要 a, b 两个参数");
+    double lo = num(a.pos[b]), hi = num(a.pos[b + 1]);
+    return Value(lo + (hi - lo) * rReal(r));
+}
+
+static Value opGauss(VM& vm, RandomObj* r, CallArgs& a, size_t b) {
+    double mu = a.pos.size() > b ? num(a.pos[b]) : 0.0;
+    double sigma = a.pos.size() > b + 1 ? num(a.pos[b + 1]) : 1.0;
+    return Value(std::normal_distribution<double>(mu, sigma)(r->eng));
+}
+
+static Value opChoice(VM& vm, RandomObj* r, CallArgs& a, size_t b) {
+    if (a.pos.size() <= b) vm.runtimeError("choice() 需要序列参数");
+    auto items = collect(vm, a.pos[b]);
+    if (items.empty()) throw RuntimeError("IndexError: choice() 空序列");
+    return items[(size_t)rInt(r, 0, (int64_t)items.size() - 1)];
+}
+
+static Value opChoices(VM& vm, RandomObj* r, CallArgs& a, size_t b) {
+    if (a.pos.size() <= b) vm.runtimeError("choices() 需要序列参数");
+    auto items = collect(vm, a.pos[b]);
+    int64_t k = 1;
+    if (a.has("k")) k = rvInt(a.get("k", 1));
+    else if (a.pos.size() > b + 1) k = rvInt(a.pos[b + 1]);
+    if (k < 0) throw RuntimeError("ValueError: choices() k 不能为负");
+    std::vector<Value> out;
+    if (items.empty()) {
+        if (k > 0) throw RuntimeError("IndexError: choices() 空序列");
+        return listOf(std::move(out));
+    }
+    for (int64_t i = 0; i < k; i++)
+        out.push_back(items[(size_t)rInt(r, 0, (int64_t)items.size() - 1)]);
+    return listOf(std::move(out));
+}
+
+static Value opSample(VM& vm, RandomObj* r, CallArgs& a, size_t b) {
+    if (a.pos.size() < b + 2 && !a.has("k")) vm.runtimeError("sample() 需要 (序列, k)");
+    auto items = collect(vm, a.pos[b]);
+    int64_t k = a.has("k") ? rvInt(a.get("k", 1)) : rvInt(a.pos[b + 1]);
+    if (k < 0 || k > (int64_t)items.size())
+        throw RuntimeError(strfmt("ValueError: sample() k=", k, " 超出总体 ", items.size()));
+    // 部分洗牌：只对前 k 个位置做选择，避免整体打乱
+    for (int64_t i = 0; i < k; i++) {
+        int64_t j = rInt(r, i, (int64_t)items.size() - 1);
+        std::swap(items[(size_t)i], items[(size_t)j]);
+    }
+    items.resize((size_t)k);
+    return listOf(std::move(items));
+}
+
+static Value opShuffle(VM& vm, RandomObj* r, CallArgs& a, size_t b) {
+    if (a.pos.size() <= b) vm.runtimeError("shuffle() 需要列表参数");
+    Value seq = a.pos[b];
+    if (!seq.isObj() || seq.u.obj->type != ObjType::List)
+        throw RuntimeError("TypeError: shuffle() 只支持 list（原地打乱）");
+    auto& v = seq.as<ListObj>()->items;
+    for (size_t i = v.size(); i > 1; i--) {
+        size_t j = (size_t)rInt(r, 0, (int64_t)i - 1);
+        std::swap(v[i - 1], v[j]);
+    }
+    return Value();
+}
+
+static Value opSeed(VM&, RandomObj* r, CallArgs& a, size_t b) {
+    if (a.pos.size() > b) r->eng.seed(seedKey(a.pos[b]));
+    else r->eng.seed(entropySeed());
+    return Value();
+}
+
+static Value opGetrandbits(VM& vm, RandomObj* r, CallArgs& a, size_t b) {
+    if (a.pos.size() <= b) vm.runtimeError("getrandbits() 需要位数");
+    int64_t k = rvInt(a.pos[b]);
+    if (k <= 0 || k > 64) throw RuntimeError("ValueError: getrandbits() k 需在 1..64");
+    uint64_t x = r->eng();
+    if (k < 64) x &= ((uint64_t)1 << k) - 1;
+    return Value((int64_t)x);
+}
+
+static Value opRandbytes(VM& vm, RandomObj* r, CallArgs& a, size_t b) {
+    if (a.pos.size() <= b) vm.runtimeError("randbytes() 需要长度");
+    int64_t n = rvInt(a.pos[b]);
+    if (n < 0) throw RuntimeError("ValueError: randbytes() 长度不能为负");
+    std::string out;
+    out.reserve((size_t)n);
+    for (int64_t i = 0; i < n; i++) out += (char)(r->eng() & 0xff);
+    return Value(new StrObj(out));
+}
+
+// 同一套操作同时挂到模块（默认随机源）与 Random 类（实例自己的随机源）
+static void bindRandomOps(VM& vm, ModuleObj* m, ClassObj* cls) {
+    using Op = Value (*)(VM&, RandomObj*, CallArgs&, size_t);
+    struct Entry { const char* name; Op fn; };
+    static const Entry table[] = {
+        {"random", opRandom},       {"randint", opRandint},
+        {"randrange", opRandrange}, {"uniform", opUniform},
+        {"gauss", opGauss},         {"choice", opChoice},
+        {"choices", opChoices},     {"sample", opSample},
+        {"shuffle", opShuffle},     {"seed", opSeed},
+        {"getrandbits", opGetrandbits}, {"randbytes", opRandbytes},
+    };
+    for (const auto& e : table) {
+        Op fn = e.fn;
+        std::string name = e.name;
+        vm.registerBuiltinInModule(m, name, [fn](VM& vm2, CallArgs& a) -> Value {
+            return fn(vm2, defaultRng(), a, 0);
+        });
+        auto* f = new FuncObj();
+        f->name = name;
+        f->native = [fn, name](VM& vm2, CallArgs& a) -> Value {
+            return fn(vm2, selfRng(vm2, a, name.c_str()), a, 1);
+        };
+        cls->methods[name] = Value(f);
+    }
+}
+
 static ModuleObj* modRandom(VM& vm) {
     auto* m = new ModuleObj("random");
-    static std::mt19937 rng((unsigned)std::time(nullptr));
-    auto rnd = [](VM&, CallArgs&) -> Value {
-        static std::uniform_real_distribution<double> d(0.0, 1.0);
-        return Value(d(rng)); };
-    vm.registerBuiltinInModule(m, "random", rnd);
-    vm.registerBuiltinInModule(m, "randint", [](VM&, CallArgs& a) -> Value {
-        int64_t lo = (int64_t)num(arg(a, 0, "a")), hi = (int64_t)num(arg(a, 1, "b"));
-        return Value((int64_t)std::uniform_int_distribution<int64_t>(lo, hi)(rng)); });
-    vm.registerBuiltinInModule(m, "randrange", [](VM&, CallArgs& a) -> Value {
-        int64_t start = (int64_t)num(arg(a, 0, "start"));
-        int64_t stop = a.pos.size() >= 2 ? (int64_t)num(a.pos[1]) : start;
-        int64_t step = a.pos.size() >= 3 ? (int64_t)num(a.pos[2]) : 1;
-        if (a.pos.size() < 2) { stop = start; start = 0; }
-        if (step <= 0) throw RuntimeError("randrange() step 必须为正");
-        int64_t n = (stop - start + step - 1) / step;
-        if (n <= 0) throw RuntimeError("randrange() 空范围");
-        return Value((int64_t)(start + step * std::uniform_int_distribution<int64_t>(0, n - 1)(rng))); });
-    vm.registerBuiltinInModule(m, "uniform", [](VM&, CallArgs& a) -> Value {
-        double lo = num(arg(a, 0, "a")), hi = num(arg(a, 1, "b"));
-        return Value(std::uniform_real_distribution<double>(lo, hi)(rng)); });
-    vm.registerBuiltinInModule(m, "gauss", [](VM&, CallArgs& a) -> Value {
-        double mu = num(arg(a, 0, "mu")), sigma = num(arg(a, 1, "sigma", Value(1.0)));
-        return Value(std::normal_distribution<double>(mu, sigma)(rng)); });
-    vm.registerBuiltinInModule(m, "choice", [&vm](VM&, CallArgs& a) -> Value {
-        auto items = collect(vm, arg(a, 0, "seq"));
-        if (items.empty()) throw RuntimeError("choice() 空序列");
-        return items[std::uniform_int_distribution<size_t>(0, items.size() - 1)(rng)]; });
-    vm.registerBuiltinInModule(m, "choices", [&vm](VM&, CallArgs& a) -> Value {
-        auto items = collect(vm, arg(a, 0, "seq"));
-        int64_t k = a.has("k") ? (int64_t)num(a.get("k", 1)) : 1;
-        if (items.empty()) return listOf({});
-        std::vector<Value> out;
-        for (int64_t i = 0; i < k; i++)
-            out.push_back(items[std::uniform_int_distribution<size_t>(0, items.size() - 1)(rng)]);
-        return listOf(std::move(out)); });
-    vm.registerBuiltinInModule(m, "sample", [&vm](VM&, CallArgs& a) -> Value {
-        auto items = collect(vm, arg(a, 0, "seq"));
-        int64_t k = (int64_t)num(arg(a, 1, "k"));
-        if (k > (int64_t)items.size()) throw RuntimeError("sample() k 大于总体");
-        std::shuffle(items.begin(), items.end(), rng);
-        items.resize((size_t)k);
-        return listOf(std::move(items)); });
-    vm.registerBuiltinInModule(m, "shuffle", [&vm](VM&, CallArgs& a) -> Value {
-        Value seq = arg(a, 0, "x");
-        if (seq.isObj() && seq.u.obj->type == ObjType::List) {
-            auto& v = seq.as<ListObj>()->items;
-            std::shuffle(v.begin(), v.end(), rng);
+    auto* cls = new ClassObj();
+    cls->name = "Random";
+    auto* initFn = new FuncObj();
+    initFn->name = "__init__";
+    initFn->native = [](VM& vm2, CallArgs& a) -> Value {
+        if (a.pos.empty() || !a.pos[0].isObj() || a.pos[0].u.obj->type != ObjType::Instance)
+            vm2.runtimeError("Random() 需要实例");
+        auto* inst = a.pos[0].as<InstanceObj>();
+        // seed 可以位置传，也可以关键字传：Random(10) / Random(seed=10)
+        Value seedArg;
+        bool hasSeed = false;
+        if (a.pos.size() >= 2) { seedArg = a.pos[1]; hasSeed = true; }
+        else {
+            for (auto& [k, v] : a.kw)
+                if (k == "seed") { seedArg = v; hasSeed = true; break; }
         }
-        return Value(); });
-    vm.registerBuiltinInModule(m, "seed", [](VM&, CallArgs& a) -> Value {
-        if (!a.pos.empty()) rng.seed((unsigned)num(a.pos[0]));
-        return Value(); });
-    vm.registerBuiltinInModule(m, "getrandbits", [](VM&, CallArgs& a) -> Value {
-        int k = (int)num(arg(a, 0, "k"));
-        if (k <= 0 || k > 64) throw RuntimeError("getrandbits() k 需在 1..64");
-        uint64_t r = ((uint64_t)rng() << 32) | rng();
-        if (k < 64) r &= ((uint64_t)1 << k) - 1;
-        return Value((int64_t)r); });
-    vm.registerBuiltinInModule(m, "randbytes", [](VM&, CallArgs& a) -> Value {
-        int n = (int)num(arg(a, 0, "n"));
-        std::string out;
-        for (int i = 0; i < n; i++) out += char(rng() & 0xff);
-        return Value(new StrObj(out)); });
+        uint64_t key = hasSeed ? seedKey(seedArg) : entropySeed();
+        inst->attrs["_rng"] = Value(new RandomObj(key));
+        return Value();
+    };
+    cls->methods["__init__"] = Value(initFn);
+    bindRandomOps(vm, m, cls);
+    setMod(m, "Random", Value(cls));
     return m;
 }
 

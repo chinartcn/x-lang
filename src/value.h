@@ -24,6 +24,7 @@ enum class ObjType : uint8_t {
     BoundProperty, EnumItem, Channel, Code2,
     Task,  // 结构化并发：go 返回的可 join 任务句柄
     Lock,  // 同步原语：互斥锁（with lock: / acquire / release）
+    Random, // 独立随机源：random.Random(seed) 实例
     // 标量类型标记（仅用于内建类型类对象，不用于实际对象）
     Int, Float, Bool, NoneType,
 };

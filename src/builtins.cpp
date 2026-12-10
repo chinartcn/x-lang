@@ -925,39 +925,6 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
         });
         return m;
     }
-    if (name == "random") {
-        auto* m = new ModuleObj("random");
-        static std::mt19937 rng((unsigned)time(nullptr));
-        vm.registerBuiltinInModule(m, "random", [](VM&, CallArgs&) -> Value {
-            static std::uniform_real_distribution<double> d(0.0, 1.0);
-            return Value(d(rng));
-        });
-        vm.registerBuiltinInModule(m, "randint", [](VM&, CallArgs& a) -> Value {
-            int64_t lo = a.pos[0].u.i, hi = a.pos[1].u.i;
-            std::uniform_int_distribution<int64_t> d(lo, hi);
-            return Value(d(rng));
-        });
-        vm.registerBuiltinInModule(m, "choice", [](VM& vm2, CallArgs& a) -> Value {
-            Value seq = a.pos[0];
-            std::vector<Value> items;
-            if (seq.isObj() && seq.u.obj->type == ObjType::List)
-                items = seq.as<ListObj>()->items;
-            else {
-                Value it = makeIterator(vm2, seq);
-                Value v;
-                bool has = false;
-                while (iterNext(vm2, it, v, has)) items.push_back(v);
-            }
-            if (items.empty()) throw RuntimeError("choice() 空序列");
-            std::uniform_int_distribution<size_t> d(0, items.size() - 1);
-            return items[d(rng)];
-        });
-        vm.registerBuiltinInModule(m, "seed", [](VM&, CallArgs& a) -> Value {
-            if (!a.pos.empty()) rng.seed((unsigned)a.pos[0].u.i);
-            return Value();
-        });
-        return m;
-    }
     // ---- re 模块 ----
     if (name == "re") {
         auto* m = new ModuleObj("re");

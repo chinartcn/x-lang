@@ -68,7 +68,23 @@ assert json.dumps("你好", ensure_ascii=False) == '"你好"'
 
 ## 6. `random` — 随机数
 
-`random()` `[0,1)`、`randint(a,b)`、`randrange(start[,stop[,step]])`、`uniform(a,b)`、`gauss(mu,sigma)`、`choice(seq)`、`choices(seq,k=n)`、`sample(seq,k)`、`shuffle(list)`、`seed(n)`、`getrandbits(k)`（1..64）、`randbytes(n)`。
+**模块级函数**：`random()` `[0,1)`、`randint(a,b)`、`randrange(start[,stop[,step]])`、`uniform(a,b)`、`gauss(mu,sigma)`、`choice(seq)`、`choices(seq,k=n)`、`sample(seq,k)`、`shuffle(list)`、`seed(n)`、`getrandbits(k)`（1..64）、`randbytes(n)`。
+
+**`random.Random(seed=None)` — 独立随机源**（与 Python 同名同义）：
+
+```python
+import random
+
+rng = random.Random(10)          # 也可 Random(seed=10)、Random()、Random("abc")
+self.rng = rng                   # 存到对象里，不污染全局序列
+x = rng.randint(1, 6)
+rng.shuffle(deck)
+```
+
+- 实例方法与模块级函数同名同语义：`random/randint/randrange/uniform/gauss/choice/choices/sample/shuffle/seed/getrandbits/randbytes`；
+- 每个实例有独立状态（`mt19937_64`），**同种子必得同序列**；实例之间、实例与模块级互不影响；
+- `seed()` 参数支持 int / float / bool / 字符串（FNV-1a，跨平台稳定）；省略或 `None` 用系统熵；
+- `isinstance(rng, random.Random)` 为真。
 
 ## 7. `re` — 正则表达式
 
