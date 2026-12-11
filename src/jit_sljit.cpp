@@ -67,6 +67,36 @@ extern "C" {
 
 namespace lax {
 
+// ---------------------------------------------------------------- 实例布局偏移
+// 属性访问的内联快路径直接在机器码里读 InstanceObj 的字段，需要几个固定偏移。
+// 这里用真实对象的成员地址差算出来，而不是写死数字或 offsetof：Obj 有虚函数、
+// InstanceObj 非标准布局，offsetof 只在"标准布局"下保证正确。
+// 关于 std::vector 的布局假设：libstdc++ 与 libc++ 的 vector 都是
+// { begin, end, cap } 三个指针，因此 +0 = 首元素、+8 = 尾后指针。
+// 这里只比较 [begin, end) 的字节长度，不假设元素大小。
+namespace {
+struct InstLayout {
+    sljit_sw type;        // Obj::type（1 字节，ObjType 是 uint8_t 枚举）
+    sljit_sw shape;       // InstanceObj::shape
+    sljit_sw slotsBegin;  // slots 的首元素指针
+    sljit_sw slotsFinish; // slots 的尾后指针
+    sljit_sw instanceTag; // ObjType::Instance 的数值
+};
+const InstLayout& instLayout() {
+    static InstLayout L = [] {
+        InstanceObj probe;
+        InstLayout r;
+        r.type = (sljit_sw)((const char*)&probe.type - (const char*)&probe);
+        r.shape = (sljit_sw)((const char*)&probe.shape - (const char*)&probe);
+        r.slotsBegin = (sljit_sw)((const char*)&probe.slots - (const char*)&probe);
+        r.slotsFinish = r.slotsBegin + (sljit_sw)sizeof(void*);
+        r.instanceTag = (sljit_sw)(uint8_t)ObjType::Instance;
+        return r;
+    }();
+    return L;
+}
+}   // namespace
+
 // Value 的 tag 取值（与 value.h 的 TAG_* 一致）
 enum {
     JIT_TAG_NONE  = 0,
@@ -261,6 +291,113 @@ public:
     void storeGlobal(uint32_t nameIdx, size_t helperL) override {
         if (!c) return;
         globalIo((const void*)&lax_jit_store_global, (int64_t)nameIdx, helperL);
+    }
+
+    // ---------------------------------------------------------------- 属性 IC
+    // 内联的单态隐藏类快路径（对应 jit.cpp 的 lax_jit_*_attr_ic）。
+    //
+    // 命中条件（全部在机器码里判定，任一条不满足 → missL 走通用助手）：
+    //   栈顶槽 tag == OBJ ∧ *(u8*)(obj+type) == Instance
+    //   ∧ obj->shape == ic->shape ∧ ic->slot 在 slots 范围内
+    // 命中后：LOAD 直接从 slots[slot] 取值到栈顶槽并补一次 incref；
+    //         STORE 把栈顶值搬进 slots[slot]、释放旧值、sp -= 16。
+    //
+    // 只有 64 位目标有这条快路径：32 位下 Value 的 8 字节载荷要走浮点寄存器
+    // 中转，收益抵不上复杂度，直接跳助手。
+    void loadAttrIC(uint32_t nameIdx, JitAttrIC* ic, size_t missL, size_t doneL) override {
+        (void)nameIdx;
+        if (!c) return;
+        if (!native64 || !ic) { jump(missL); return; }
+        const InstLayout& L = instLayout();
+        topAddr(T0);                                  // &栈顶槽（obj）
+        load64(T1, T0, 0);                            // tag
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, missL);
+        loadObjPtr(T1, T0, 8);                        // obj
+        op1(SLJIT_MOV_U8, T2, 0, SLJIT_MEM1(T1), L.type);
+        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, L.instanceTag, missL);
+        load64(T2, T1, L.shape);                      // shape
+        op1(SLJIT_MOV, T3, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic);
+        load64(T4, T3, 0);                            // ic->shape
+        jumpIf(SLJIT_NOT_EQUAL, T2, 0, T4, 0, missL);
+        load64(T4, T3, 8);                            // ic->slot
+        load64(T5, T1, L.slotsBegin);
+        load64(T6, T1, L.slotsFinish);
+        op2(SLJIT_SUB, T6, 0, T6, 0, T5, 0);          // 字节长度
+        op2(SLJIT_SHL, T4, 0, T4, 0, SLJIT_IMM, 4);   // slot * 16
+        jumpIf(SLJIT_GREATER_EQUAL, T4, 0, T6, 0, missL);
+        op2(SLJIT_ADD, T5, 0, T5, 0, T4, 0);          // &slots[slot]
+        // 覆盖栈顶槽前必须先释放旧值（槽里通常是 obj 本身）：moveValue 是
+        // 纯位拷贝，不像 Value::operator= 那样 decref 旧内容 —— 漏掉这一步
+        // 就是给 obj 每次属性读取都凭空加一个引用，实例永不回收（LSan 直接
+        // 报 InstanceObj 泄漏）。
+        load64(T2, T0, 0);                            // 旧 tag
+        load64(T3, T0, 8);                            // 旧载荷
+        moveValue(T0, 0, T5, 0, T4, T1);              // 值 → 栈顶槽（借用，未 incref）
+        size_t skipRel = newLabel();
+        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, skipRel);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
+        callC((const void*)&lax_jit_release, SLJIT_ARGS1(W, W));
+        bind(skipRel);
+        // icall 会破坏全部 scratch，栈顶地址要重新算
+        topAddr(T0);
+        load64(T2, T0, 0);
+        size_t skipInc = newLabel();
+        // 补引用计数：先落到槽里再 incref，中间没有分配/回调，不存在悬空窗口
+        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, skipInc);
+        load64(T3, T0, 8);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
+        callC((const void*)&lax_jit_incref, SLJIT_ARGS1(W, W));
+        bind(skipInc);
+        jump(doneL);
+    }
+
+    void storeAttrIC(uint32_t nameIdx, JitAttrIC* ic, size_t missL, size_t doneL) override {
+        (void)nameIdx;
+        if (!c) return;
+        if (!native64 || !ic) { jump(missL); return; }
+        const InstLayout& L = instLayout();
+        bAddr(T0);                                    // &value（栈顶）
+        aAddr(T1);                                    // &obj
+        load64(T2, T1, 0);
+        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, missL);
+        loadObjPtr(T2, T1, 8);                        // obj
+        op1(SLJIT_MOV_U8, T3, 0, SLJIT_MEM1(T2), L.type);
+        jumpIfImm(SLJIT_NOT_EQUAL, T3, 0, L.instanceTag, missL);
+        load64(T3, T2, L.shape);
+        op1(SLJIT_MOV, T4, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic);
+        load64(T5, T4, 0);
+        jumpIf(SLJIT_NOT_EQUAL, T3, 0, T5, 0, missL);
+        load64(T5, T4, 8);                            // ic->slot
+        load64(T6, T2, L.slotsBegin);
+        load64(T3, T2, L.slotsFinish);
+        op2(SLJIT_SUB, T3, 0, T3, 0, T6, 0);
+        op2(SLJIT_SHL, T5, 0, T5, 0, SLJIT_IMM, 4);
+        jumpIf(SLJIT_GREATER_EQUAL, T5, 0, T3, 0, missL);
+        op2(SLJIT_ADD, T6, 0, T6, 0, T5, 0);          // &slots[slot]
+        // 需要释放两个引用，一次性合并成一次调用（icall 会破坏全部 scratch，
+        // 分两次调用就得在两次之间重算寄存器）：
+        //   ① 被覆盖的旧字段值（若为对象）
+        //   ② 被本指令消耗的 obj 操作数（a 槽）—— 必须在这里清掉并 decref。
+        //      栈槽的约定是「sp 以上的槽为空」：push 时直接用赋值覆盖，
+        //      若 a 槽留着旧对象，覆盖的那一刻就把这个引用漏掉了
+        //      （LSan 会报 InstanceObj 泄漏，每次属性写入 1 个引用）。
+        load64(T3, T6, 0);                            // 旧字段 tag
+        load64(T4, T6, 8);                            // 旧字段载荷
+        moveValue(T6, 0, T0, 0, T5, T2);              // 栈顶值 → 字段槽
+        clearSlot(T0);                                // 所有权已交出，槽清空
+        loadObjPtr(T5, T1, 8);                        // obj（aAddr 在 T1）
+        clearSlot(T1);
+        // STORE_ATTR 消耗 obj 与 value 两个槽（与 insnStackEffect 的 -2 一致）
+        popSlot();
+        popSlot();
+        op1(SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 0);
+        size_t noOld = newLabel();
+        jumpIfImm(SLJIT_NOT_EQUAL, T3, 0, JIT_TAG_OBJ, noOld);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T4, 0);
+        bind(noOld);
+        op1(SLJIT_MOV, SLJIT_R1, 0, T5, 0);
+        callC((const void*)&lax_jit_release2, SLJIT_ARGS2(W, W, W));
+        jump(doneL);
     }
 
     // 通用辅助指令：lax_jit_op(vm, frame, sp, (operand<<8)|op)

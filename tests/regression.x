@@ -1,6 +1,8 @@
 # regression.x - 回归测试：覆盖并发/类型/JIT 修复
 # 所有断言通过则打印 REGRESSION PASSED
 
+import time
+
 # ---------- 类型系统 ----------
 assert isinstance(5, int)
 assert isinstance("a", str)
@@ -31,7 +33,11 @@ assert take(3) == 3
 assert take(Dog()).greet() == "woof"
 
 # ---------- 并发 ----------
+# 任务函数先睡一会儿：`t.done()` 的断言才有意义。
+# 原来这里直接 `return n * 2`，在 TSAN 构建下子线程常常在 go 返回前就跑完了，
+# 断言失败与被测行为无关，纯属「用例依赖调度时间」。
 def double(n):
+    time.sleep(0.05)
     return n * 2
 t = go double(21)
 assert not t.done()

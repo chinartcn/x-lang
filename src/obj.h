@@ -73,10 +73,106 @@ struct ByteArrayObj : Obj {
     ByteArrayObj() : Obj(ObjType::ByteArray) {}
 };
 
+// 开放寻址的「哈希 → 条目下标」索引（dict / set 共用）。
+//
+// 旧实现是 `std::unordered_map<uint64_t, std::vector<size_t>>`：
+// 每个哈希桶一个 std::vector —— 哪怕零冲突，每次插入也要为桶单独堆分配
+// （24 字节头 + 堆块），rehash 时还要逐个析构/搬运这些 vector。
+// 实测 500k 元素 dict 有 22% 的时间耗在 rehash / bucket clear / 桶分配上。
+//
+// 这里改成单块连续数组 + 线性探测：
+//   · 零冲突是常态 → 一次探到空槽，无任何堆分配
+//   · 同 hash 不同 key 的条目各自占一个槽（探测序列天然把它们串起来），
+//     查找时沿探测序列逐个用 equalValue 确认，语义与原 vector 链一致
+//   · 删除留墓碑；墓碑占比过高时整体 rehash 压实
+struct HashIndex {
+    static constexpr size_t kEmpty = (size_t)-1;
+    static constexpr size_t kTomb  = (size_t)-2;
+    struct Slot {
+        uint64_t hash;
+        size_t idx;
+    };
+    std::vector<Slot> slots;
+    size_t used = 0;    // 存活条目数
+    size_t tombs = 0;   // 墓碑数
+
+    void clear() {
+        slots.clear();
+        used = 0;
+        tombs = 0;
+    }
+    // 查找：命中返回条目下标，未命中返回 kEmpty。
+    // eq(i) 判定「条目 i 的 key 与目标 key 相等」（由调用方提供 entries）。
+    template <class Eq>
+    size_t find(uint64_t h, Eq eq) const {
+        if (slots.empty()) return kEmpty;
+        const size_t mask = slots.size() - 1;
+        for (size_t i = (size_t)h & mask;; i = (i + 1) & mask) {
+            const Slot& s = slots[i];
+            if (s.idx == kEmpty) return kEmpty;
+            if (s.idx != kTomb && s.hash == h && eq(s.idx)) return s.idx;
+        }
+    }
+    void insert(uint64_t h, size_t idx) {
+        // 装载因子（含墓碑）超过 3/4 就扩容/压实：保证探测一定能遇到空槽
+        if (slots.empty() || (used + tombs + 1) * 4 >= slots.size() * 3) grow();
+        const size_t mask = slots.size() - 1;
+        size_t tombPos = kEmpty;
+        for (size_t i = (size_t)h & mask;; i = (i + 1) & mask) {
+            Slot& s = slots[i];
+            if (s.idx == kEmpty) {
+                if (tombPos != kEmpty) {
+                    slots[tombPos].hash = h;
+                    slots[tombPos].idx = idx;
+                    tombs--;
+                } else {
+                    s.hash = h;
+                    s.idx = idx;
+                }
+                used++;
+                return;
+            }
+            if (s.idx == kTomb && tombPos == kEmpty) tombPos = i;
+        }
+    }
+    // 删除指定条目（按 hash + 条目下标精确定位）
+    void erase(uint64_t h, size_t idx) {
+        if (slots.empty()) return;
+        const size_t mask = slots.size() - 1;
+        for (size_t i = (size_t)h & mask;; i = (i + 1) & mask) {
+            Slot& s = slots[i];
+            if (s.idx == kEmpty) return;
+            if (s.idx == idx && s.hash == h) {
+                s.idx = kTomb;
+                used--;
+                tombs++;
+                return;
+            }
+        }
+    }
+    void grow() {
+        size_t want = slots.empty() ? 16 : slots.size() * 2;
+        while (used * 4 >= want * 3) want *= 2;
+        std::vector<Slot> old;
+        old.swap(slots);
+        slots.assign(want, Slot{0, kEmpty});
+        used = 0;
+        tombs = 0;
+        const size_t mask = slots.size() - 1;
+        for (const Slot& s : old) {
+            if (s.idx == kEmpty || s.idx == kTomb) continue;
+            size_t i = (size_t)s.hash & mask;
+            while (slots[i].idx != kEmpty) i = (i + 1) & mask;
+            slots[i] = s;
+            used++;
+        }
+    }
+};
+
 struct DictObj : Obj {
     static const ObjType TYPE = ObjType::Dict;
-    std::vector<std::pair<Value, Value>> entries;                       // 保序
-    std::unordered_map<uint64_t, std::vector<size_t>> index;            // hash → 下标
+    std::vector<std::pair<Value, Value>> entries;   // 保序
+    HashIndex index;                                // hash → entries 下标
     DictObj() : Obj(ObjType::Dict) {}
     void set(const Value& k, const Value& v);
     bool get(const Value& k, Value& out) const;
@@ -87,7 +183,7 @@ struct DictObj : Obj {
 struct SetObj : Obj {
     static const ObjType TYPE = ObjType::Set;
     std::vector<Value> items;
-    std::unordered_map<uint64_t, std::vector<size_t>> index;
+    HashIndex index;
     SetObj() : Obj(ObjType::Set) {}
     bool add(const Value& v);
     bool contains(const Value& v) const;
@@ -435,10 +531,13 @@ struct ChanObj : Obj {
     static const ObjType TYPE = ObjType::Channel;
     std::deque<Value> buf;
     size_t capacity = 0;      // 0 = 无缓冲（同步通道）
-    // 正在等待取值的接收者数量。无缓冲通道的 send 必须等到有接收者
-    // 就位才能交付，否则「同步」名不副实（原来是按容量 1 实现的，
-    // 发完立刻返回，接收方还没来数据就已入队）。
-    int waitingRecv = 0;
+    // 无缓冲通道的「在途槽」容量：1。
+    // 原先无缓冲通道要求「先有接收者在等待」才允许入队（waitingRecv 计数），
+    // 结果是 select 永远无法与阻塞发送方握手 —— select 只做非阻塞 tryRecv，
+    // 不会登记 waitingRecv，于是"select 等接收 + 对端 send 阻塞"双双挂死。
+    // 现在统一为「在途槽 1，发送方等对端取走才返回」：发送方依然是同步的
+    // （未被取走就不返回），而接收方（含 select）只需看槽里有没有值。
+    static constexpr size_t inflightCap(size_t cap) { return cap == 0 ? 1 : cap; }
     bool closed = false;
     std::mutex mu;
     std::condition_variable cv;
@@ -448,6 +547,12 @@ struct ChanObj : Obj {
     bool trySend(const Value& v);            // 非阻塞
     bool tryRecv(Value& out);                // 非阻塞
 };
+
+// 通道活动的进程级「代数」计数器（见 obj.cpp）。select 用它做真正的等待，
+// 取代原来的 1ms 轮询：任何通道状态变化自增代数并唤醒等待者。
+void chanBumpSeq();
+uint64_t chanSeq();
+void chanWaitChange(uint64_t snap);
 
 // 同步原语：互斥锁，供 goroutine 保护共享可变状态。
 // 使用 recursive_mutex 允许同一线程重入（例如嵌套的临界区）。
@@ -478,7 +583,11 @@ struct RandomObj : Obj {
 struct TaskState {
     std::mutex mu;
     std::condition_variable cv;
-    bool done = false;
+    // 原子：`t.done()` 的常见实现是「不持锁窥一眼」，而任务线程在锁内
+    // 把它置 true。两者不在同一把锁下，普通 bool 是数据竞争（TSAN 报
+    // vm.cpp:1224 写 / 1194 读）。改成 atomic 后加锁路径照旧正确，
+    // 无锁窥视也合法。
+    std::atomic<bool> done{false};
     Value result;                 // 任务返回值
     std::string error;            // 任务异常文本（空 = 无错误）
     Value exc;                    // 未捕获的 x-lang 异常（join 时原样重抛）
@@ -495,8 +604,9 @@ struct TaskObj : Obj {
         if (thread.joinable()) thread.detach();
     }
     bool done() const {
-        std::lock_guard<std::mutex> lk(state->mu);
-        return state->done;
+        // acquire 读：一旦看到 true，任务线程在置位前写入的 result/error/exc
+        // 均已可见。无需抢 state->mu（原来每次 t.done() 都要锁一次）。
+        return state->done.load(std::memory_order_acquire);
     }
     // 等待完成并返回结果；子线程的错误在调用线程重新抛出
     Value join();

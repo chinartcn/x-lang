@@ -1590,15 +1590,29 @@ void Compiler::genStmt(AST* node, Gen& g) {
     }
 
     if (auto* s = dynamic_cast<Select*>(node)) {
-        // select：循环尝试各 case（非阻塞），全失败则休眠重试；default 立即执行
-        size_t loopStart = g.code.size();
-        std::vector<size_t> endJumps;
+        // select：循环尝试各 case（非阻塞）；全部未就绪时**真正阻塞**等待
+        // 通道活动（__chan_seq / __chan_wait），不再 1ms 轮询。
+        // default 分支存在时整个 select 不阻塞（立即执行 default）。
         bool hasDefault = false;
+        for (auto* cs : s->cases) {
+            auto* sc = dynamic_cast<SelectCase*>(cs);
+            if (sc && sc->isDefault) { hasDefault = true; break; }
+        }
+        // 无 default：循环入口先采样「通道代数」，再逐个尝试 case。
+        // 采样必须在尝试之前，否则变化落在"尝试后、等待前"就会丢唤醒。
+        int snapSlot = -1;
+        size_t loopStart = g.code.size();
+        if (!hasDefault) {
+            snapSlot = g.scope->allocSlot();
+            emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("__chan_seq"));
+            emit(g, OP_CALL); emitU16(g, 0); emitU16(g, 0);
+            emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)snapSlot);
+        }
+        std::vector<size_t> endJumps;
         for (auto* cs : s->cases) {
             auto* sc = dynamic_cast<SelectCase*>(cs);
             if (!sc) continue;
             if (sc->isDefault) {
-                hasDefault = true;
                 for (auto* b : sc->body) genStmt(b, g);
                 endJumps.push_back(emitJump(g, OP_JUMP));
                 continue;
@@ -1625,9 +1639,10 @@ void Compiler::genStmt(AST* node, Gen& g) {
             }
         }
         if (!hasDefault) {
-            // 全部未就绪：sleep(1ms) 后重试
-            emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("sleep1ms"));
-            emit(g, OP_CALL); emitU16(g, 0); emitU16(g, 0);
+            // 全部未就绪：等「通道代数」变化后重试（对端收发/关闭即唤醒）
+            emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("__chan_wait"));
+            emit(g, OP_LOAD_LOCAL); emitU16(g, (uint16_t)snapSlot);
+            emit(g, OP_CALL); emitU16(g, 1); emitU16(g, 0);
             emit(g, OP_POP);
             // 必须走 patchTo：它按 "operandPos+4" 为基准算相对偏移。
             // 手算 loopStart - code.size() 少 3 字节，落点会偏到首条指令中间，
@@ -2838,9 +2853,31 @@ void Compiler::genCompLevel(Gen& g, const std::vector<AST*>& gens, size_t level,
     // 否则迭代器在栈上不断累积，污染外层 CALL 的栈布局。
     size_t loopStart = g.code.size();
     size_t exitJmp = emitJump(g, OP_FOR_ITER);
-    // 绑定 target
-    if (auto* nm = dynamic_cast<Name*>(gen->target)) emitStoreName(g, nm->id, nm->line);
-    else bindTargetStore(gen->target, g);
+    // 绑定 target。
+    //
+    // 推导式的循环变量是**推导式私有**的（Python 3 语义）：`x = 5` 之后
+    // 执行 `[x for x in ...]`，`x` 仍然是 5。实现上不重建作用域（cellvars /
+    // freevars 已在 resolve 阶段定稿，动不得），而是给目标名另分配一个匿名
+    // slot，并把当前函数的名字表**临时**指向它，推导式结束时还原。
+    // 名字解析（emitLoadName / emitStoreName）查的就是这张表，所以元素的
+    // 表达式自然读到循环变量，外层同名变量不受影响。
+    // 已知局限：若外层同名变量已被 cell 化（被内部函数捕获），推导式体内
+    // 的嵌套函数仍然捕获外层 cell —— 该捕获关系在 resolve 阶段就已确定。
+    std::string shadowName;
+    VarInfo shadowOld;
+    bool shadowHad = false;
+    if (auto* nm = dynamic_cast<Name*>(gen->target)) {
+        shadowName = nm->id;
+        auto it = g.scope->vars.find(shadowName);
+        if (it != g.scope->vars.end()) { shadowOld = it->second; shadowHad = true; }
+        VarInfo vi;
+        vi.kind = VarKind::Local;
+        vi.index = g.scope->allocSlot();
+        g.scope->vars[shadowName] = vi;
+        emit(g, OP_STORE_LOCAL); emitU16(g, (uint16_t)vi.index);
+    } else {
+        bindTargetStore(gen->target, g);
+    }
 
     // ifs 过滤（失败 → 回到循环开始）
     std::vector<size_t> contJumps;
@@ -2872,6 +2909,11 @@ void Compiler::genCompLevel(Gen& g, const std::vector<AST*>& gens, size_t level,
     size_t back = emitJump(g, OP_JUMP);
     patchTo(g, back, loopStart);
     patchTo(g, exitJmp, g.code.size());
+    // 还原外层同名变量（LIFO：嵌套推导式各自还原自己的那一层）
+    if (!shadowName.empty()) {
+        if (shadowHad) g.scope->vars[shadowName] = shadowOld;
+        else g.scope->vars.erase(shadowName);
+    }
 }
 
 // 生成器表达式：合成一个零参生成器函数，定义处立即调用得到生成器对象。

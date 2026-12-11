@@ -240,10 +240,19 @@ test-san:
 	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=thread -g -O1" LDFLAGS="$(LDFLAGS) -fsanitize=thread"
 	@# regression.x 不带 go，过去 TSAN 门禁根本看不到并发问题；
 	@# concurrency_api.x / fixes.x 覆盖 goroutine、通道、并发 import。
-	@for t in tests/regression.x tests/concurrency_api.x tests/fixes.x; do \
+	@# 门禁必须能「红」：早先这里只 grep 打印、不看退出状态，于是 ASSERT 失败
+	@# （用例中途退出、没有 PASSED 标记）与真实的 data race 都只是被打出来，
+	@# make 仍然成功——门禁形同虚设。现在缺 PASSED 标记或出现任何 sanitizer
+	@# 警告/运行时错误都判失败。
+	@fail=0; for t in tests/regression.x tests/concurrency_api.x tests/fixes.x; do \
 		echo "  -- TSAN $$t"; \
-		$(BUILD)/lax run $$t 2>&1 | grep -E "PASSED|WARNING: ThreadSanitizer" | head -20; \
-	done
+		out=$$($(BUILD)/lax run $$t 2>&1); \
+		echo "$$out" | grep -E "PASSED|WARNING: ThreadSanitizer|SUMMARY|运行时错误" | head -20; \
+		if ! echo "$$out" | grep -q "PASSED"; then echo "  [FAIL] $$t: 缺 PASSED 标记"; fail=1; fi; \
+		if echo "$$out" | grep -qE "WARNING: ThreadSanitizer|AssertionError|运行时错误"; then fail=1; fi; \
+	done; \
+	if [ $$fail -ne 0 ]; then echo "== TSAN 门禁失败 =="; exit 1; fi; \
+	echo "== TSAN 通过 =="
 	@$(MAKE) clean >/dev/null
 	@$(MAKE) >/dev/null
 
@@ -253,12 +262,17 @@ test-asan:
 	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=address,undefined -g -O1" LDFLAGS="$(LDFLAGS) -fsanitize=address,undefined"
 	@# 门禁只查「内存错误」（use-after-free / 越界 / UB），不含 LeakSanitizer：
 	@# 解释器故意不释放在进程退出时残留的全局常量池与编译器作用域，三份
-	@# 用例的基线分别是 ~23KB / ~15KB / ~42KB，纳入门禁会长期为红反而掩盖
-	@# 真问题。泄漏量单独打印，便于观察是否有异常增长。
-	@for t in tests/regression.x tests/concurrency_api.x tests/fixes.x; do \
+	@# 用例的基线分别是 ~27KB / ~16KB / ~76KB（随用例增长），纳入
+	@# 门禁会长期为红反而掩盖真问题。泄漏量单独打印，便于观察异常增长。
+	@fail=0; for t in tests/regression.x tests/concurrency_api.x tests/fixes.x; do \
 		echo "  -- ASAN $$t"; \
-		$(BUILD)/lax run $$t 2>&1 | grep -E "PASSED|ERROR: AddressSanitizer|runtime error|SUMMARY: AddressSanitizer" | head -20; \
-	done
+		out=$$($(BUILD)/lax run $$t 2>&1); \
+		echo "$$out" | grep -E "PASSED|ERROR: AddressSanitizer|runtime error|SUMMARY: AddressSanitizer" | head -20; \
+		if ! echo "$$out" | grep -q "PASSED"; then echo "  [FAIL] $$t: 缺 PASSED 标记"; fail=1; fi; \
+		if echo "$$out" | grep -qE "ERROR: AddressSanitizer|runtime error|AssertionError|运行时错误"; then fail=1; fi; \
+	done; \
+	if [ $$fail -ne 0 ]; then echo "== ASAN 门禁失败 =="; exit 1; fi; \
+	echo "== ASAN 通过 =="
 	@$(MAKE) clean >/dev/null
 	@$(MAKE) >/dev/null
 

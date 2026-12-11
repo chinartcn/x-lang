@@ -108,7 +108,7 @@ void VM::joinAllTasks() {
     for (auto& st : ts) {
         if (!st) continue;
         std::unique_lock<std::mutex> lk(st->mu);
-        st->cv.wait(lk, [&] { return st->done; });
+        st->cv.wait(lk, [&] { return st->done.load(std::memory_order_acquire); });
     }
 }
 
@@ -770,6 +770,17 @@ Value VM::execute(Frame& frame) {
                     Value selfMarker;
                     if (op == OP_CALL_METHOD) selfMarker = std::move(stack[funcIdx + 1]);
                     size_t posBase = funcIdx + ((op == OP_CALL_METHOD) ? 2 : 1);
+                    // 最常见形态（直接调用用户函数 + 纯位置参数）走快速路径：
+                    // 实参留在栈上，由 callFast 直接绑定进新帧，省掉
+                    // CallArgs 的构造/增长与"栈 → args → locals"的第二次拷贝。
+                    // 注意必须在 resize 之前调用：实参槽就是新帧的数据源。
+                    if (op == OP_CALL && nkw == 0 && callable.isObj() &&
+                        callable.u.obj->type == ObjType::Func && callable.as<FuncObj>()->fn) {
+                        Value result = callFast(callable.as<FuncObj>(), stack.data() + posBase, npos);
+                        stack.resize(funcIdx);      // 回收 callable + 实参槽
+                        push(result);
+                        break;
+                    }
                     CallArgs args;
                     // 实参个数已知：一次 reserve 掉，避免 vector 反复扩容。
                     // 方法调用还要在头部插 self，预留 +1 —— 否则下面的
@@ -1180,7 +1191,8 @@ Value VM::execute(Frame& frame) {
                             // 登记，供 ~VM 等待；顺手清掉已完成的历史任务
                             std::lock_guard<std::mutex> lk(taskMu);
                             for (size_t i = liveTasks.size(); i-- > 0;)
-                                if (!liveTasks[i] || liveTasks[i]->done) liveTasks.erase(liveTasks.begin() + i);
+                                if (!liveTasks[i] || liveTasks[i]->done.load(std::memory_order_acquire))
+                                    liveTasks.erase(liveTasks.begin() + i);
                             liveTasks.push_back(state);
                         }
                         auto* task = new TaskObj(state);
@@ -1648,10 +1660,17 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
     frame.module = fn->module;
     frame.locals.resize(irf.n_locals);
     for (size_t i = 0; i < irf.n_cells; i++) frame.cells.push_back(Value(new CellObj()));
-    frame.derefs = fn->cells;
+    if (!fn->cells.empty()) frame.derefs = fn->cells;
     bindArgs(frame.locals, irf, fn->defaults, args, names());
     syncCellParams(frame.locals, frame.cells, irf);
-    // ---- JIT：热点函数编译执行 ----
+    return execFrame(fn, frame);
+}
+
+// 帧参数已绑定：JIT（命中已编译版本时）或解释执行。
+// 从 callFunction 里拆出来，供 callFast 复用 —— 两条调用路径共用同一段
+// JIT 分派 / 调用栈维护逻辑，避免"快路径忘了 push 回溯帧"这类漂移。
+Value VM::execFrame(FuncObj* fn, Frame& frame) {
+    const IRFunc& irf = *frame.fn;
     if (jit && jit->enabled && !inGoroutine && !(irf.flags & FF_GENERATOR) &&
         irf.excTable.empty() && !jit->isDisabled(&irf)) {
         // resolve 内部走 thread_local 无锁缓存：热路径（已编译函数/已判定
@@ -1683,6 +1702,53 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
         }
     }
     return execute(frame);
+}
+
+// 快速调用：实参是父帧值栈上的连续切片，直接绑定进新帧，不经 CallArgs。
+//
+// 为什么值得单开一条路径（LAX_SAMPLE 采样）：
+//   callFunction 17.6% + bindArgs 7.1% + CallArgs 的 vector 增长 7.1%
+//   + locals.resize 7.6% + resolve 4.1%
+// 其中 CallArgs 这一层是纯中转：实参从父帧栈 move 进 vector，bindArgs 再
+// 从 vector 拷进 locals —— 两次搬运 + 一次堆分配（pos 从 0 容量开始还会
+// 1→2→4 反复 realloc）。这里改成「父帧切片 → locals」直拷。
+//
+// 只覆盖最常见形态：普通用户函数 + 纯位置参数。其余情况（内建函数、
+// *args/**kwargs、生成器、泛型约束、缺参数需要报错文案）一律回退通用路径，
+// 保证语义只有一份实现。
+Value VM::callFast(FuncObj* fn, const Value* argv, size_t npos) {
+    const IRFunc& irf0 = *fn->fn;
+    bool simple = !fn->native && !(irf0.flags & (FF_VARARG | FF_KWARGS | FF_GENERATOR)) &&
+                  irf0.type_params.empty() && npos <= (size_t)irf0.n_params &&
+                  npos + fn->defaults.size() >= (size_t)irf0.n_params;
+    if (!simple) {
+        CallArgs args;
+        args.pos.assign(argv, argv + npos);
+        return callFunction(fn, args);
+    }
+    if (callDepth >= MAX_CALL_DEPTH)
+        throw RuntimeError(strfmt("RecursionError: 超过最大递归深度 ", MAX_CALL_DEPTH));
+    CallDepthGuard depthGuard(callDepth);
+    ProgScope progScope(prog, fn->ownerProg);
+    const IRFunc& irf = irf0;
+    FrameHold frameHold;
+    Frame& frame = *frameHold;
+    frame.fn = &irf;
+    frame.module = fn->module;
+    frame.locals.resize(irf.n_locals);
+    const size_t np = irf.n_params;
+    for (size_t i = 0; i < npos; i++) frame.locals[i] = argv[i];
+    if (npos < np) {
+        const size_t nDef = fn->defaults.size();
+        const size_t base = np - nDef;   // 默认值按尾部对齐
+        for (size_t i = npos; i < np; i++) frame.locals[i] = fn->defaults[i - base];
+    }
+    if (irf.n_cells) {
+        for (size_t i = 0; i < irf.n_cells; i++) frame.cells.push_back(Value(new CellObj()));
+        syncCellParams(frame.locals, frame.cells, irf);
+    }
+    if (!fn->cells.empty()) frame.derefs = fn->cells;   // 闭包自由变量
+    return execFrame(fn, frame);
 }
 
 void VM::bindArgs(std::vector<Value>& locals, const IRFunc& irf,

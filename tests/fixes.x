@@ -315,3 +315,123 @@ u3, u4, u5 = (3, 4, 5)
 assert u3 + u4 + u5 == 12
 
 print("FIXES PASSED")
+
+# ================= 性能整改后新增的回归（作用域 / select / 属性 IC）=================
+
+# 1) 推导式循环变量是推导式私有的，不得泄漏到外层（Python 3 语义）
+gx = 5
+glist = [gx for gx in range(3)]
+assert glist == [0, 1, 2]
+assert gx == 5
+
+def _comp_scope(x):
+    r = [x * 2 for x in range(4)]
+    return r, x
+_rs, _rx = _comp_scope(99)
+assert _rs == [0, 2, 4, 6] and _rx == 99
+
+def _comp_scope2():
+    y = 1
+    z = {y: y for y in range(2)}
+    s = {y for y in range(2)}
+    return y, z, s
+_cy, _cz, _cs = _comp_scope2()
+assert _cy == 1 and _cz == {0: 0, 1: 1} and _cs == {0, 1}
+# 嵌套推导式：内外层同名变量互不干扰
+assert [[i * j for j in range(3)] for i in range(2)] == [[0, 0, 0], [0, 1, 2]]
+
+# 2) select 在无缓冲通道上必须能与阻塞发送方握手（不再 1ms 轮询死等）
+import time
+def _sel_worker(ch):
+    time.sleep(0.02)
+    ch <- 7
+_u = make(chan int)
+_t = go _sel_worker(_u)
+_got = -1
+select:
+    case v := <-_u:
+        _got = v
+_t.join()
+assert _got == 7
+
+# 无 default 的 select 在有缓冲通道上阻塞等待，而不是空转
+_b = make(chan int, 1)
+def _sel_worker2(ch):
+    time.sleep(0.02)
+    ch <- 11
+_t2 = go _sel_worker2(_b)
+_got2 = -1
+select:
+    case v := <-_b:
+        _got2 = v
+_t2.join()
+assert _got2 == 11
+# default 分支：通道无数据时立即走 default
+_c = make(chan int, 1)
+_hit = ""
+select:
+    case <-_c:
+        _hit = "recv"
+    default:
+        _hit = "default"
+assert _hit == "default"
+
+# 3) 属性访问（JIT 隐藏类 IC）：形状变化、删字段、同类不同序都必须正确回落
+class _P:
+    def __init__(self):
+        self.a = 1
+        self.b = 2
+class _Q:
+    def __init__(self):
+        self.b = 20
+        self.a = 10
+
+def _attr_hot(n):
+    p = _P()
+    i = 0
+    while i < n:
+        p.a = p.a + i
+        i = i + 1
+    return p.a
+
+# 先让 IC 缓存 (_P, a) 的形状与槽号
+assert _attr_hot(50) == 1 + sum(range(50))
+# 换成字段顺序不同的类（形状不同 → 槽号可能不同）：IC 必须 miss 并重新学习
+def _attr_hot_q(n):
+    q = _Q()
+    i = 0
+    while i < n:
+        q.a = q.a + i
+        i = i + 1
+    return q.a
+assert _attr_hot_q(50) == 10 + sum(range(50))
+# 同一处代码路径上交替使用两个类，IC 必须保持正确
+def _attr_alt(n):
+    p = _P()
+    q = _Q()
+    i = 0
+    while i < n:
+        p.a = p.a + 1
+        q.a = q.a + 1
+        i = i + 1
+    return p.a, q.a
+_pa, _qa = _attr_alt(30)
+assert _pa == 1 + 30 and _qa == 10 + 30
+# 删字段（形状变化）+ 重新加字段
+def _attr_del():
+    p = _P()
+    p.a = 100
+    del p.a
+    p.c = 3
+    return p.b, p.c
+_bv, _cv = _attr_del()
+assert _bv == 2 and _cv == 3
+# 类属性回落（实例上没有该字段）与 __class__
+class _R:
+    tag = "cls-attr"
+r = _R()
+assert r.tag == "cls-attr"
+assert r.__class__.__name__ == "_R"
+assert _P().__dict__ == {"a": 1, "b": 2}
+
+print("PERF-REGRESSION PASSED")

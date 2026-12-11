@@ -161,7 +161,7 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 |------|----------|
 | `go` | `OP_GO` 在新线程调用目标函数，返回可 `join()` 的 Task 句柄（结构化并发） |
 | `chan` | `ChanObj` 带缓冲队列与互斥量/条件变量，支持阻塞 `send/recv` 与非阻塞 `try_send/try_recv` |
-| `select` | 编译为对多个通道的 `try_recv/try_send` 轮询 |
+| `select` | 编译为对多个通道的 `try_recv/try_send` 尝试序列；全部未就绪时等待通道活动（事件驱动，非 1ms 轮询） |
 | `await` | `OP_AWAIT` 驱动生成器执行到完成，取最后一个 `yield` 值；非生成器直接返回 |
 | `defer` | 调用与参数压入当前帧的 `defers`，`OP_RETURN` 时逆序执行 |
 

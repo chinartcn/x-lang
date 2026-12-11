@@ -13,6 +13,21 @@ struct Frame;
 // 返回: 0 = 正常完成（返回值写入 *ret）；1 = 运行时错误（已设置 vm 状态，调用方应 reraise）
 using JitFn = int (*)(VM* vm, Frame* frame, Value* ret);
 
+// 属性访问的单态 inline cache（隐藏类 IC）。
+//
+// 每个 OP_LOAD_ATTR / OP_STORE_ATTR 指令各有一份，由 JIT 在编译期为该函数
+// 一次性分配（引擎持有，随代码一起释放），运行时可写：
+//   shape == 上次命中时的实例 Shape 指针  →  直接判定布局未变
+//   slot  == 该字段在该 Shape 下的槽下标
+// Shape 一经创建不可变且进程内永不释放，因此「Shape 指针相同 ⇒ 槽下标相同」
+// 是硬保证，不存在 ABA。
+struct JitAttrIC {
+    void* shape = nullptr;
+    int64_t slot = -1;
+    uint32_t nameIdx = 0;   // 助手在慢路径里需要知道属性名（由编译期填入）
+    uint32_t pad = 0;
+};
+
 // JIT 调用的 extern "C" 帮助函数（定义在 jit.cpp）
 //
 // 参数数量约束：SLJIT 最多支持 4 个调用参数，因此所有帮助函数都设计成
@@ -32,6 +47,10 @@ int64_t lax_jit_truthy_pop(VM* vm, Value* v);
 // 引用计数（原子）：JIT 内联增减引用计数在多线程下不安全，统一走助手
 void lax_jit_incref(Obj* o);
 void lax_jit_release(Obj* o);
+// 一次性释放两个对象（任一可为 null）。属性 STORE 的快路径要同时释放
+// 「被覆盖的旧字段值」与「被消耗的对象操作数」，合成一次调用以省掉
+// 第二次 icall 的寄存器重排。
+void lax_jit_release2(Obj* a, Obj* b);
 // 函数调用：执行一条 OP_CALL / OP_CALL_METHOD / OP_CALL_EXPAND。
 //   spBytes : 当前值栈高度（字节）
 //   packed  : (ipOff << 8) | opcode，ipOff 为该指令在字节码中的偏移
@@ -45,6 +64,10 @@ int64_t lax_jit_store_global(VM* vm, Frame* frame, int64_t spBytes, int64_t name
 //   packed : (operand << 8) | opcode
 // 语义直接调用 VM::opXxx —— 与解释器共用同一份实现。
 int64_t lax_jit_op(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
+// 属性访问的 IC 缺失路径：ic->nameIdx 指明属性名。
+// 命中实例槽时**顺便回填 IC**（shape + slot），使下一次走生成码里的内联快路径。
+int64_t lax_jit_load_attr_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
+int64_t lax_jit_store_attr_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
 // for 循环迭代：返回 (newsp << 1) | hasMore；出错返回 -1。
 int64_t lax_jit_for_iter(VM* vm, Frame* frame, int64_t spBytes);
 // 丢弃一个栈槽（释放引用并清空），用于 `and`/`or` 未命中分支
@@ -137,6 +160,14 @@ public:
     // 同上，但直接调用指定的助手函数（fn 签名与 lax_jit_op 相同）。
     // 属性/下标这类高频指令走这里，省掉 lax_jit_op 里的 switch 分派。
     virtual void auxCall(void* fn, uint64_t operand, uint32_t ipOff, size_t helperL) = 0;
+    // 属性访问的内联快路径（单态隐藏类 IC）。
+    //   ic    : 该指令专属的 JitAttrIC（编译期分配，运行时由助手回填）
+    //   missL : 未命中（非实例 / Shape 变化 / 槽号越界）时跳到通用助手路径
+    //   doneL : 快路径结束后跳到这里（与助手路径汇合）
+    // 语义约定：快路径在成功时保持 sp 不变（LOAD 用结果替换栈顶槽，
+    // STORE 释放旧值并把栈顶值搬进槽、sp -= 16）。
+    virtual void loadAttrIC(uint32_t nameIdx, JitAttrIC* ic, size_t missL, size_t doneL) = 0;
+    virtual void storeAttrIC(uint32_t nameIdx, JitAttrIC* ic, size_t missL, size_t doneL) = 0;
     // for 循环：lax_jit_for_iter 返回 (newsp<<1)|hasMore，-1 出错；
     // hasMore==0 时跳 exitL（迭代器已被助手弹出）。
     virtual void forIter(uint32_t ipOff, size_t exitL, size_t helperL) = 0;
@@ -190,6 +221,7 @@ private:
     std::unordered_map<const IRFunc*, JitFn> cache;
     std::unordered_map<const IRFunc*, size_t> slotCache;   // 每个已编译函数的栈槽需求
     std::vector<void*> regions;   // 已分配的可执行内存
+    std::vector<JitAttrIC*> icBlocks;   // 每个已编译函数的属性 IC 块（随引擎释放）
 };
 
 // 判断函数是否在 JIT 支持的指令子集内

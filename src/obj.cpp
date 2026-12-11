@@ -571,82 +571,56 @@ StrObj* makeStr(const std::string& s) { return new StrObj(s); }
 // ---------------------------------------------------------------- Dict
 void DictObj::set(const Value& k, const Value& v) {
     uint64_t h = hashValue(k);
-    auto it = index.find(h);
-    if (it != index.end()) {
-        for (size_t idx : it->second) {
-            if (equalValue(entries[idx].first, k)) {
-                entries[idx].second = v;
-                return;
-            }
-        }
+    size_t hit = index.find(h, [&](size_t i) { return equalValue(entries[i].first, k); });
+    if (hit != HashIndex::kEmpty) {
+        entries[hit].second = v;
+        return;
     }
     entries.push_back({k, v});
-    index[h].push_back(entries.size() - 1);
+    index.insert(h, entries.size() - 1);
 }
 bool DictObj::get(const Value& k, Value& out) const {
     uint64_t h = hashValue(k);
-    auto it = index.find(h);
-    if (it == index.end()) return false;
-    for (size_t idx : it->second) {
-        if (equalValue(entries[idx].first, k)) {
-            out = entries[idx].second;
-            return true;
-        }
-    }
-    return false;
+    size_t hit = index.find(h, [&](size_t i) { return equalValue(entries[i].first, k); });
+    if (hit == HashIndex::kEmpty) return false;
+    out = entries[hit].second;
+    return true;
 }
 bool DictObj::remove(const Value& k) {
     uint64_t h = hashValue(k);
-    auto it = index.find(h);
-    if (it == index.end()) return false;
-    for (size_t j = 0; j < it->second.size(); j++) {
-        size_t idx = it->second[j];
-        if (equalValue(entries[idx].first, k)) {
-            // 删除：swap-pop 破坏保序——改为标记删除并重建索引（简单：线性移除）
-            entries.erase(entries.begin() + idx);
-            index.clear();
-            for (size_t i = 0; i < entries.size(); i++)
-                index[hashValue(entries[i].first)].push_back(i);
-            return true;
-        }
-    }
-    return false;
+    size_t hit = index.find(h, [&](size_t i) { return equalValue(entries[i].first, k); });
+    if (hit == HashIndex::kEmpty) return false;
+    // 删除要保序：entries 从中间移除后，后面所有下标都要前移，
+    // 索引只能整体重建（重建比 unordered_map 版本便宜一个数量级：
+    // 现在只是往一块连续数组里重新探测，没有任何堆分配）
+    entries.erase(entries.begin() + (ptrdiff_t)hit);
+    index.clear();
+    for (size_t i = 0; i < entries.size(); i++)
+        index.insert(hashValue(entries[i].first), i);
+    return true;
 }
 
 // ---------------------------------------------------------------- Set
 bool SetObj::add(const Value& v) {
     uint64_t h = hashValue(v);
-    auto it = index.find(h);
-    if (it != index.end())
-        for (size_t idx : it->second)
-            if (equalValue(items[idx], v)) return false;
+    size_t hit = index.find(h, [&](size_t i) { return equalValue(items[i], v); });
+    if (hit != HashIndex::kEmpty) return false;
     items.push_back(v);
-    index[h].push_back(items.size() - 1);
+    index.insert(h, items.size() - 1);
     return true;
 }
 bool SetObj::contains(const Value& v) const {
     uint64_t h = hashValue(v);
-    auto it = index.find(h);
-    if (it == index.end()) return false;
-    for (size_t idx : it->second)
-        if (equalValue(items[idx], v)) return true;
-    return false;
+    return index.find(h, [&](size_t i) { return equalValue(items[i], v); }) != HashIndex::kEmpty;
 }
 bool SetObj::remove(const Value& v) {
     uint64_t h = hashValue(v);
-    auto it = index.find(h);
-    if (it == index.end()) return false;
-    for (size_t j = 0; j < it->second.size(); j++) {
-        size_t idx = it->second[j];
-        if (equalValue(items[idx], v)) {
-            items.erase(items.begin() + idx);
-            index.clear();
-            for (size_t i = 0; i < items.size(); i++)
-                index[hashValue(items[i])].push_back(i);
-            return true;
-        }
-    }
-    return false;
+    size_t hit = index.find(h, [&](size_t i) { return equalValue(items[i], v); });
+    if (hit == HashIndex::kEmpty) return false;
+    items.erase(items.begin() + (ptrdiff_t)hit);
+    index.clear();
+    for (size_t i = 0; i < items.size(); i++) index.insert(hashValue(items[i]), i);
+    return true;
 }
 
 PatternObj::~PatternObj() { if (regex) delete (std::regex*)regex; }
@@ -2926,6 +2900,47 @@ static Value fieldValueToValue(const ast::FieldValue& v, std::shared_ptr<void> a
     return Value();
 }
 
+// 沿类层次查找成员：方法优先，其次类属性，深度优先遍历 bases。
+//
+// 重构前这里是 `std::function<bool(ClassObj*)>` 的递归 lambda：每次属性
+// 未命中槽位就构造一个 ≥32 字节的 std::function（闭包捕获 vm/out/methodSelf
+// 等，可能直接堆分配），再逐层 find。改成普通递归函数后这一层开销归零，
+// 语义（方法优先于类属性、bases 按声明顺序深度优先）保持不变。
+static bool findClassMember(ClassObj* c, uint32_t uid, const Value& self,
+                            Value& out, Value* methodSelf) {
+    auto mit = c->methods.find(uid);
+    if (mit != c->methods.end()) {
+        if (methodSelf) {
+            // 方法调用：直接 (func, self)，省掉一次 BoundMethod 分配
+            out = mit->second;
+            *methodSelf = self;
+            return true;
+        }
+        auto* bm = new BoundMethodObj();
+        bm->self = self;
+        bm->func = mit->second;
+        out = Value(bm);
+        return true;
+    }
+    auto ait = c->attrs.find(uid);
+    if (ait != c->attrs.end()) {
+        out = ait->second;
+        return true;
+    }
+    for (auto* b : c->bases)
+        if (findClassMember(b, uid, self, out, methodSelf)) return true;
+    return false;
+}
+
+// 沿类层次查找某个方法（不做绑定）：找到返回 true 并把方法值写入 out。
+static bool findClassMethod(ClassObj* c, uint32_t uid, Value& out) {
+    auto mit = c->methods.find(uid);
+    if (mit != c->methods.end()) { out = mit->second; return true; }
+    for (auto* b : c->bases)
+        if (findClassMethod(b, uid, out)) return true;
+    return false;
+}
+
 bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
               Value* methodSelf, uint32_t uid) {
     // 名字 id：热路径由调用方预计算（VM::nameIdOf），这里只兜底慢路径。
@@ -2934,6 +2949,26 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     if (uid == 0xFFFFFFFFu) uid = internUid(name);
     static const uint32_t kUidClass = LAX_UID("__class__");
     static const uint32_t kUidDict = LAX_UID("__dict__");
+    // ---- 实例快路径优先 ----
+    // 实例属性访问占绝对多数（attr 基准里 100%）。原先要先过 __class__ /
+    // __dict__ 判断、再进 switch，才到实例槽查找；把实例判断提到最前面，
+    // 命中时只需要「一次类型比较 + 一次 IC 槽查找 + 一次数组下标」。
+    if (obj.isObj() && obj.u.obj->type == ObjType::Instance) {
+        auto* inst = static_cast<InstanceObj*>(obj.u.obj);
+        const int32_t slot = shapeSlotOf(inst->shape, uid);
+        if (slot >= 0) {
+            out = inst->slots[(size_t)slot];
+            return true;
+        }
+        if (inst->cls && findClassMember(inst->cls, uid, obj, out, methodSelf)) return true;
+        if (uid == kUidClass) {
+            // cls 是借来的裸指针，必须 acquire（incref）后再交给 Value，
+            // 否则 Value 析构时会把类的引用计数减到 0 —— 第二次访问 __class__ 即 UAF。
+            out = Value::acquire(inst->cls);
+            return true;
+        }
+        // __dict__ 等特殊属性继续走下面的通用分支
+    }
     if (!obj.isObj()) {
         if (uid == kUidClass) {
             if (obj.isInt()) { out = builtinTypeClass(ObjType::Int); return true; }
@@ -2981,12 +3016,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     }
     Obj* o = obj.u.obj;
     if (uid == kUidClass) {
-        if (o->type == ObjType::Instance) {
-            // cls 是借来的裸指针，必须 acquire（incref）后再交给 Value，
-            // 否则 Value 析构时会把类的引用计数减到 0 —— 第二次访问 __class__ 即 UAF。
-            out = Value::acquire(static_cast<InstanceObj*>(o)->cls);
-            return true;
-        }
+        // 实例的 __class__ 已在上面快路径处理；这里只剩异常对象与内建类型
         if (o->type == ObjType::ExceptionObj) {
             auto it = vm.builtins.find(static_cast<ExceptionObj*>(o)->type);
             if (it != vm.builtins.end()) { out = it->second; return true; }
@@ -2995,37 +3025,10 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         return true;
     }
     switch (o->type) {
-        case ObjType::Instance: {
-            auto* inst = static_cast<InstanceObj*>(o);
-            const uint32_t key = (uid != 0xFFFFFFFFu) ? uid : internUid(name);
-            const int32_t slot = shapeSlotOf(inst->shape, key);
-            if (slot >= 0) { out = inst->slots[(size_t)slot]; return true; }
-            if (inst->cls) {
-                std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto mit = c->methods.find(uid);
-                    if (mit != c->methods.end()) {
-                        if (methodSelf) {
-                            // 方法调用：直接 (func, self)，省掉一次 BoundMethod 分配
-                            out = mit->second;
-                            *methodSelf = obj;
-                            return true;
-                        }
-                        auto* bm = new BoundMethodObj();
-                        bm->self = obj;
-                        bm->func = mit->second;
-                        out = Value(bm);
-                        return true;
-                    }
-                    auto ait = c->attrs.find(uid);
-                    if (ait != c->attrs.end()) { out = ait->second; return true; }
-                    for (auto* b : c->bases)
-                        if (find(b)) return true;
-                    return false;
-                };
-                if (find(inst->cls)) return true;
-            }
-            return false;
-        }
+        case ObjType::Instance:
+            // 实例槽与类层次都没命中（快路径已试过）：落到尾部的
+            // __dict__ / 方法表处理，行为与重构前一致。
+            break;
         case ObjType::ExceptionObj: {
             auto* e = static_cast<ExceptionObj*>(o);
             if (name == "type" || name == "exc_type" || name == "__name__") {
@@ -3666,11 +3669,8 @@ bool compareOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm)
                 for (auto& x : b.as<TupleObj>()->items)
                     if (equalValue(x, a)) { found = true; break; }
             } else if (b.isObj() && b.u.obj->type == ObjType::Dict) {
-                found = b.as<DictObj>()->index.count(hashValue(a)) > 0;
-                if (found) {
-                    Value tmp;
-                    found = b.as<DictObj>()->get(a, tmp);
-                }
+                Value tmp;
+                found = b.as<DictObj>()->get(a, tmp);
             } else if (b.isObj() && b.u.obj->type == ObjType::Set) {
                 found = b.as<SetObj>()->contains(a);
             } else if (b.isObj() && b.u.obj->type == ObjType::ByteArray) {
@@ -4055,7 +4055,7 @@ Value TaskObj::join() {
     } joiner{thread};
     {
         std::unique_lock<std::mutex> lk(state->mu);
-        state->cv.wait(lk, [&] { return state->done; });
+        state->cv.wait(lk, [&] { return state->done.load(std::memory_order_acquire); });
         if (!state->error.empty()) {
             std::string err = state->error;   // 拷出，避免持锁抛异常
             Value exc = state->exc;
@@ -4070,72 +4070,86 @@ Value TaskObj::join() {
 }
 
 // ==================== 通道（Go 风格 chan）====================
+// 进程级「通道代数」计数器：任何通道的状态变化（发/收/关闭）都自增它并
+// 唤醒所有等待者。select 之前是 sleep(1ms) 轮询——对端在另一个 goroutine
+// 里、数据几十毫秒后才来时，既白烧 CPU 又有最高 1ms 的响应延迟。
+// select 在**尝试各 case 之前**先读一次代数，全失败后等「代数变化」，
+// 因此不存在变化发生在"尝试之后、等待之前"的丢失唤醒。
+static std::mutex g_chanMu;
+static std::condition_variable g_chanCv;
+static uint64_t g_chanSeqCounter = 0;
+
+void chanBumpSeq() {
+    {
+        std::lock_guard<std::mutex> lk(g_chanMu);
+        g_chanSeqCounter++;
+    }
+    g_chanCv.notify_all();
+}
+uint64_t chanSeq() {
+    std::lock_guard<std::mutex> lk(g_chanMu);
+    return g_chanSeqCounter;
+}
+// 等待代数变化。带 200ms 兜底超时：正常路径由 chanBumpSeq 唤醒，
+// 超时只用于"某条通道操作路径漏了 bump"的极端情况——此时退回轮询语义，
+// 正确性不受影响，只是变慢。
+void chanWaitChange(uint64_t snap) {
+    std::unique_lock<std::mutex> lk(g_chanMu);
+    g_chanCv.wait_for(lk, std::chrono::milliseconds(200),
+                      [&] { return g_chanSeqCounter != snap; });
+}
+
 void ChanObj::send(VM& vm, const Value& v) {
     std::unique_lock<std::mutex> lock(mu);
     if (closed) throw RuntimeError("send on closed channel");
-    if (capacity == 0) {
-        // 无缓冲通道：真正的 rendezvous。
-        // 1) 等到有接收者就位；2) 交付；3) 等它取走才返回。
-        // 原实现把容量当 1，send 不等接收者就返回，生产者可以无限超前。
-        cv.wait(lock, [&] { return waitingRecv > 0 || closed; });
-        if (closed) throw RuntimeError("send on closed channel");
-        buf.push_back(v);
-        cv.notify_all();                                  // 唤醒接收者取走
-        cv.wait(lock, [&] { return buf.empty() || closed; });
-        return;
-    }
-    cv.wait(lock, [&] { return buf.size() < capacity || closed; });
+    const size_t cap = inflightCap(capacity);
+    cv.wait(lock, [&] { return buf.size() < cap || closed; });
     if (closed) throw RuntimeError("send on closed channel");
     buf.push_back(v);
+    cv.notify_all();                     // 唤醒接收者（含 select 重试）
     lock.unlock();
-    cv.notify_all();
+    chanBumpSeq();
+    if (capacity == 0) {
+        // 无缓冲通道：必须等对端把值取走才算送达（真正的同步交接）。
+        // 允许"在途一个值"而不是"先等到接收者"—— 见 inflightCap 的注释。
+        std::unique_lock<std::mutex> lk2(mu);
+        cv.wait(lk2, [&] { return buf.empty() || closed; });
+    }
 }
 
 bool ChanObj::recv(VM& vm, Value& out) {
     std::unique_lock<std::mutex> lock(mu);
-    if (capacity == 0) {
-        // 先登记「我在等」，再唤醒发送者交付
-        waitingRecv++;
-        cv.notify_all();
-        cv.wait(lock, [&] { return !buf.empty() || closed; });
-        waitingRecv--;
-        if (buf.empty()) return false;   // closed 且空
-        out = buf.front();
-        buf.pop_front();
-        cv.notify_all();                 // 通知 send 可以返回
-        return true;
-    }
     cv.wait(lock, [&] { return !buf.empty() || closed; });
     if (buf.empty()) return false;   // closed 且空
     out = buf.front();
     buf.pop_front();
     lock.unlock();
-    cv.notify_all();
+    cv.notify_all();                 // 唤醒阻塞中的发送方 / select
+    chanBumpSeq();
     return true;
 }
 
 bool ChanObj::trySend(const Value& v) {
-    std::lock_guard<std::mutex> lock(mu);
-    if (closed) return false;
-    if (capacity == 0) {
-        // 无缓冲：没有接收者在等就发不出去（select 会继续重试）
-        if (waitingRecv == 0) return false;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (closed) return false;
+        if (buf.size() >= inflightCap(capacity)) return false;
         buf.push_back(v);
         cv.notify_all();
-        return true;
     }
-    if (buf.size() >= capacity) return false;
-    buf.push_back(v);
-    cv.notify_all();
+    chanBumpSeq();
     return true;
 }
 
 bool ChanObj::tryRecv(Value& out) {
-    std::lock_guard<std::mutex> lock(mu);
-    if (buf.empty()) return false;
-    out = buf.front();
-    buf.pop_front();
-    cv.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (buf.empty()) return false;
+        out = buf.front();
+        buf.pop_front();
+        cv.notify_all();
+    }
+    chanBumpSeq();
     return true;
 }
 
@@ -4376,6 +4390,7 @@ const std::unordered_map<std::string, NativeMethod>& chanMethods() {
             auto* c = self.as<ChanObj>();
             { std::lock_guard<std::mutex> lk(c->mu); c->closed = true; }
             c->cv.notify_all();
+            chanBumpSeq();   // 阻塞在 select 里的等待者需要醒来看到"已关闭"
             return Value();
         }},
         {"__len__", [](VM&, Value self, CallArgs&) -> Value {

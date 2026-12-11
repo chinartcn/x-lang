@@ -674,9 +674,23 @@ void registerBuiltins(VM& vm) {
         return r;
     });
 
-    // sleep1ms（select 无 default 时轮询让步）
+    // sleep1ms（保留：显式让出 1ms，用户代码也可调用）
     vm.registerBuiltin("sleep1ms", [](VM&, CallArgs&) -> Value {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return Value();
+    });
+
+    // select 的等待原语（编译器内部使用，不加下划线前缀以便直接生成字节码）：
+    //   __chan_seq()      → 当前通道代数（在尝试各 case 之前采样）
+    //   __chan_wait(s)    → 阻塞到代数 != s（任何通道的收发/关闭都会推进代数）
+    // 语义要点：采样在尝试之前，所以「变化发生在尝试之后、等待之前」不会
+    // 丢失唤醒——等待的谓词是"代数变了"，不是"某通道就绪"。
+    vm.registerBuiltin("__chan_seq", [](VM&, CallArgs&) -> Value {
+        return Value((int64_t)chanSeq());
+    });
+    vm.registerBuiltin("__chan_wait", [](VM&, CallArgs& a) -> Value {
+        int64_t s = a.pos.empty() ? 0 : (a.pos[0].isInt() ? a.pos[0].u.i : 0);
+        chanWaitChange((uint64_t)s);
         return Value();
     });
 
