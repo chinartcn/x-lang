@@ -506,6 +506,10 @@ static bool hasLoop(const IRFunc& fn) {
     while (ip < code.size()) {
         DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
         if (d.op == OP__COUNT) break;
+        // for 循环编译成 FOR_ITER（跳转目标是出口，方向向前），
+        // 只看 JUMP/IF 的话「只含 for 的热点函数」永远判不出循环，
+        // 于是首调不编译、永远走解释器。
+        if (d.op == OP_FOR_ITER) return true;
         if (d.op == OP_JUMP || d.op == OP_JUMP_IF_FALSE || d.op == OP_JUMP_IF_TRUE) {
             // 目标偏移 <= 当前偏移 → 向后跳（循环）
             int64_t target = (int64_t)ip + (int64_t)d.length + (int64_t)d.i32a;

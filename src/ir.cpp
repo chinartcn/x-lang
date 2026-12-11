@@ -286,26 +286,83 @@ DecodedInsn decodeInsn(const uint8_t* code, size_t size, size_t ip) {
 }
 
 // ---------------------------------------------------------------- IRProgram
-uint32_t IRProgram::addConst(const IRConst& c) {
+void IRProgram::rebuildConstIndex() const {
+    constInt.clear(); constFloat.clear(); constStr.clear();
+    constBool[0] = constBool[1] = -1;
+    constNone = -1;
     for (size_t i = 0; i < consts.size(); i++) {
         const auto& e = consts[i];
-        if (e.type != c.type) continue;
-        switch (c.type) {
-            case KC_NONE: return (uint32_t)i;
-            case KC_BOOL: if (e.b == c.b) return (uint32_t)i; break;
-            case KC_INT: if (e.i == c.i) return (uint32_t)i; break;
-            case KC_FLOAT: if (memcmp(&e.d, &c.d, 8) == 0) return (uint32_t)i; break;
-            case KC_STR: if (e.s == c.s) return (uint32_t)i; break;
+        uint32_t idx = (uint32_t)i;
+        switch (e.type) {
+            case KC_NONE: if (constNone < 0) constNone = (int32_t)idx; break;
+            case KC_BOOL: {
+                int k = e.b ? 1 : 0;
+                if (constBool[k] < 0) constBool[k] = (int32_t)idx;
+                break;
+            }
+            // emplace 只保留第一次出现的位置 —— 与原来的线性扫描「返回首个匹配」一致
+            case KC_INT: constInt.emplace(e.i, idx); break;
+            case KC_FLOAT: { uint64_t bits; memcpy(&bits, &e.d, 8); constFloat.emplace(bits, idx); break; }
+            case KC_STR: constStr.emplace(e.s, idx); break;
+        }
+    }
+    idxConstCount = consts.size();
+}
+
+uint32_t IRProgram::addConst(const IRConst& c) {
+    if (idxConstCount != consts.size()) rebuildConstIndex();
+    switch (c.type) {
+        case KC_NONE: if (constNone >= 0) return (uint32_t)constNone; break;
+        case KC_BOOL: {
+            int k = c.b ? 1 : 0;
+            if (constBool[k] >= 0) return (uint32_t)constBool[k];
+            break;
+        }
+        case KC_INT: {
+            auto it = constInt.find(c.i);
+            if (it != constInt.end()) return it->second;
+            break;
+        }
+        case KC_FLOAT: {
+            uint64_t bits; memcpy(&bits, &c.d, 8);
+            auto it = constFloat.find(bits);
+            if (it != constFloat.end()) return it->second;
+            break;
+        }
+        case KC_STR: {
+            auto it = constStr.find(c.s);
+            if (it != constStr.end()) return it->second;
+            break;
         }
     }
     consts.push_back(c);
-    return (uint32_t)(consts.size() - 1);
+    uint32_t idx = (uint32_t)(consts.size() - 1);
+    // 增量登记，避免下次又整表重建
+    switch (c.type) {
+        case KC_NONE: constNone = (int32_t)idx; break;
+        case KC_BOOL: constBool[c.b ? 1 : 0] = (int32_t)idx; break;
+        case KC_INT: constInt.emplace(c.i, idx); break;
+        case KC_FLOAT: { uint64_t bits; memcpy(&bits, &c.d, 8); constFloat.emplace(bits, idx); break; }
+        case KC_STR: constStr.emplace(c.s, idx); break;
+    }
+    idxConstCount = consts.size();
+    return idx;
 }
 uint32_t IRProgram::addName(const std::string& n) {
-    for (size_t i = 0; i < names.size(); i++)
-        if (names[i] == n) return (uint32_t)i;
+    if (idxNameCount != names.size()) {
+        nameIndex.clear();
+        for (size_t i = 0; i < names.size(); i++)
+            nameIndex.emplace(names[i], (uint32_t)i);   // 保留首次出现
+        idxNameCount = names.size();
+    }
+    auto it = nameIndex.find(n);
+    if (it != nameIndex.end()) return it->second;
     names.push_back(n);
+    // nameIds 必须与 names 严格平行：属性访问的热路径靠它把名字索引
+    // 直接换成 uid，少一次字符串哈希。
     nameIds.push_back(internUid(n));
+    nameIndex.emplace(n, (uint32_t)(names.size() - 1));
+    idxNameCount = names.size();
     return (uint32_t)(names.size() - 1);
 }
 

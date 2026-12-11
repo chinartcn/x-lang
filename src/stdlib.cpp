@@ -603,7 +603,7 @@ static RandomObj* defaultRng() {
 static RandomObj* selfRng(VM& vm, CallArgs& a, const char* who) {
     if (!a.pos.empty() && a.pos[0].isObj() && a.pos[0].u.obj->type == ObjType::Instance) {
         auto* inst = a.pos[0].as<InstanceObj>();
-        Value* rv = inst->attr(internUid("_rng"));
+        Value* rv = inst->attr(LAX_UID("_rng"));
         if (rv && rv->isObj() && rv->u.obj->type == ObjType::Random)
             return rv->as<RandomObj>();
     }
@@ -787,10 +787,10 @@ static ModuleObj* modRandom(VM& vm) {
                 if (k == "seed") { seedArg = v; hasSeed = true; break; }
         }
         uint64_t key = hasSeed ? seedKey(seedArg) : entropySeed();
-        inst->setAttr(internUid("_rng"), Value(new RandomObj(key)));
+        inst->setAttr(LAX_UID("_rng"), Value(new RandomObj(key)));
         return Value();
     };
-    cls->methods[internUid("__init__")] = Value(initFn);
+    cls->methods[LAX_UID("__init__")] = Value(initFn);
     bindRandomOps(vm, m, cls);
     setMod(m, "Random", Value(cls));
     return m;
@@ -1189,14 +1189,14 @@ static ModuleObj* modPathlib(VM& vm) {
             size_t slash = p.find_last_of('/');
             std::string base = slash == std::string::npos ? p : p.substr(slash + 1);
             size_t dot = base.find_last_of('.');
-            inst->setAttr(internUid("name"), Value(new StrObj(base)));
-            inst->setAttr(internUid("stem"), Value(new StrObj(
+            inst->setAttr(LAX_UID("name"), Value(new StrObj(base)));
+            inst->setAttr(LAX_UID("stem"), Value(new StrObj(
                 (dot == std::string::npos || dot == 0) ? base : base.substr(0, dot))));
-            inst->setAttr(internUid("suffix"), Value(new StrObj(
+            inst->setAttr(LAX_UID("suffix"), Value(new StrObj(
                 (dot == std::string::npos || dot == 0) ? "" : base.substr(dot))));
             size_t pos = p.find_last_of('/');
             std::string parent = pos == std::string::npos ? "." : pos == 0 ? "/" : p.substr(0, pos);
-            inst->setAttr(internUid("parent"), Value(new StrObj(parent)));
+            inst->setAttr(LAX_UID("parent"), Value(new StrObj(parent)));
         }
         {
             std::vector<Value> out; std::string p = *state, cur;
@@ -1204,7 +1204,7 @@ static ModuleObj* modPathlib(VM& vm) {
                 if (i == p.size() || p[i] == '/') { if (!cur.empty()) out.push_back(Value(new StrObj(cur))); cur.clear(); }
                 else cur += p[i];
             }
-            inst->setAttr(internUid("parts"), listOf(std::move(out)));
+            inst->setAttr(LAX_UID("parts"), listOf(std::move(out)));
         }
         add("joinpath", [state](VM&, CallArgs& a) -> Value {
             std::string p = *state;
@@ -1737,12 +1737,12 @@ static ModuleObj* modDatetime(VM& vm) {
             auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->setAttr(internUid(n), Value(fn)); };
         // 字段作为属性（Python datetime 风格：dt.year 而非 dt.year()）
         struct tm* tm = localtime(&*tsp);
-        inst->setAttr(internUid("year"), Value((int64_t)(tm->tm_year + 1900)));
-        inst->setAttr(internUid("month"), Value((int64_t)(tm->tm_mon + 1)));
-        inst->setAttr(internUid("day"), Value((int64_t)tm->tm_mday));
-        inst->setAttr(internUid("hour"), Value((int64_t)tm->tm_hour));
-        inst->setAttr(internUid("minute"), Value((int64_t)tm->tm_min));
-        inst->setAttr(internUid("second"), Value((int64_t)tm->tm_sec));
+        inst->setAttr(LAX_UID("year"), Value((int64_t)(tm->tm_year + 1900)));
+        inst->setAttr(LAX_UID("month"), Value((int64_t)(tm->tm_mon + 1)));
+        inst->setAttr(LAX_UID("day"), Value((int64_t)tm->tm_mday));
+        inst->setAttr(LAX_UID("hour"), Value((int64_t)tm->tm_hour));
+        inst->setAttr(LAX_UID("minute"), Value((int64_t)tm->tm_min));
+        inst->setAttr(LAX_UID("second"), Value((int64_t)tm->tm_sec));
         add("timestamp", [tsp](VM&, CallArgs&) -> Value { return Value((double)*tsp); });
         add("strftime", [tsp](VM&, CallArgs& a) -> Value {
             std::string fmt = strValue(arg(a, 0, "format"));
@@ -1766,8 +1766,8 @@ static ModuleObj* modDatetime(VM& vm) {
         auto add = [&](const char* n, NativeFunction f) {
             auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->setAttr(internUid(n), Value(fn)); };
         add("total_seconds", [secs](VM&, CallArgs&) -> Value { return Value(*secs); });
-        inst->setAttr(internUid("days"), Value((int64_t)(*secs / 86400)));
-        inst->setAttr(internUid("seconds"), Value((int64_t)laxFmod(*secs, 86400)));
+        inst->setAttr(LAX_UID("days"), Value((int64_t)(*secs / 86400)));
+        inst->setAttr(LAX_UID("seconds"), Value((int64_t)laxFmod(*secs, 86400)));
         return Value(inst);
     });
     return m;
@@ -1799,20 +1799,27 @@ static ModuleObj* modShutil(VM& vm) {
         return Value(new StrObj(dst)); (void)ok; });
     vm.registerBuiltinInModule(m, "rmtree", [](VM&, CallArgs& a) -> Value {
         std::string path = strValue(arg(a, 0, "path"));
-        DIR* d = opendir(path.c_str());
-        if (d) {
+        // 递归删除。原实现只对子目录调一次 rmdir —— 非空目录删不掉，
+        // 随后父目录的 rmdir 也失败，却只返回 false，文件原封不动留着。
+        std::function<bool(const std::string&)> rmAll = [&](const std::string& p) -> bool {
+            struct stat st;
+            if (lstat(p.c_str(), &st) != 0) return false;
+            if (!S_ISDIR(st.st_mode)) return unlink(p.c_str()) == 0;
+            DIR* d = opendir(p.c_str());
+            if (!d) return false;
+            bool ok = true;
             while (struct dirent* e = readdir(d)) {
                 std::string n = e->d_name;
                 if (n == "." || n == "..") continue;
-                std::string full = path + "/" + n;
-                struct stat st;
-                if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
-                    rmdir(full.c_str());
-                else remove(full.c_str());
+                if (!rmAll(p + "/" + n)) ok = false;
             }
             closedir(d);
-        }
-        return Value(rmdir(path.c_str()) == 0); });
+            if (!ok) return false;
+            return rmdir(p.c_str()) == 0;
+        };
+        if (!rmAll(path))
+            throw RuntimeError(strfmt("OSError: 无法删除目录 ", path));
+        return Value(); });
     vm.registerBuiltinInModule(m, "disk_usage", [](VM&, CallArgs& a) -> Value {
         struct statvfs fs;
         std::string p = a.pos.empty() ? "." : strValue(a.pos[0]);

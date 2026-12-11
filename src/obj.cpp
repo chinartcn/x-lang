@@ -219,30 +219,35 @@ bool equalValue(const Value& a, const Value& b) {
     return false;
 }
 
+// 整数 hash（finalizer 风格的位混合）
+static inline uint64_t hashInt64(int64_t iv) {
+    uint64_t u = (uint64_t)iv;
+    u ^= u >> 33; u *= 0xff51afd7ed558ccdULL;
+    u ^= u >> 33; u *= 0xc4ceb9fe1a85ec53ULL;
+    u ^= u >> 33;
+    return u;
+}
+
 uint64_t hashValue(const Value& v) {
     switch (v.tag) {
         case TAG_NONE: return 0x9e3779b97f4a7c15ULL;
         case TAG_BOOL: return v.u.b ? 1231 : 1237;
-        case TAG_INT: {
-            uint64_t u = (uint64_t)v.u.i;
-            // 与 float 统一：小整数按 double 语义（1 == 1.0 同 hash）
-            double d = (double)v.u.i;
-            if ((int64_t)d == v.u.i && fabs(d) < (double)(1LL << 53)) {
-                uint64_t fu;
-                memcpy(&fu, &d, 8);
-                return fu * 0x9e3779b97f4a7c15ULL;
-            }
-            u ^= u >> 33; u *= 0xff51afd7ed558ccdULL;
-            u ^= u >> 33; u *= 0xc4ceb9fe1a85ec53ULL;
-            u ^= u >> 33;
-            return u;
-        }
+        case TAG_INT:
+            return hashInt64(v.u.i);
         case TAG_FLOAT: {
             double d = v.u.d;
             if (d == 0) d = 0;   // -0.0 == 0.0
+            // 整数值的 float 必须与同值 int 落在同一个桶。
+            // 曾经只有 |x| < 2^53 走 float 路径，2**53 == 2.0**53 为真但
+            // hash 不同 → dict/set 查不到。这里反过来：无损整数按整数算。
+            if (d >= -9223372036854775808.0 && d < 9223372036854775808.0 &&
+                d == std::floor(d))
+                return hashInt64((int64_t)d);
             uint64_t fu;
             memcpy(&fu, &d, 8);
-            return fu * 0x9e3779b97f4a7c15ULL;
+            fu ^= fu >> 33; fu *= 0xff51afd7ed558ccdULL;
+            fu ^= fu >> 33;
+            return fu;
         }
         case TAG_OBJ: {
             Obj* o = v.u.obj;
@@ -543,11 +548,11 @@ std::string strValue(const Value& v) {
             if (o->type == ObjType::Instance) {
                 auto* inst = v.as<InstanceObj>();
                 if (inst->cls && inst->cls->isException) {
-                    if (Value* mv = inst->attr(internUid("message")))
+                    if (Value* mv = inst->attr(LAX_UID("message")))
                         return strValue(*mv);
                 }
                 if (inst->cls) {
-                    auto it = inst->cls->methods.find(internUid("__str__"));
+                    auto it = inst->cls->methods.find(LAX_UID("__str__"));
                     if (it != inst->cls->methods.end()) {
                         // 需要 VM 调用——通过全局回退：简单实现 __str__ 不回调（避免依赖）
                     }
@@ -683,6 +688,10 @@ Value makeRegexMatch(PatternObj* p, const std::string& subj, int mode) {
 
 // ---------------------------------------------------------------- 比较（排序用）
 static int compareValues(const Value& a, const Value& b) {
+    // 两边都是整数时走整数比较：先转 double 再比，2**53 以上会把相邻的
+    // 两个整数压成同一个值，排序结果出现「相等」的假象。
+    if (a.tag == TAG_INT && b.tag == TAG_INT)
+        return a.u.i < b.u.i ? -1 : (a.u.i > b.u.i ? 1 : 0);
     if (a.isNum() && b.isNum()) {
         double x = a.isInt() ? (double)a.u.i : a.u.d;
         double y = b.isInt() ? (double)b.u.i : b.u.d;
@@ -695,9 +704,11 @@ static int compareValues(const Value& a, const Value& b) {
     }
     if (a.tag == TAG_BOOL && b.tag == TAG_BOOL)
         return a.u.b == b.u.b ? 0 : (a.u.b ? 1 : -1);
-    // fallback：按类型名+repr 排序
-    std::string sa = reprValue(a), sb = reprValue(b);
-    return sa < sb ? -1 : (sa > sb ? 1 : 0);
+    // 不可比较的类型必须报错。
+    // 原来 fallback 按 repr 字符串排，于是 sorted([3,"a",2]) 静默返回
+    // ["a", 2, 3] —— 一个看起来成功、实际毫无意义的顺序。
+    throw RuntimeError(strfmt("TypeError: 无法比较 '", typeNameOf(a),
+                              "' 与 '", typeNameOf(b), "'"));
 }
 
 // ---------------------------------------------------------------- 下标
@@ -871,11 +882,11 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
         Value getter;
         bool hasGetter = false;
         if (inst->cls) {
-            auto it = inst->cls->methods.find(internUid("__getitem__"));
+            auto it = inst->cls->methods.find(LAX_UID("__getitem__"));
             if (it != inst->cls->methods.end()) { getter = it->second; hasGetter = true; }
         }
         if (!hasGetter) {
-            if (Value* fv = inst->attr(internUid("__getitem__"))) { getter = *fv; hasGetter = true; }
+            if (Value* fv = inst->attr(LAX_UID("__getitem__"))) { getter = *fv; hasGetter = true; }
 
         }
         if (hasGetter) {
@@ -1019,7 +1030,7 @@ void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v) 
     if (container.isObj() && container.u.obj->type == ObjType::Instance) {
         auto* inst = container.as<InstanceObj>();
         if (inst->cls) {
-            auto it = inst->cls->methods.find(internUid("__setitem__"));
+            auto it = inst->cls->methods.find(LAX_UID("__setitem__"));
             if (it != inst->cls->methods.end()) {
                 CallArgs a;
                 a.pos.push_back(idx);
@@ -1080,7 +1091,7 @@ void delIndex(VM& vm, const Value& container, const Value& idx) {
     if (container.isObj() && container.u.obj->type == ObjType::Instance) {
         auto* inst = container.as<InstanceObj>();
         if (inst->cls) {
-            auto it = inst->cls->methods.find(internUid("__delitem__"));
+            auto it = inst->cls->methods.find(LAX_UID("__delitem__"));
             if (it != inst->cls->methods.end()) {
                 CallArgs a;
                 a.pos.push_back(idx);
@@ -1106,6 +1117,22 @@ bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm);
 static Value selfStr(VM& vm, Value self, CallArgs& args) {
     (void)vm; (void)args;
     return self;
+}
+
+// 把 find/rfind/index 的 start/end 归一化成 [b, e)：
+// 负数从尾部算，越界夹紧。原来这三个方法完全忽略 start/end，
+// "abcabc".find("c", 2) 与 "abcabc".find("c") 结果一样。
+static void sliceRange(CallArgs& a, int64_t len, int64_t& b, int64_t& e) {
+    Value bv = a.get("start", 1, Value());
+    Value ev = a.get("end", 2, Value());
+    b = bv.isInt() ? bv.u.i : 0;
+    e = ev.isInt() ? ev.u.i : len;
+    if (b < 0) b += len;
+    if (e < 0) e += len;
+    if (b < 0) b = 0;
+    if (e < 0) e = 0;
+    if (b > len) b = len;
+    if (e > len) e = len;
 }
 
 const std::unordered_map<std::string, NativeMethod>& strMethods() {
@@ -1135,21 +1162,28 @@ const std::unordered_map<std::string, NativeMethod>& strMethods() {
             if (!r.empty()) r[0] = toupper((unsigned char)r[0]);
             return Value(makeStr(r));
         }},
-        {"strip", [](VM&, Value s, CallArgs&) -> Value {
+        {"strip", [](VM&, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
-            size_t b = str.find_first_not_of(" \t\n\r\f\v");
+            // chars 为 None 按空白；显式给出时按「字符集合」剥离（Python 语义）
+            Value cv = a.get("chars", 0, Value());
+            std::string set = cv.isNone() ? std::string(" \t\n\r\f\v") : strValue(cv);
+            size_t b = str.find_first_not_of(set);
             if (b == std::string::npos) return Value(makeStr(""));
-            size_t e = str.find_last_not_of(" \t\n\r\f\v");
+            size_t e = str.find_last_not_of(set);
             return Value(makeStr(str.substr(b, e - b + 1)));
         }},
-        {"lstrip", [](VM&, Value s, CallArgs&) -> Value {
+        {"lstrip", [](VM&, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
-            size_t b = str.find_first_not_of(" \t\n\r\f\v");
+            Value cv = a.get("chars", 0, Value());
+            std::string set = cv.isNone() ? std::string(" \t\n\r\f\v") : strValue(cv);
+            size_t b = str.find_first_not_of(set);
             return Value(makeStr(b == std::string::npos ? "" : str.substr(b)));
         }},
-        {"rstrip", [](VM&, Value s, CallArgs&) -> Value {
+        {"rstrip", [](VM&, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
-            size_t e = str.find_last_not_of(" \t\n\r\f\v");
+            Value cv = a.get("chars", 0, Value());
+            std::string set = cv.isNone() ? std::string(" \t\n\r\f\v") : strValue(cv);
+            size_t e = str.find_last_not_of(set);
             return Value(makeStr(e == std::string::npos ? "" : str.substr(0, e + 1)));
         }},
         {"split", [](VM& vm, Value s, CallArgs& a) -> Value {
@@ -1201,22 +1235,52 @@ const std::unordered_map<std::string, NativeMethod>& strMethods() {
             }
             return Value(result);
         }},
-        {"rsplit", [](VM&, Value s, CallArgs& a) -> Value {
-            // 简化：等同 split
+        {"rsplit", [](VM& vm, Value s, CallArgs& a) -> Value {
+            // 从右往左切，最多 maxsplit 次（<0 不限）。
+            // 原来是「简化：等同 split」，既忽略 maxsplit 又从左边切，
+            // 于是 "a,b,c".rsplit(",", 1) 得到 ["a","b","c"]。
             auto& str = s.as<StrObj>()->s;
             Value sepV = a.get("sep", 0, Value());
-            std::string sep = sepV.isNone() ? std::string(" ") : strValue(sepV);
+            Value maxV = a.get("maxsplit", 1, Value());
+            int64_t maxsplit = maxV.isInt() ? maxV.u.i : -1;
             auto* result = new ListObj();
-            size_t pos = 0;
-            while (true) {
-                size_t npos = str.find(sep, pos);
-                if (npos == std::string::npos) {
-                    result->items.push_back(Value(makeStr(str.substr(pos))));
-                    break;
+            std::vector<std::string> parts;
+            if (sepV.isNone()) {
+                // 空白模式：从右数 maxsplit 段，左侧剩余整体作为一段
+                size_t i = str.size();
+                int64_t cnt = 0;
+                while (i > 0 && (maxsplit < 0 || cnt < maxsplit)) {
+                    while (i > 0 && isspace((unsigned char)str[i - 1])) i--;
+                    if (i == 0) break;
+                    size_t j = i;
+                    while (j > 0 && !isspace((unsigned char)str[j - 1])) j--;
+                    parts.push_back(str.substr(j, i - j));
+                    i = j;
+                    cnt++;
                 }
-                result->items.push_back(Value(makeStr(str.substr(pos, npos - pos))));
-                pos = npos + sep.size();
+                if (i > 0) {
+                    size_t e = i;
+                    while (e > 0 && isspace((unsigned char)str[e - 1])) e--;
+                    if (e > 0) parts.push_back(str.substr(0, e));
+                }
+            } else {
+                std::string sep = strValue(sepV);
+                if (sep.empty()) vm.runtimeError("ValueError: 空分隔符");
+                size_t end = str.size();
+                int64_t cnt = 0;
+                while (maxsplit < 0 || cnt < maxsplit) {
+                    if (end < sep.size()) break;
+                    size_t p = str.rfind(sep, end - 1);
+                    if (p == std::string::npos) break;
+                    if (p + sep.size() > end) break;
+                    parts.push_back(str.substr(p + sep.size(), end - p - sep.size()));
+                    end = p;
+                    cnt++;
+                }
+                parts.push_back(str.substr(0, end));
             }
+            for (auto it = parts.rbegin(); it != parts.rend(); ++it)
+                result->items.push_back(Value(makeStr(*it)));
             return Value(result);
         }},
         {"splitlines", [](VM&, Value s, CallArgs&) -> Value {
@@ -1273,20 +1337,34 @@ const std::unordered_map<std::string, NativeMethod>& strMethods() {
         {"find", [](VM&, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
             std::string sub = strValue(a.get("sub", 0, Value()));
-            size_t p = str.find(sub);
-            return Value(p == std::string::npos ? (int64_t)-1 : (int64_t)p);
+            int64_t b, e;
+            sliceRange(a, (int64_t)str.size(), b, e);
+            if (b > e) return Value((int64_t)-1);
+            size_t p = str.find(sub, (size_t)b);
+            if (p == std::string::npos) return Value((int64_t)-1);
+            if ((int64_t)p + (int64_t)sub.size() > e) return Value((int64_t)-1);
+            return Value((int64_t)p);
         }},
         {"rfind", [](VM&, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
             std::string sub = strValue(a.get("sub", 0, Value()));
-            size_t p = str.rfind(sub);
-            return Value(p == std::string::npos ? (int64_t)-1 : (int64_t)p);
+            int64_t b, e;
+            sliceRange(a, (int64_t)str.size(), b, e);
+            if (b > e) return Value((int64_t)-1);
+            // 搜索窗口必须以 end-1 为起点，否则会命中窗口之外的下标
+            size_t p = str.rfind(sub, e == 0 ? 0 : (size_t)(e - 1));
+            if (p == std::string::npos || (int64_t)p < b) return Value((int64_t)-1);
+            if ((int64_t)p + (int64_t)sub.size() > e) return Value((int64_t)-1);
+            return Value((int64_t)p);
         }},
         {"index", [](VM& vm, Value s, CallArgs& a) -> Value {
             auto& str = s.as<StrObj>()->s;
             std::string sub = strValue(a.get("sub", 0, Value()));
-            size_t p = str.find(sub);
-            if (p == std::string::npos) vm.runtimeError("substring not found");
+            int64_t b, e;
+            sliceRange(a, (int64_t)str.size(), b, e);
+            size_t p = b > e ? std::string::npos : str.find(sub, (size_t)b);
+            if (p == std::string::npos || (int64_t)p + (int64_t)sub.size() > e)
+                vm.runtimeError("ValueError: substring not found");
             return Value((int64_t)p);
         }},
         {"count", [](VM&, Value s, CallArgs& a) -> Value {
@@ -2772,6 +2850,29 @@ Value builtinTypeClass(ObjType t) {
 }
 
 // ---------------------------------------------------------------- 属性查找
+// 沿继承链查方法。
+// 原来用 std::function 递归：每次方法调用都要构造一个 std::function
+// （≥32 字节的堆分配 + 间接调用），而方法查找是最高频的路径之一。
+// 换成普通递归后这些分配全部消失。
+static bool findMethodIn(ClassObj* c, uint32_t uid, Value& out,
+                         const Value* selfForBind) {
+    auto it = c->methods.find(uid);
+    if (it != c->methods.end()) {
+        if (selfForBind) {
+            auto* bm = new BoundMethodObj();
+            bm->self = *selfForBind;
+            bm->func = it->second;
+            out = Value(bm);
+        } else {
+            out = it->second;
+        }
+        return true;
+    }
+    for (auto* b : c->bases)
+        if (findMethodIn(b, uid, out, selfForBind)) return true;
+    return false;
+}
+
 bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out) {
     (void)vm;
     if (!obj.isObj()) return false;
@@ -2779,32 +2880,10 @@ bool lookupMethod(VM& vm, const Value& obj, const std::string& name, Value& out)
     Obj* o = obj.u.obj;
     if (o->type == ObjType::Instance) {
         auto* inst = static_cast<InstanceObj*>(o);
-        std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-            auto it = c->methods.find(uid);
-            if (it != c->methods.end()) {
-                auto* bm = new BoundMethodObj();
-                bm->self = obj;
-                bm->func = it->second;
-                out = Value(bm);
-                return true;
-            }
-            for (auto* b : c->bases)
-                if (find(b)) return true;
-            return false;
-        };
-        return inst->cls ? find(inst->cls) : false;
+        return inst->cls ? findMethodIn(inst->cls, uid, out, &obj) : false;
     }
-    if (o->type == ObjType::Class) {
-        auto* cls = static_cast<ClassObj*>(o);
-        std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-            auto it = c->methods.find(uid);
-            if (it != c->methods.end()) { out = it->second; return true; }
-            for (auto* b : c->bases)
-                if (find(b)) return true;
-            return false;
-        };
-        return find(cls);
-    }
+    if (o->type == ObjType::Class)
+        return findMethodIn(static_cast<ClassObj*>(o), uid, out, nullptr);
     return loadAttr(vm, obj, name, out);
 }
 
@@ -2853,8 +2932,8 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     // 下面所有"是不是 __class__ / __dict__"的判断都用整数比较 ——
     // 它们是每次属性访问都要过的第一道关，字符串比较会白白吃掉几个百分点。
     if (uid == 0xFFFFFFFFu) uid = internUid(name);
-    static const uint32_t kUidClass = internUid("__class__");
-    static const uint32_t kUidDict = internUid("__dict__");
+    static const uint32_t kUidClass = LAX_UID("__class__");
+    static const uint32_t kUidDict = LAX_UID("__dict__");
     if (!obj.isObj()) {
         if (uid == kUidClass) {
             if (obj.isInt()) { out = builtinTypeClass(ObjType::Int); return true; }
@@ -2987,7 +3066,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
                         if (self.u.obj->type == ObjType::ExceptionObj)
                             self.as<ExceptionObj>()->message = strValue(msg);
                         else if (self.u.obj->type == ObjType::Instance)
-                            self.as<InstanceObj>()->setAttr(internUid("message"), Value(makeStr(strValue(msg))));
+                            self.as<InstanceObj>()->setAttr(LAX_UID("message"), Value(makeStr(strValue(msg))));
                     }
                     return Value();
                 };
@@ -3251,7 +3330,7 @@ static bool unboxValue(const Value& v, Value& out) {
         if (inst->cls && inst->cls->isBuiltin &&
             (inst->cls->name == "Integer" || inst->cls->name == "Double" ||
              inst->cls->name == "Boolean" || inst->cls->name == "String")) {
-            if (Value* fv = inst->attr(internUid("value"))) { out = *fv; return true; }
+            if (Value* fv = inst->attr(LAX_UID("value"))) { out = *fv; return true; }
 
         }
     }
@@ -3504,7 +3583,12 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
                     }
                     if (!overflow) { out = Value(r); return true; }
                 }
-                out = Value(pow(x, y)); return true;
+                // 负数底数 + 非整数指数在实数域无定义，C 的 pow 会静默返回
+                // NaN。Python 在这里返回复数；本语言没有复数类型，明确报错
+                // 好过让 NaN 一路传播到结果里。
+                if (x < 0 && y != std::floor(y))
+                    vm.runtimeError("ValueError: 负数的非整数次幂为复数，当前不支持复数类型");
+                out = Value(std::pow(x, y)); return true;
             case OP_BINARY_LSHIFT:
                 if (!bothInt) vm.runtimeError("TypeError: 位移运算需要整数");
                 if (b.u.i < 0 || b.u.i >= 63) vm.runtimeError("ValueError: 无效的位移量");
@@ -3695,11 +3779,13 @@ Value makeIterator(VM& vm, const Value& v) {
             case ObjType::Dict: {
                 auto* it = new IteratorObj(IteratorObj::DictIt);
                 it->src = v;
+                it->snapSize = v.as<DictObj>()->entries.size();
                 return Value(it);
             }
             case ObjType::Set: {
                 auto* it = new IteratorObj(IteratorObj::SetIt);
                 it->src = v;
+                it->snapSize = v.as<SetObj>()->items.size();
                 return Value(it);
             }
             case ObjType::Range: {
@@ -3723,7 +3809,7 @@ Value makeIterator(VM& vm, const Value& v) {
                 Value fn;
                 if (inst->cls) {
                     std::function<Value(ClassObj*)> find = [&](ClassObj* c) -> Value {
-                        auto it2 = c->methods.find(internUid("__iter__"));
+                        auto it2 = c->methods.find(LAX_UID("__iter__"));
                         if (it2 != c->methods.end()) {
                             BoundMethodObj* bm = new BoundMethodObj();
                             bm->self = v;
@@ -3739,7 +3825,7 @@ Value makeIterator(VM& vm, const Value& v) {
                     fn = find(inst->cls);
                 }
                 if (fn.isNone()) {
-                    if (Value* fv = inst->attr(internUid("__iter__"))) fn = *fv;
+                    if (Value* fv = inst->attr(LAX_UID("__iter__"))) fn = *fv;
 
                 }
                 if (!fn.isNone()) {
@@ -3829,7 +3915,10 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
             return true;
         }
         case IteratorObj::DictIt: {
-            auto& es = it->src.as<DictObj>()->entries;
+            auto* d = it->src.as<DictObj>();
+            auto& es = d->entries;
+            if (es.size() != it->snapSize)
+                throw RuntimeError("RuntimeError: 迭代期间字典大小发生变化");
             if (it->index >= es.size()) return false;
             out = es[it->index++].first;
             hasValue = true;
@@ -3837,6 +3926,8 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
         }
         case IteratorObj::SetIt: {
             auto& items = it->src.as<SetObj>()->items;
+            if (items.size() != it->snapSize)
+                throw RuntimeError("RuntimeError: 迭代期间集合大小发生变化");
             if (it->index >= items.size()) return false;
             out = items[it->index++];
             hasValue = true;
@@ -3931,7 +4022,7 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
             auto* inst = it->src.as<InstanceObj>();
             if (inst && inst->cls) {
                 std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto nit = c->methods.find(internUid("__next__"));
+                    auto nit = c->methods.find(LAX_UID("__next__"));
                     if (nit != c->methods.end()) {
                         BoundMethodObj* bm = new BoundMethodObj();
                         bm->self = it->src;
@@ -3983,14 +4074,14 @@ void ChanObj::send(VM& vm, const Value& v) {
     std::unique_lock<std::mutex> lock(mu);
     if (closed) throw RuntimeError("send on closed channel");
     if (capacity == 0) {
-        // 无缓冲：等待接收者（简化：放入容量1的等待槽——用条件变量等待 buf 空位）
-        // 简化实现：无缓冲通道视为容量1的 rendezvous
-        cv.wait(lock, [&] { return buf.size() < 1 || closed; });
+        // 无缓冲通道：真正的 rendezvous。
+        // 1) 等到有接收者就位；2) 交付；3) 等它取走才返回。
+        // 原实现把容量当 1，send 不等接收者就返回，生产者可以无限超前。
+        cv.wait(lock, [&] { return waitingRecv > 0 || closed; });
         if (closed) throw RuntimeError("send on closed channel");
         buf.push_back(v);
-        lock.unlock();
-        cv.notify_all();
-        // 等待被取走（rendezvous 语义简化：不等待取走，直接返回）
+        cv.notify_all();                                  // 唤醒接收者取走
+        cv.wait(lock, [&] { return buf.empty() || closed; });
         return;
     }
     cv.wait(lock, [&] { return buf.size() < capacity || closed; });
@@ -4002,6 +4093,18 @@ void ChanObj::send(VM& vm, const Value& v) {
 
 bool ChanObj::recv(VM& vm, Value& out) {
     std::unique_lock<std::mutex> lock(mu);
+    if (capacity == 0) {
+        // 先登记「我在等」，再唤醒发送者交付
+        waitingRecv++;
+        cv.notify_all();
+        cv.wait(lock, [&] { return !buf.empty() || closed; });
+        waitingRecv--;
+        if (buf.empty()) return false;   // closed 且空
+        out = buf.front();
+        buf.pop_front();
+        cv.notify_all();                 // 通知 send 可以返回
+        return true;
+    }
     cv.wait(lock, [&] { return !buf.empty() || closed; });
     if (buf.empty()) return false;   // closed 且空
     out = buf.front();
@@ -4014,8 +4117,14 @@ bool ChanObj::recv(VM& vm, Value& out) {
 bool ChanObj::trySend(const Value& v) {
     std::lock_guard<std::mutex> lock(mu);
     if (closed) return false;
-    size_t cap = capacity == 0 ? 1 : capacity;
-    if (buf.size() >= cap) return false;
+    if (capacity == 0) {
+        // 无缓冲：没有接收者在等就发不出去（select 会继续重试）
+        if (waitingRecv == 0) return false;
+        buf.push_back(v);
+        cv.notify_all();
+        return true;
+    }
+    if (buf.size() >= capacity) return false;
     buf.push_back(v);
     cv.notify_all();
     return true;
@@ -4189,7 +4298,7 @@ static bool typeCheckOne(VM& vm, const std::string& desc0In, const Value& v) {
         if (v.isObj() && v.u.obj->type == ObjType::Instance) {
             auto* bi = v.as<InstanceObj>();
             if (bi->cls && bi->cls->isBuiltin && bi->cls->name == desc) {
-                if (Value* fv = bi->attr(internUid("value")))
+                if (Value* fv = bi->attr(LAX_UID("value")))
                     return typeCheckOne(vm, desc, *fv);
             }
         }
@@ -4287,15 +4396,31 @@ const std::unordered_map<std::string, NativeMethod>& chanMethods() {
 const std::unordered_map<std::string, NativeMethod>& lockMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
         {"acquire", [](VM&, Value self, CallArgs&) -> Value {
-            self.as<LockObj>()->mu.lock();
+            auto* l = self.as<LockObj>();
+            l->mu.lock();
+            std::lock_guard<std::mutex> lk(l->meta);
+            l->owner = std::this_thread::get_id();
+            l->depth++;
             return Value();
         }},
-        {"release", [](VM&, Value self, CallArgs&) -> Value {
-            self.as<LockObj>()->mu.unlock();
+        {"release", [](VM& vm, Value self, CallArgs&) -> Value {
+            auto* l = self.as<LockObj>();
+            {
+                std::lock_guard<std::mutex> lk(l->meta);
+                if (l->depth <= 0 || l->owner != std::this_thread::get_id())
+                    vm.runtimeError("RuntimeError: release 一个当前线程未持有的锁");
+                l->depth--;
+            }
+            l->mu.unlock();
             return Value();
         }},
         {"try_acquire", [](VM&, Value self, CallArgs&) -> Value {
-            return Value(self.as<LockObj>()->mu.try_lock());
+            auto* l = self.as<LockObj>();
+            if (!l->mu.try_lock()) return Value(false);
+            std::lock_guard<std::mutex> lk(l->meta);
+            l->owner = std::this_thread::get_id();
+            l->depth++;
+            return Value(true);
         }},
     };
     return m;
@@ -4443,7 +4568,7 @@ std::string exceptionToString(const Value& exc) {
     if (o->type == ObjType::Instance) {
         auto* inst = exc.as<InstanceObj>();
         std::string tn = inst->cls ? inst->cls->name : "Exception";
-        Value* mv = inst->attr(internUid("message"));
+        Value* mv = inst->attr(LAX_UID("message"));
         std::string m = mv ? strValue(*mv) : "";
         return m.empty() ? tn : tn + ": " + m;
     }

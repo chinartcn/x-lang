@@ -14,6 +14,13 @@ struct Frame;
 // 程序加载时一次性翻译成 id，于是属性访问的热路径不必每次重算
 // 字符串哈希、也不比较字符串（采样里这块占 10% 以上）。
 uint32_t internUid(const std::string& s);
+
+// 固定名字的 uid 只在首次取一次。
+// internUid 内部要抢全局互斥锁，而 "__getitem__" / "__setitem__" /
+// "__getattr__" 这类名字在每次下标访问、每次属性查找失败时都会被查一遍 ——
+// 多 goroutine 下就是热点锁。改成函数局部静态量后，之后只剩一次
+// 无争用的 guard 读取。
+#define LAX_UID(lit) ([]() -> uint32_t { static const uint32_t u_ = internUid(lit); return u_; }())
 const std::string& uidName(uint32_t id);
 
 // 调用参数（位置 + 关键字）
@@ -292,6 +299,10 @@ struct IteratorObj : Obj {
     //源数据
     Value src;                 // list/str/dict/set/range/generator/自定义
     size_t index = 0;
+    // 创建迭代器时容器的元素个数。dict/set 迭代期间若长度变化，
+    // 按 Python 语义报 RuntimeError（原来只是下标错位：漏掉元素、
+    // 重复元素，甚至「安静地」少遍历几轮）。
+    size_t snapSize = SIZE_MAX;
     // map/filter
     Value mapFunc;
     Value zipOther;
@@ -424,6 +435,10 @@ struct ChanObj : Obj {
     static const ObjType TYPE = ObjType::Channel;
     std::deque<Value> buf;
     size_t capacity = 0;      // 0 = 无缓冲（同步通道）
+    // 正在等待取值的接收者数量。无缓冲通道的 send 必须等到有接收者
+    // 就位才能交付，否则「同步」名不副实（原来是按容量 1 实现的，
+    // 发完立刻返回，接收方还没来数据就已入队）。
+    int waitingRecv = 0;
     bool closed = false;
     std::mutex mu;
     std::condition_variable cv;
@@ -439,6 +454,12 @@ struct ChanObj : Obj {
 struct LockObj : Obj {
     static const ObjType TYPE = ObjType::Lock;
     std::recursive_mutex mu;
+    // 持有者与重入层数。recursive_mutex 本身不记录 owner：
+    // 对未持有的锁调 unlock 是未定义行为（glibc 下直接抛系统异常/静默破坏），
+    // 双 release、跨线程 release 都能让进程失控。这里显式记账。
+    std::mutex meta;
+    std::thread::id owner{};
+    int depth = 0;
     LockObj() : Obj(ObjType::Lock) {}
 };
 

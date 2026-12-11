@@ -263,7 +263,7 @@ void registerBuiltins(VM& vm) {
             return Value(true);
         if (v.isObj() && v.u.obj->type == ObjType::Instance) {
             auto* inst = v.as<InstanceObj>();
-            if (inst->cls && inst->cls->methods.count(internUid("__call__"))) return Value(true);
+            if (inst->cls && inst->cls->methods.count(LAX_UID("__call__"))) return Value(true);
         }
         return Value(false);
     });
@@ -710,11 +710,11 @@ void registerBuiltins(VM& vm) {
             if (a.pos.size() >= 2) {
                 Value self = a.pos[0];
                 if (self.isObj() && self.u.obj->type == ObjType::Instance)
-                    self.as<InstanceObj>()->setAttr(internUid("value"), a.pos[1]);
+                    self.as<InstanceObj>()->setAttr(LAX_UID("value"), a.pos[1]);
             }
             return Value();
         };
-        c->methods[internUid("__init__")] = Value(initFn);
+        c->methods[LAX_UID("__init__")] = Value(initFn);
         vm.builtins[name] = Value(c);
     };
     makeBoxClass("Integer", ObjType::Int);
@@ -834,7 +834,11 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
         reg("log2", [](VM&, CallArgs& a) -> Value { return Value(log2(toD(a.pos[0]))); });
         reg("log10", [](VM&, CallArgs& a) -> Value { return Value(log10(toD(a.pos[0]))); });
         reg("exp", [](VM&, CallArgs& a) -> Value { return Value(exp(toD(a.pos[0]))); });
-        reg("pow", [](VM&, CallArgs& a) -> Value { return Value(pow(toD(a.pos[0]), toD(a.pos[1]))); });
+        reg("pow", [](VM& vm2, CallArgs& a) -> Value {
+            double x = toD(a.pos[0]), y = toD(a.pos[1]);
+            if (x < 0 && y != std::floor(y))
+                vm2.runtimeError("ValueError: math domain error");
+            return Value(std::pow(x, y)); });
         reg("floor", [](VM&, CallArgs& a) -> Value { return Value((int64_t)floor(toD(a.pos[0]))); });
         reg("ceil", [](VM&, CallArgs& a) -> Value { return Value((int64_t)ceil(toD(a.pos[0]))); });
         reg("fabs", [](VM&, CallArgs& a) -> Value { return Value(fabs(toD(a.pos[0]))); });
@@ -1319,8 +1323,8 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
                 }
                 return Value();
             };
-            visitorCls->methods[internUid("visit")] = Value(visitFn);
-            visitorCls->methods[internUid("generic_visit")] = Value(genericFn);
+            visitorCls->methods[LAX_UID("visit")] = Value(visitFn);
+            visitorCls->methods[LAX_UID("generic_visit")] = Value(genericFn);
             setMod(m, "NodeVisitor", Value(visitorCls));
         }
         // AST 基类（标记用）

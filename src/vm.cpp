@@ -206,29 +206,29 @@ std::string VM::backtrace() {
 static std::vector<Value> collectCells(Frame& frame, const std::vector<uint32_t>& freeNames,
                                        const IRProgram& prog) {
     std::vector<Value> cells;
+    // cell_names / free_names / freeNames 里存的都是名字池下标，直接比整数即可。
+    // 原来是 prog.names[a] == name（字符串逐字符比较），每创建一次闭包就是
+    // O(自由变量数 × 名字长度)，嵌套闭包/循环里建闭包时非常可观。
     for (uint32_t nameIdx : freeNames) {
-        const std::string& name = prog.names[nameIdx];
         bool found = false;
-        // 当前函数定义的 cell
         const auto& fn = *frame.fn;
         for (size_t i = 0; i < fn.cell_names.size(); i++) {
-            if (prog.names[fn.cell_names[i]] == name) {
+            if (fn.cell_names[i] == nameIdx) {
                 cells.push_back(frame.cells[i]);
                 found = true;
                 break;
             }
         }
         if (found) continue;
-        // 继承的自由变量
         for (size_t i = 0; i < fn.free_names.size(); i++) {
-            if (prog.names[fn.free_names[i]] == name) {
+            if (fn.free_names[i] == nameIdx) {
                 cells.push_back(frame.derefs[i]);
                 found = true;
                 break;
             }
         }
         if (!found)
-            throw RuntimeError(strfmt("闭包变量 '", name, "' 绑定失败"));
+            throw RuntimeError(strfmt("闭包变量 '", prog.names[nameIdx], "' 绑定失败"));
     }
     return cells;
 }
@@ -279,8 +279,8 @@ bool VM::truthyOf(const Value& v) {
     if (inst->attrCount() == 0 && !inst->cls) return true;
     // 名字 id 缓存成函数内 static：真值判断在 `if obj:` 上极热，
     // 每次 intern 一遍等于每次一把全局锁 + 一次字符串哈希。
-    static const uint32_t kUidBool = internUid("__bool__");
-    static const uint32_t kUidLen = internUid("__len__");
+    static const uint32_t kUidBool = LAX_UID("__bool__");
+    static const uint32_t kUidLen = LAX_UID("__len__");
     Value fn;
     if (loadAttr(*this, v, "__bool__", fn, nullptr, kUidBool) &&
         fn.isObj() && fn.u.obj->type != ObjType::NoneType) {
@@ -390,7 +390,7 @@ void VM::opLoadAttr(Frame& f, uint32_t nameIdx) {
             auto* inst = obj.as<InstanceObj>();
             if (inst->cls) {
                 std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto it = c->methods.find(internUid("__getattr__"));
+                    auto it = c->methods.find(LAX_UID("__getattr__"));
                     if (it != c->methods.end()) {
                         BoundMethodObj* bm = new BoundMethodObj();
                         bm->self = obj;
@@ -595,16 +595,25 @@ void VM::opBuildContainer(Frame& f, uint8_t op, uint16_t n) {
 
 void VM::opUnpack(Frame& f, uint16_t n) {
     Value seq = opPop(f);
+    // 容器直接按引用读，不整体拷贝。
+    // 原来是 `items = list->items`：逐元素 incref/decref 一遍，而解包只用到
+    // 前 n 个（通常 2~3 个）。大容器解包时这份拷贝完全是浪费。
+    const std::vector<Value>* src = nullptr;
+    Obj* so = seq.isObj() ? seq.u.obj : nullptr;
+    if (so && so->type == ObjType::List) src = &seq.as<ListObj>()->items;
+    else if (so && so->type == ObjType::Tuple) src = &seq.as<TupleObj>()->items;
+    else if (so && so->type == ObjType::Set) src = &seq.as<SetObj>()->items;
+    if (src) {
+        if (src->size() != n)
+            throw RuntimeError(strfmt("解包错误：期望 ", n, " 个值，得到 ", src->size()));
+        // 最左在栈顶；opPush 会 incref，seq 析构时的 decref 不影响结果
+        for (int i = (int)n - 1; i >= 0; i--) opPush(f, (*src)[(size_t)i]);
+        return;
+    }
     std::vector<Value> items;
-    if (seq.isObj() && seq.u.obj->type == ObjType::List)
-        items = seq.as<ListObj>()->items;
-    else if (seq.isObj() && seq.u.obj->type == ObjType::Tuple)
-        items = seq.as<TupleObj>()->items;
-    else if (seq.isObj() && seq.u.obj->type == ObjType::Str) {
+    if (so && so->type == ObjType::Str) {
         for (char c : seq.as<StrObj>()->s)
             items.push_back(Value(new StrObj(std::string(1, c))));
-    } else if (seq.isObj() && seq.u.obj->type == ObjType::Set) {
-        items = seq.as<SetObj>()->items;
     } else {
         Value it = makeIterator(*this, seq);
         Value item;
@@ -613,7 +622,6 @@ void VM::opUnpack(Frame& f, uint16_t n) {
     }
     if (items.size() != n)
         throw RuntimeError(strfmt("解包错误：期望 ", n, " 个值，得到 ", items.size()));
-    // 最左在栈顶
     for (int i = (int)n - 1; i >= 0; i--) opPush(f, items[(size_t)i]);
 }
 
@@ -763,8 +771,10 @@ Value VM::execute(Frame& frame) {
                     if (op == OP_CALL_METHOD) selfMarker = std::move(stack[funcIdx + 1]);
                     size_t posBase = funcIdx + ((op == OP_CALL_METHOD) ? 2 : 1);
                     CallArgs args;
-                    // 实参个数已知：一次 reserve 掉，避免 vector 反复扩容
-                    args.pos.reserve(npos);
+                    // 实参个数已知：一次 reserve 掉，避免 vector 反复扩容。
+                    // 方法调用还要在头部插 self，预留 +1 —— 否则下面的
+                    // insert(begin) 必然触发重新分配并整体搬移所有实参。
+                    args.pos.reserve(npos + (op == OP_CALL_METHOD ? 1 : 0));
                     if (nkw) args.kw.reserve(nkw);
                     for (uint16_t i = 0; i < npos; i++)
                         args.pos.push_back(std::move(stack[posBase + i]));
@@ -1042,7 +1052,7 @@ Value VM::execute(Frame& frame) {
                         if (v.isObj() && v.u.obj->type == ObjType::Instance) {
                             auto* bi = v.as<InstanceObj>();
                             if (bi->cls && bi->cls->isBuiltin) {
-                                if (Value* vp = bi->attr(internUid("value"))) {
+                                if (Value* vp = bi->attr(LAX_UID("value"))) {
                                     Value un = *vp;
                                     bool ok = typeCheckDesc(*this, desc, un);
                                     if (ok) { push(un); break; }
@@ -1149,6 +1159,9 @@ Value VM::execute(Frame& frame) {
                     Value selfMarker;
                     if (isMethod) selfMarker = std::move(stack[funcIdx + 1]);
                     CallArgs args;
+                    // 同上：预留 self 的位置，避免 insert(begin) 重新分配
+                    args.pos.reserve(npos + (isMethod ? 1 : 0));
+                    if (nkw) args.kw.reserve(nkw);
                     size_t posBase = funcIdx + extra;
                     for (uint16_t i = 0; i < npos; i++)
                         args.pos.push_back(std::move(stack[posBase + i]));
@@ -1411,24 +1424,24 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                     inst->setClass(cls);
                     Value arg = args.pos.empty() ? Value() : args.pos[0];
                     if (n == "Integer") {
-                        if (arg.isInt()) inst->setAttr(internUid("value"), arg);
-                        else if (arg.isFloat()) inst->setAttr(internUid("value"), Value((int64_t)arg.u.d));
-                        else if (arg.isBool()) inst->setAttr(internUid("value"), Value((int64_t)(arg.u.b ? 1 : 0)));
+                        if (arg.isInt()) inst->setAttr(LAX_UID("value"), arg);
+                        else if (arg.isFloat()) inst->setAttr(LAX_UID("value"), Value((int64_t)arg.u.d));
+                        else if (arg.isBool()) inst->setAttr(LAX_UID("value"), Value((int64_t)(arg.u.b ? 1 : 0)));
                         else if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
                             try {
-                                inst->setAttr(internUid("value"), Value((int64_t)stoll(arg.as<StrObj>()->s)));
+                                inst->setAttr(LAX_UID("value"), Value((int64_t)stoll(arg.as<StrObj>()->s)));
                             } catch (...) { throw RuntimeError("无法转换为 Integer"); }
                         } else throw RuntimeError("无法转换为 Integer");
                     } else if (n == "Double") {
-                        if (arg.isNum()) inst->setAttr(internUid("value"), Value(arg.isInt() ? (double)arg.u.i : arg.u.d));
+                        if (arg.isNum()) inst->setAttr(LAX_UID("value"), Value(arg.isInt() ? (double)arg.u.i : arg.u.d));
                         else if (arg.isObj() && arg.u.obj->type == ObjType::Str) {
-                            try { inst->setAttr(internUid("value"), Value(stod(arg.as<StrObj>()->s))); }
+                            try { inst->setAttr(LAX_UID("value"), Value(stod(arg.as<StrObj>()->s))); }
                             catch (...) { throw RuntimeError("无法转换为 Double"); }
                         } else throw RuntimeError("无法转换为 Double");
                     } else if (n == "Boolean") {
-                        inst->setAttr(internUid("value"), Value(truthy(arg)));
+                        inst->setAttr(LAX_UID("value"), Value(truthy(arg)));
                     } else {
-                        inst->setAttr(internUid("value"), Value(new StrObj(strValue(arg))));
+                        inst->setAttr(LAX_UID("value"), Value(new StrObj(strValue(arg))));
                     }
                     return Value(inst);
                 }
@@ -1484,7 +1497,7 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                 Value self(inst);
                 // 查找 __init__
                 std::function<bool(ClassObj*)> findInit = [&](ClassObj* c) -> bool {
-                    auto it = c->methods.find(internUid("__init__"));
+                    auto it = c->methods.find(LAX_UID("__init__"));
                     if (it != c->methods.end()) {
                         CallArgs a2;
                         a2.pos.push_back(self);
@@ -1496,17 +1509,17 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                     for (auto* b : c->bases) if (findInit(b)) return true;
                     return false;
                 };
-                if (cls->methods.count(internUid("__init__")) || !cls->bases.empty()) findInit(cls);
+                if (cls->methods.count(LAX_UID("__init__")) || !cls->bases.empty()) findInit(cls);
                 if (cls->isException) {
                     // 异常实例：暴露 message / args，方便 except ... as e 里读取
-                    if (!inst->attr(internUid("message"))) {
+                    if (!inst->attr(LAX_UID("message"))) {
                         std::string m = args.pos.empty() ? std::string() : strValue(args.pos[0]);
-                        inst->setAttr(internUid("message"), Value(makeStr(m)));
+                        inst->setAttr(LAX_UID("message"), Value(makeStr(m)));
                     }
-                    if (!inst->attr(internUid("args"))) {
+                    if (!inst->attr(LAX_UID("args"))) {
                         auto* argl = new ListObj();
                         for (auto& x : args.pos) argl->items.push_back(x);
-                        inst->setAttr(internUid("args"), Value(argl));
+                        inst->setAttr(LAX_UID("args"), Value(argl));
                     }
                 }
                 return self;
@@ -1518,7 +1531,7 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
             Value out;
             if (inst->cls) {
                 std::function<bool(ClassObj*)> find = [&](ClassObj* c) -> bool {
-                    auto it = c->methods.find(internUid("__call__"));
+                    auto it = c->methods.find(LAX_UID("__call__"));
                     if (it != c->methods.end()) {
                         BoundMethodObj* bm = new BoundMethodObj();
                         bm->self = callable;

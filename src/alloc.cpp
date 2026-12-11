@@ -1,3 +1,4 @@
+#include <atomic>
 // alloc.cpp - 小对象分配器
 //
 // 为什么要自己管：解释器跑起来以后，几乎每个动作都要分配一个小对象
@@ -52,6 +53,10 @@ char* g_regionBase = nullptr;    // 区域起点（64KiB 对齐）
 char* g_regionEnd = nullptr;     // 区域终点（不含）
 char* g_bump = nullptr;          // 下一个待切出的 chunk
 std::mutex g_mapMu;              // 只在切 chunk 时拿一次
+// 区域是否已经用尽。用尽之后每次分配都还会走到 newChunk，如果那里照旧
+// 抢 g_mapMu 再算一遍剩余空间，长跑程序（分配量大、区域已满）就会把
+// 全局锁变成常态热点。置位后所有线程直接短路。
+std::atomic<bool> g_exhausted{false};
 
 struct FreeNode { FreeNode* next; };
 struct ClassState {
@@ -63,7 +68,9 @@ thread_local ClassState g_cls[kClasses];
 
 // n → 尺寸类编号；-1 表示走 malloc
 inline int classOf(size_t n) {
-    if (n == 0) return 0;
+    // n == 0 也要落到最小尺寸类：原来返回 0，而 classSize(0) == 0，
+    // 于是 new(0) 每次都返回同一个地址（违反「不同对象地址不同」）。
+    if (n == 0) n = 1;
     if (n <= kSmallMax) return (int)((n + kSmallStep - 1) / kSmallStep);   // 1..64
     size_t c = kSmallMax;
     int i = kSmallClasses;
@@ -77,7 +84,9 @@ inline size_t classSize(int i) {
 
 // 新切一个 chunk 给尺寸类 i
 inline void newChunk(int i) {
+    if (g_exhausted.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lk(g_mapMu);
+    if (g_exhausted.load(std::memory_order_relaxed)) return;   // 双检
     if (!g_regionBase) {
         // 多要 一个 chunk，用于把起点抬到 64KiB 对齐（下标计算依赖这一点）
         void* m = mmap(nullptr, kReserve + kChunk, PROT_READ | PROT_WRITE,
@@ -88,7 +97,10 @@ inline void newChunk(int i) {
         g_regionEnd = (char*)m + kReserve + kChunk;
         g_bump = g_regionBase;
     }
-    if ((size_t)(g_regionEnd - g_bump) < kChunk) return;   // 区域用尽 → 调用方走 malloc
+    if ((size_t)(g_regionEnd - g_bump) < kChunk) {          // 区域用尽 → 调用方走 malloc
+        g_exhausted.store(true, std::memory_order_relaxed);
+        return;
+    }
     char* c = g_bump;
     g_bump += kChunk;
     *(uint8_t*)c = (uint8_t)i;      // chunk 头记尺寸类
@@ -124,6 +136,10 @@ inline bool slabFree(void* p) {
     char* c = (char*)p;
     if (c < g_regionBase || c >= g_regionEnd) return false;
     const int i = *(uint8_t*)((uintptr_t)c & ~(uintptr_t)(kChunk - 1));
+    // chunk 头里的类号来自内存本身，不校验就直接当下标用 g_cls[i]：
+    // 指针刚好落在区域内的野地址会写到越界位置。范围外一律当作
+    // 「不是本分配器的对象」交回 malloc/free 路径。
+    if (i < 0 || i >= kClasses) return false;
     FreeNode* f = (FreeNode*)p;
     f->next = g_cls[i].free;
     g_cls[i].free = f;

@@ -160,6 +160,9 @@ static bool foldBinOp(int64_t op, const FieldValue& a, const FieldValue& b, Fiel
                 }
                 if (!overflow) { out = r; return true; }
               }
+              // 负数底数 + 非整数指数没有实数结果：不折叠，留给运行时
+              // 抛 ValueError。否则折叠出来的 NaN 会直接写进常量池。
+              if (da < 0 && db != std::floor(db)) return false;
               out = pow(da, db); return true;
         case LShift: if (bothInt && nb >= 0 && nb < 63) { out = foldWrapShl(na, nb); return true; } return false;
         case RShift: if (bothInt && nb >= 0 && nb < 63) { out = na >> nb; return true; } return false;

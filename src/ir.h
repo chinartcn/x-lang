@@ -217,7 +217,22 @@ struct IRProgram {
     // 概念注册（ConceptDef）：名 → 方法列表
     std::vector<std::pair<std::string, std::string>> concepts;
 
+    // 编译期去重索引。
+    // addConst / addName 原来是线性扫描，大程序里「每个常量 × 已有常量数」
+    // 是 O(n²)：几万个字符串常量就能让编译时间爆炸。这里按类型分表，
+    // 并用「已索引数量」做失效标记 —— 反序列化后容器被填满但索引为空，
+    // 第一次 add 时自动重建（idxXxxCount != 实际大小）。
+    mutable std::unordered_map<std::string, uint32_t> nameIndex;
+    mutable std::unordered_map<int64_t, uint32_t> constInt;
+    mutable std::unordered_map<uint64_t, uint32_t> constFloat;   // double 位模式
+    mutable std::unordered_map<std::string, uint32_t> constStr;
+    mutable int32_t constBool[2] = {-1, -1};
+    mutable int32_t constNone = -1;
+    mutable size_t idxNameCount = (size_t)-1;
+    mutable size_t idxConstCount = (size_t)-1;
+
     // 查找/创建
+    void rebuildConstIndex() const;          // 索引失效时重建
     uint32_t addConst(const IRConst& c);     // 去重
     uint32_t addName(const std::string& n);
     void finalizeNameIds();                  // 反序列化后补齐 nameIds
