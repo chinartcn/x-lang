@@ -179,6 +179,8 @@ struct FuncObj : Obj {
 struct ClassObj : Obj {
     static const ObjType TYPE = ObjType::Class;
     std::string name;
+    // 强引用（析构时逐个 decref）：基类同样可能是局部类。
+    // 类与基类之间若成环会互相持有（语言层面少见），此时泄漏可接受 —— 崩溃不可接受。
     std::vector<ClassObj*> bases;
     // 键是 internUid(名字)：实例方法解析在 LOAD_METHOD 里是「先查实例槽、
     // 未命中再查类」的第二跳，每次方法调用都要走一遍，字符串哈希在这里
@@ -197,6 +199,8 @@ struct ClassObj : Obj {
     std::vector<std::string> varAnnotsKeys;           // 类级注解（反射）
     std::vector<std::string> varAnnotsVals;
     ClassObj() : Obj(ObjType::Class) {}
+    ~ClassObj() override;
+    void addBase(ClassObj* b) { if (b) b->incref(); bases.push_back(b); }
     void setMethod(const std::string& n, const Value& v) { methods[internUid(n)] = v; }
     void setClassAttr(const std::string& n, const Value& v) { attrs[internUid(n)] = v; }
 };
@@ -229,11 +233,17 @@ Shape* shapeRemoveField(Shape* base, uint32_t uid, int32_t& removedOut);
 
 struct InstanceObj : Obj {
     static const ObjType TYPE = ObjType::Instance;
+    // 强引用（由 setClass 维护 incref/decref）：类可能是函数内定义的局部类，
+    // 函数返回实例之后类对象就没有别的持有者了。若这里只存裸指针，
+    // 类被回收后实例的方法查找/属性访问全部悬垂（UAF）。
     ClassObj* cls = nullptr;
     Shape* shape = nullptr;
     std::vector<Value> slots;   // 与 shape->uids 严格平行
 
     InstanceObj() : Obj(ObjType::Instance), shape(emptyShape()) {}
+    ~InstanceObj() override;
+    // 唯一正确的赋值入口：接管 c 的一份**新**引用（内部自行 incref）
+    void setClass(ClassObj* c);
 
     // ---- 字段访问（热路径，uid 由调用方预计算）----
     Value* attr(uint32_t uid);                    // 不存在返回 nullptr

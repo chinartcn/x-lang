@@ -97,24 +97,36 @@ extern "C" int lax_jit_unary(VM* vm, int op, Value* a) {
 
 // 真值判断（不改变槽）
 // 走 VM::truthyOf 而不是 Value::isTrue：实例的 __bool__ / __len__ 要能生效
-extern "C" int lax_jit_truthy(VM* vm, Value* v) {
+//
+// 返回值：1 = 真，0 = 假，-1 = 出错（错误已记录：x-lang 异常进 g_jitRaised，
+// 其余进 g_jitError）。调用方必须把 -1 当错误跳错误出口，不能当布尔值用。
+//
+// 必须同时捕获 RaisedException：用户的 __bool__ / __len__ 完全可以 raise，
+// 它是以 C++ 异常形式抛出的，而 JIT 生成的机器码没有 unwind 信息，
+// 让它穿过去就是 std::terminate（进程 abort），不是可捕获的 x-lang 异常。
+extern "C" int64_t lax_jit_truthy(VM* vm, Value* v) {
     try {
         return vm->truthyOf(*v) ? 1 : 0;
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        return -1;
     } catch (XError& e) {
-        // 真值助手没法把错误码和布尔结果一起返回：记下错误，按真处理
         g_jitError = e.what();
-        return 1;
+        return -1;
     }
 }
 
-// 真值判断并消费该槽：释放对象引用并清空槽
-extern "C" int lax_jit_truthy_pop(VM* vm, Value* v) {
-    int r = 0;
+// 真值判断并消费该槽：释放对象引用并清空槽。返回值语义同 lax_jit_truthy。
+extern "C" int64_t lax_jit_truthy_pop(VM* vm, Value* v) {
+    int64_t r = 0;
     try {
         r = vm->truthyOf(*v) ? 1 : 0;
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        r = -1;
     } catch (XError& e) {
         g_jitError = e.what();
-        r = 1;
+        r = -1;
     }
     if (v->tag == TAG_OBJ) v->u.obj->decref();
     v->tag = TAG_NONE;
@@ -867,9 +879,18 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
     if (!ok) return nullptr;
 
     // 末尾标签（隐式返回）
+    //
+    // 函数体以 `if cond: return x` 结尾（无 else、无末尾 return）时，条件不成立
+    // 的那条边沿会跳到 code.size()。解释器走到这里隐式返回 None；JIT 若只 bind
+    // 标签不生成返回代码，执行会直接落进 finalize() 紧跟其后的 errLabel →
+    // errorExit，把正常的隐式返回误报成「运行时错误」，退出码 1。
     {
         auto it = ipLabel.find(code.size());
-        if (it != ipLabel.end()) a->bind(it->second);
+        if (it != ipLabel.end()) {
+            a->bind(it->second);
+            a->pushConstNone();
+            a->ret();               // *ret = None; return 0
+        }
     }
 
     void* mem = a->finalize();
@@ -920,15 +941,27 @@ struct JitHit {
 };
 constexpr int JIT_TL_SLOTS = 16;
 
+// 代际号：JitEngine 析构（代码被 munmap）时自增，使所有线程的 tl 缓存整体失效。
+// 没有它的话，同一进程里先后创建多个 VM（REPL / exec / 单元测试）时，
+// 新 VM 的 IRFunc 很可能复用刚被释放的地址，于是命中已释放的机器码 → 崩溃。
+std::atomic<uint64_t> g_jitGen{1};
+
 struct JitTlCache {
     JitHit e[JIT_TL_SLOTS];
     int n = 0;
+    uint64_t gen = 0;
+    void checkGen() {
+        uint64_t g = g_jitGen.load(std::memory_order_relaxed);
+        if (g != gen) { n = 0; gen = g; }
+    }
     JitHit* find(const IRFunc* fn) {
+        checkGen();
         for (int i = 0; i < n; i++)
             if (e[i].fn == fn) return &e[i];
         return nullptr;
     }
     void insert(const IRFunc* fn, JitFn code, size_t slots, bool disabled) {
+        checkGen();
         int idx = n < JIT_TL_SLOTS ? n++ : JIT_TL_SLOTS - 1;
         // 已满：整体后移，丢弃最旧的一条
         for (int i = idx; i > 0; i--) e[i] = e[i - 1];
@@ -1023,8 +1056,15 @@ void JitEngine::recordCall(const IRFunc* fn) {
 }
 
 JitEngine::~JitEngine() {
-    std::lock_guard<std::mutex> lk(mu);
-    for (auto* p : regions) jitFreeCode(p);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto* p : regions) jitFreeCode(p);
+        regions.clear();
+        cache.clear();
+        slotCache.clear();
+    }
+    // 让所有线程的 thread_local 命中缓存失效：代码已经还给系统了
+    g_jitGen.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace lax

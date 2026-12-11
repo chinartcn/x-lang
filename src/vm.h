@@ -175,10 +175,14 @@ public:
     // 真值判定（Python 语义）：实例先看 __bool__，再看 __len__，都没有才算真。
     // 纯 Value::isTrue 只知道内建容器，无法调用用户/native 方法。
     bool truthyOf(const Value& v);
-    std::string lastBacktrace;   // 最内层异常回溯（顶层打印）
+    // 最内层异常回溯（顶层打印）。
+    // 必须是 thread_local：多 goroutine 同时抛错时，多个线程会对同一个
+    // std::string 并发 clear/assign —— TSAN 报 basic_string::clear 数据竞争，
+    // 实际后果是堆破坏。每线程一份就没有共享写入。
+    static thread_local std::string lastBacktrace;
     // 出错位置（最内层帧的文件 / 行），供顶层打印源码行原文
-    std::string lastErrorFile;
-    int lastErrorLine = 0;
+    static thread_local std::string lastErrorFile;
+    static thread_local int lastErrorLine;
 
     // 「当前正在执行的程序」（常量池/名字池/模块表的来源）。
     //
@@ -194,10 +198,26 @@ public:
     std::vector<std::string> argv;        // 命令行参数（sys.argv）
     // 活动帧（回溯）——thread_local：goroutine 线程各自独立
     static thread_local std::vector<Frame*> callStack;
+    // 调用深度（thread_local：每个 goroutine 独立计数）。
+    // 之前没有任何上限，深递归直接吃穿 C++ 栈 → SIGSEGV（无法被脚本捕获）。
+    // 超过 MAX_CALL_DEPTH 抛可捕获的 RecursionError，与 CPython 行为一致。
+    static thread_local int callDepth;
+    static constexpr int MAX_CALL_DEPTH = 2000;
     // goroutine 标志必须是 thread_local：若为普通成员，跨线程读写本身即数据竞争，
     // 且主线程的值会被子线程误读，导致子线程错误地启用 JIT 并写入共享引擎。
     static thread_local bool inGoroutine;   // goroutine 内禁用 JIT
-    std::mutex modMutex;                    // 模块加载锁（goroutine 安全）
+    // 模块加载锁（goroutine 安全）。
+    // 用 recursive_mutex：模块 A 的代码里 import B，B 又 import A 时同线程重入；
+    // 之前它是 std::mutex 且**从未被使用**，goroutine 里 import 直接并发写
+    // loadedModules / builtinModules 的 vector/unordered_map（UB）。
+    std::recursive_mutex modMutex;
+    // 活动 goroutine 的共享状态（go 创建）。
+    // OP_GO 的线程体捕获的是裸 `this`；VM 是 main 的局部对象，run() 一返回
+    // 就析构（释放 jit/builtins/module 表），而 detached 的子线程还在解引用
+    // 它 → Use-After-Free。析构前必须等所有 task 完成。
+    std::mutex taskMu;
+    std::vector<std::shared_ptr<TaskState>> liveTasks;
+    void joinAllTasks();
     // 概念注册表（名 → 逗号分隔方法名）——ConceptDef 编译期注册
     std::unordered_map<std::string, std::string> conceptMethods;
     std::unordered_map<std::string, Value> builtins;

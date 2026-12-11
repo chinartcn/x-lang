@@ -84,6 +84,65 @@ bool Value::isTrue() const {
     }
 }
 
+// ---------------------------------------------------------------- 生命周期
+// 实例/类的裸指针字段改为强引用，见 obj.h 的说明。
+void InstanceObj::setClass(ClassObj* c) {
+    if (c) c->incref();
+    if (cls) cls->decref();
+    cls = c;
+}
+InstanceObj::~InstanceObj() {
+    if (cls) cls->decref();
+}
+ClassObj::~ClassObj() {
+    for (auto* b : bases)
+        if (b) b->decref();
+}
+
+// ---------------------------------------------------------------- 相等比较
+//
+// 递归比较容器的辅助状态：检测自引用/互相引用造成的无限递归。
+// `l = []; l.append(l); l == m` 之前会一路递归到栈溢出（SIGSEGV）。
+// 这里记录「正在比较的 (x, y) 指针对」，再次遇到同一对说明进了环，
+// 按「相等」返回（与 CPython 的处理一致：自引用结构可以自等）。
+namespace {
+struct EqualityGuard {
+    std::vector<std::pair<const void*, const void*>> active;
+    int depth = 0;
+    // 纯深度上限：非环但极深的嵌套（如 10 万层 list）同样会爆栈。
+    // 超过后抛可捕获的 RuntimeError，而不是让进程段错误。
+    static constexpr int kMaxDepth = 20000;
+};
+thread_local EqualityGuard g_eqGuard;
+
+inline bool eqPairActive(const void* x, const void* y) {
+    for (auto& p : g_eqGuard.active)
+        if (p.first == x && p.second == y) return true;
+    return false;
+}
+
+// RAII：进入一层容器比较
+struct EqScope {
+    bool entered = false;
+    bool cycle = false;      // 该 (x,y) 已在比较栈里 → 成环
+    EqScope(Obj* x, Obj* y, bool enable) {
+        if (!enable) return;
+        if (g_eqGuard.depth >= EqualityGuard::kMaxDepth)
+            throw RuntimeError("递归比较层数过深（可能是无限嵌套的容器结构）");
+        if (eqPairActive(x, y)) { cycle = true; return; }
+        g_eqGuard.active.emplace_back(x, y);
+        g_eqGuard.depth++;
+        entered = true;
+    }
+    ~EqScope() {
+        if (entered) {
+            g_eqGuard.active.pop_back();
+            g_eqGuard.depth--;
+        }
+    }
+};
+} // namespace
+
 bool equalValue(const Value& a, const Value& b) {
     if (a.tag == b.tag) {
         switch (a.tag) {
@@ -99,6 +158,11 @@ bool equalValue(const Value& a, const Value& b) {
                     // 容器与非容器不等
                     return false;
                 }
+                // 只有容器类比较才需要环检测（标量比较不会递归，进入守卫纯属浪费）
+                bool isContainer = (x->type == ObjType::List || x->type == ObjType::Tuple ||
+                                    x->type == ObjType::Set  || x->type == ObjType::Dict);
+                EqScope scope(x, y, isContainer);
+                if (scope.cycle) return true;   // 已在比较栈里 → 环，按相等处理
                 switch (x->type) {
                     case ObjType::Str: return a.as<StrObj>()->s == b.as<StrObj>()->s;
                     case ObjType::ByteArray:
@@ -581,7 +645,12 @@ bool SetObj::remove(const Value& v) {
 }
 
 PatternObj::~PatternObj() { if (regex) delete (std::regex*)regex; }
-RegexMatchObj::~RegexMatchObj() { if (smatch) delete (std::smatch*)smatch; }
+RegexMatchObj::~RegexMatchObj() {
+    if (smatch) delete (std::smatch*)smatch;
+    // makeRegexMatch / finditer 构造时 incref 过 pattern（match 对象需要保证
+    // 模式活着），这里必须对称释放 —— 之前漏了，每次成功匹配泄漏一个 Pattern。
+    if (pattern) pattern->decref();
+}
 
 Value makeRegexMatch(PatternObj* p, const std::string& subj, int mode) {
     auto* m = new RegexMatchObj();
@@ -659,7 +728,8 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i
                           : (sl->lower.tag == TAG_NONE ? (step > 0 ? 0 : len - 1) : -1);
             int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i
-                         : (sl->upper.tag == TAG_NONE ? (step > 0 ? len : -len - 1) : -1);
+                         : (sl->upper.tag == TAG_NONE ? (step > 0 ? len : -len - 1)
+                                                        : (step > 0 ? len : -len - 1));
             auto fix = [&](int64_t x) {
                 if (x < 0) x += len;
                 if (x < 0) x = step > 0 ? 0 : -1;
@@ -695,7 +765,8 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i
                           : (sl->lower.tag == TAG_NONE ? (step > 0 ? 0 : len - 1) : -1);
             int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i
-                         : (sl->upper.tag == TAG_NONE ? (step > 0 ? len : -len - 1) : -1);
+                         : (sl->upper.tag == TAG_NONE ? (step > 0 ? len : -len - 1)
+                                                        : (step > 0 ? len : -len - 1));
             auto fix = [&](int64_t x) {
                 if (x < 0) x += len;
                 if (x < 0) x = step > 0 ? 0 : -1;
@@ -727,7 +798,7 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             int64_t len = (int64_t)items.size();
             int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
             int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i : (step > 0 ? 0 : len - 1);
-            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i : (step > 0 ? len : -1);
+            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i : (step > 0 ? len : -len - 1);
             auto fix = [&](int64_t x) {
                 if (x < 0) x += len;
                 if (x < 0) x = step > 0 ? 0 : -1;
@@ -764,7 +835,8 @@ bool getIndex(VM& vm, const Value& container, const Value& idx, Value& out) {
             int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i
                           : (sl->lower.tag == TAG_NONE ? (step > 0 ? 0 : len - 1) : -1);
             int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i
-                         : (sl->upper.tag == TAG_NONE ? (step > 0 ? len : -len - 1) : -1);
+                         : (sl->upper.tag == TAG_NONE ? (step > 0 ? len : -len - 1)
+                                                        : (step > 0 ? len : -len - 1));
             auto fix = [&](int64_t x) {
                 if (x < 0) x += len;
                 if (x < 0) x = step > 0 ? 0 : -1;
@@ -826,6 +898,13 @@ void appendBytesFrom(VM& vm, std::vector<uint8_t>& out, const Value& src, const 
     if (src.isNone()) return;
     if (src.isObj() && src.u.obj->type == ObjType::ByteArray) {
         auto& d = src.as<ByteArrayObj>()->d;
+        if (&d == &out) {
+            // ba.extend(ba)：out.insert 的区间来自 out 自己，容量不足时
+            // 重新分配会让区间指针失效（UB）。先快照。
+            std::vector<uint8_t> snap = d;
+            out.insert(out.end(), snap.begin(), snap.end());
+            return;
+        }
         out.insert(out.end(), d.begin(), d.end());
         return;
     }
@@ -904,7 +983,7 @@ void setIndex(VM& vm, const Value& container, const Value& idx, const Value& v) 
             int64_t len = (int64_t)items.size();
             int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
             int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i : (step > 0 ? 0 : len - 1);
-            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i : (step > 0 ? len : -1);
+            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i : (step > 0 ? len : -len - 1);
             auto fix = [&](int64_t x) {
                 if (x < 0) x += len;
                 if (x < 0) x = step > 0 ? 0 : -1;
@@ -976,7 +1055,7 @@ void delIndex(VM& vm, const Value& container, const Value& idx) {
             int64_t step = sl->step.tag == TAG_INT ? sl->step.u.i : 1;
             if (step == 0) vm.runtimeError("ValueError: 切片步长不能为 0");
             int64_t start = sl->lower.tag == TAG_INT ? sl->lower.u.i : (step > 0 ? 0 : len - 1);
-            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i : (step > 0 ? len : -1);
+            int64_t stop = sl->upper.tag == TAG_INT ? sl->upper.u.i : (step > 0 ? len : -len - 1);
             auto fix = [&](int64_t x) {
                 if (x < 0) x += len;
                 if (x < 0) x = step > 0 ? 0 : -1;
@@ -1420,7 +1499,15 @@ const std::unordered_map<std::string, NativeMethod>& listMethods() {
             Value it = a.get("iterable", 0, Value());
             auto* list = self.as<ListObj>();
             if (it.isObj() && it.u.obj->type == ObjType::List) {
-                for (auto& x : it.as<ListObj>()->items) list->items.push_back(x);
+                if (it.as<ListObj>() == list) {
+                    // l.extend(l)：边遍历自己的 vector 边 push_back，
+                    // 一旦重新分配迭代器就失效（UB）。先快照。
+                    std::vector<Value> snap = list->items;
+                    list->items.reserve(snap.size() * 2);
+                    for (auto& x : snap) list->items.push_back(x);
+                } else {
+                    for (auto& x : it.as<ListObj>()->items) list->items.push_back(x);
+                }
                 return Value();
             }
             if (it.isObj() && it.u.obj->type == ObjType::Tuple) {
@@ -1479,14 +1566,16 @@ const std::unordered_map<std::string, NativeMethod>& listMethods() {
             items.pop_back();
             return v;
         }},
-        {"index", [](VM&, Value self, CallArgs& a) -> Value {
+        {"index", [](VM& vm, Value self, CallArgs& a) -> Value {
             Value item = a.get("item", 0, Value());
             auto& items = self.as<ListObj>()->items;
             int64_t start = a.get("start", 1, Value(0)).isInt() ? a.get("start", 1, Value(0)).u.i : 0;
             if (start < 0) start += (int64_t)items.size();
             for (int64_t i = start; i < (int64_t)items.size(); i++)
                 if (equalValue(items[i], item)) return Value(i);
-            return Value((int64_t)-1);   // 调用方（.index()）应报错——简化返回 -1
+            // 未命中必须报 ValueError（Python 语义）。
+            // 之前返回 -1，调用方拿来当下标就会静默取到最后一个元素。
+            vm.runtimeError(strfmt("ValueError: ", reprValue(item), " 不在列表中"));
         }},
         {"count", [](VM&, Value self, CallArgs& a) -> Value {
             Value item = a.get("item", 0, Value());
@@ -1499,9 +1588,12 @@ const std::unordered_map<std::string, NativeMethod>& listMethods() {
             auto& items = self.as<ListObj>()->items;
             Value keyFn = a.get("key", 0, Value());
             bool reverse = truthy(a.get("reverse", 1, Value(false)));
+            // 反向排序必须用「反向比较器」，不能排完再 std::reverse：
+            // 后者会把相等的元素整体翻转，稳定性（stable_sort 的唯一意义）被抹掉。
             if (keyFn.isNone()) {
-                std::stable_sort(items.begin(), items.end(), [](const Value& x, const Value& y) {
-                    return compareValues(x, y) < 0;
+                std::stable_sort(items.begin(), items.end(), [reverse](const Value& x, const Value& y) {
+                    int c = compareValues(x, y);
+                    return reverse ? c > 0 : c < 0;
                 });
             } else {
                 // 带 key：装饰-排序-解装饰
@@ -1512,13 +1604,13 @@ const std::unordered_map<std::string, NativeMethod>& listMethods() {
                     Value k = vm.callValue(keyFn, ca);
                     dec.push_back({k, x});
                 }
-                std::stable_sort(dec.begin(), dec.end(), [](const auto& p, const auto& q) {
-                    return compareValues(p.first, q.first) < 0;
+                std::stable_sort(dec.begin(), dec.end(), [reverse](const auto& p, const auto& q) {
+                    int c = compareValues(p.first, q.first);
+                    return reverse ? c > 0 : c < 0;
                 });
                 items.clear();
                 for (auto& p : dec) items.push_back(p.second);
             }
-            if (reverse) std::reverse(items.begin(), items.end());
             return Value();
         }},
         {"reverse", [](VM&, Value self, CallArgs&) -> Value {
@@ -1552,7 +1644,7 @@ const std::unordered_map<std::string, NativeMethod>& tupleMethods() {
                 if (equalValue(x, item)) n++;
             return Value(n);
         }},
-        {"index", [](VM&, Value self, CallArgs& a) -> Value {
+        {"index", [](VM& vm, Value self, CallArgs& a) -> Value {
             Value item = a.get("item", 0, Value());
             auto& items = self.as<TupleObj>()->items;
             for (size_t i = 0; i < items.size(); i++)
@@ -2811,7 +2903,9 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     Obj* o = obj.u.obj;
     if (uid == kUidClass) {
         if (o->type == ObjType::Instance) {
-            out = Value(static_cast<InstanceObj*>(o)->cls);
+            // cls 是借来的裸指针，必须 acquire（incref）后再交给 Value，
+            // 否则 Value 析构时会把类的引用计数减到 0 —— 第二次访问 __class__ 即 UAF。
+            out = Value::acquire(static_cast<InstanceObj*>(o)->cls);
             return true;
         }
         if (o->type == ObjType::ExceptionObj) {
@@ -2911,7 +3005,8 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
                 return true;
             }
             for (auto* b : cls->bases) {
-                Value bv(b);
+                // 同上：bases 里的指针是类持有的，不是 V 的，必须 acquire
+                Value bv = Value::acquire(b);
                 if (loadAttr(vm, bv, name, out)) return true;
             }
             return false;
@@ -3338,6 +3433,16 @@ bool binaryOpValues(int op, const Value& a, const Value& b, Value& out, VM& vm) 
     return numericOp(op, a, b, out, vm);
 }
 
+// 整数环绕（wrap）语义：C++ 的有符号溢出是 UB，-O2 下编译器可以据此做
+// 任意优化（例如把溢出分支当成不可达）。x-lang 的整数是固定 64 位补码，
+// 这里统一用无符号位模式算再转回，行为确定且与 JIT 生成的机器码一致。
+static inline int64_t wrapAdd(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline int64_t wrapSub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+static inline int64_t wrapMul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+static inline int64_t wrapNeg(int64_t a)           { return (int64_t)(0u - (uint64_t)a); }
+static inline int64_t wrapShl(int64_t a, int64_t n) { return (int64_t)((uint64_t)a << (unsigned)n); }
+static constexpr int64_t kIntMin = (int64_t)(-9223372036854775807LL - 1);
+
 static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm) {
     bool bothInt = a.isInt() && b.isInt();
     if (a.isNum() && b.isNum()) {
@@ -3345,13 +3450,13 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
         double y = b.isInt() ? (double)b.u.i : b.u.d;
         switch (op) {
             case OP_BINARY_ADD:
-                if (bothInt) { out = Value(a.u.i + b.u.i); return true; }
+                if (bothInt) { out = Value(wrapAdd(a.u.i, b.u.i)); return true; }
                 out = Value(x + y); return true;
             case OP_BINARY_SUB:
-                if (bothInt) { out = Value(a.u.i - b.u.i); return true; }
+                if (bothInt) { out = Value(wrapSub(a.u.i, b.u.i)); return true; }
                 out = Value(x - y); return true;
             case OP_BINARY_MUL:
-                if (bothInt) { out = Value(a.u.i * b.u.i); return true; }
+                if (bothInt) { out = Value(wrapMul(a.u.i, b.u.i)); return true; }
                 out = Value(x * y); return true;
             case OP_BINARY_DIV:
                 if (y == 0) vm.runtimeError("ZeroDivisionError: 除零错误");
@@ -3359,6 +3464,14 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
             case OP_BINARY_FLOORDIV:
                 if (y == 0) vm.runtimeError("ZeroDivisionError: 除零错误");
                 if (bothInt) {
+                    // INT64_MIN / -1 在 C++ 是有符号溢出（UB），x86 上直接 SIGFPE。
+                    // 结果的数学值 2^63 超出 int64 表示范围，按 Python 的做法报溢出。
+                    if (b.u.i == -1) {
+                        if (a.u.i == kIntMin)
+                            vm.runtimeError("OverflowError: 整数除法结果超出 int64 范围");
+                        out = Value(wrapNeg(a.u.i));
+                        return true;
+                    }
                     int64_t q = a.u.i / b.u.i;
                     if ((a.u.i % b.u.i != 0) && ((a.u.i < 0) != (b.u.i < 0))) q--;
                     out = Value(q);
@@ -3368,6 +3481,8 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
             case OP_BINARY_MOD:
                 if (y == 0) vm.runtimeError("ZeroDivisionError: 除零错误");
                 if (bothInt) {
+                    // a % -1 恒为 0，且必须绕开 INT64_MIN % -1（同为 UB/SIGFPE）
+                    if (b.u.i == -1) { out = Value((int64_t)0); return true; }
                     int64_t r = a.u.i % b.u.i;
                     if (r != 0 && ((r < 0) != (b.u.i < 0))) r += b.u.i;
                     out = Value(r);
@@ -3393,7 +3508,7 @@ static bool numericOp(int op, const Value& a, const Value& b, Value& out, VM& vm
             case OP_BINARY_LSHIFT:
                 if (!bothInt) vm.runtimeError("TypeError: 位移运算需要整数");
                 if (b.u.i < 0 || b.u.i >= 63) vm.runtimeError("ValueError: 无效的位移量");
-                out = Value(a.u.i << b.u.i); return true;
+                out = Value(wrapShl(a.u.i, b.u.i)); return true;
             case OP_BINARY_RSHIFT:
                 if (!bothInt) vm.runtimeError("TypeError: 位移运算需要整数");
                 if (b.u.i < 0 || b.u.i >= 63) vm.runtimeError("ValueError: 无效的位移量");
@@ -3743,8 +3858,8 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
                 out = vm.generatorNext(g);
                 hasValue = true;
                 return true;
-            } catch (XError&) {
-                return false;   // StopIteration
+            } catch (StopIterationSignal&) {
+                return false;   // 正常耗尽；其它运行时错误照常上抛
             }
         }
         case IteratorObj::MapIt: {
@@ -3841,6 +3956,12 @@ bool iterNext(VM& vm, const Value& iter, Value& out, bool& hasValue) {
 
 // ==================== 结构化并发任务 ====================
 Value TaskObj::join() {
+    // 真正回收线程：只等 cv 不 join 会让线程句柄与栈滞留（TSAN thread leak），
+    // 任务数量大时直接把地址空间耗光。
+    struct ThreadJoiner {
+        std::thread& t;
+        ~ThreadJoiner() { if (t.joinable()) t.join(); }
+    } joiner{thread};
     {
         std::unique_lock<std::mutex> lk(state->mu);
         state->cv.wait(lk, [&] { return state->done; });
@@ -4029,8 +4150,13 @@ static bool typeCheckOne(VM& vm, const std::string& desc0In, const Value& v) {
         return v.isObj() && v.u.obj->type == ObjType::List;
     if (desc == "tuple")
         return v.isObj() && v.u.obj->type == ObjType::Tuple;
-    if (desc == "dict" || desc == "object" && false)
+    if (desc == "dict")
         return v.isObj() && v.u.obj->type == ObjType::Dict;
+    // "object" 是所有值的基类型：任何值都满足（之前写成
+    // `desc == "dict" || desc == "object" && false`，object 分支恒为假，
+    // 是段死代码，`x as object` 永远失败）。
+    if (desc == "object")
+        return true;
     if (desc == "set")
         return v.isObj() && v.u.obj->type == ObjType::Set;
     if (desc == "function")
@@ -4338,7 +4464,7 @@ void registerExceptionClasses(VM& vm) {
         ClassObj* c = made[d.name];
         if (d.parent[0]) {
             auto it = made.find(d.parent);
-            if (it != made.end()) c->bases.push_back(it->second);
+            if (it != made.end()) c->addBase(it->second);
         }
         vm.builtins[d.name] = Value(c);
     }

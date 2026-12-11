@@ -179,6 +179,30 @@ static Value jsonToValue(const json& j) {
 // ===========================================================================
 // json
 // ===========================================================================
+// JSON 嵌套深度预检。
+// nlohmann::json 的解析器对数组/对象是递归下降：10 万层嵌套的 "[[[[…" 会
+// 直接把 C++ 栈打穿（SIGSEGV，且无法被脚本捕获）。Python 的 json 模块同样
+// 会在这种情况抛 RecursionError，这里提前给出可读的 JSONDecodeError。
+static void checkJsonDepth(const std::string& s, int maxDepth = 1000) {
+    int depth = 0;
+    bool inStr = false, esc = false;
+    for (char c : s) {
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') { inStr = true; continue; }
+        if (c == '[' || c == '{') {
+            if (++depth > maxDepth)
+                throw RuntimeError(strfmt("JSONDecodeError: 嵌套层数超过上限 ", maxDepth));
+        } else if (c == ']' || c == '}') {
+            if (depth > 0) depth--;
+        }
+    }
+}
+
 static ModuleObj* modJson(VM& vm) {
     auto* m = new ModuleObj("json");
     vm.registerBuiltinInModule(m, "dumps", [](VM&, CallArgs& a) -> Value {
@@ -201,6 +225,7 @@ static ModuleObj* modJson(VM& vm) {
     });
     vm.registerBuiltinInModule(m, "loads", [](VM&, CallArgs& a) -> Value {
         std::string s = strValue(arg(a, 0, "s"));
+        checkJsonDepth(s);
         try {
             return jsonToValue(json::parse(s));
         } catch (std::exception& e) {
@@ -215,6 +240,7 @@ static ModuleObj* modJson(VM& vm) {
             char buf[4096]; size_t n;
             while ((n = fread(buf, 1, sizeof buf, fo->fp)) > 0) data.append(buf, n);
         } else data = strValue(f);
+        checkJsonDepth(data);
         try { return jsonToValue(json::parse(data)); }
         catch (std::exception& e) { throw RuntimeError(strfmt("JSONDecodeError: ", e.what())); }
     });
@@ -288,7 +314,7 @@ static std::string hashDigest(HKind kind, const std::string& s) {
 }
 static Value makeHashObject(ClassObj* cls, HKind kind, const std::string& init) {
     auto* inst = new InstanceObj();
-    inst->cls = cls;
+    inst->setClass(cls);
     auto state = std::make_shared<std::string>(init);
     auto digest = [kind, state]() { return hashDigest(kind, *state); };
     auto add = [&](const char* n, NativeFunction f) {
@@ -997,16 +1023,26 @@ static ModuleObj* modStruct(VM& vm) {
             else codes += c;
         }
         size_t off = 0;
+        // 长度校验：此前完全没有边界检查，struct.unpack(">Q", "a") 会从堆上
+        // 越界读 8 字节并返回垃圾值（实测 [6989586621679009792]）。
+        auto require = [&](size_t n) {
+            if (n > buf.size() || off > buf.size() - n)
+                throw RuntimeError(strfmt("struct.error: 缓冲区不足（需要 ", off + n,
+                                          " 字节，实际 ", buf.size(), " 字节）"));
+        };
         auto get16 = [&]() -> uint16_t {
+            require(2);
             uint16_t v = big ? (uint16_t)((uint8_t)buf[off] << 8 | (uint8_t)buf[off+1])
                              : (uint16_t)((uint8_t)buf[off] | (uint8_t)buf[off+1] << 8);
             off += 2; return v; };
         auto get32 = [&]() -> uint32_t {
+            require(4);
             uint32_t v = 0;
             for (int i = 0; i < 4; i++)
                 v |= (uint32_t)(uint8_t)buf[off + i] << ((big ? 3 - i : i) * 8);
             off += 4; return v; };
         auto get64 = [&]() -> uint64_t {
+            require(8);
             uint64_t v = 0;
             for (int i = 0; i < 8; i++)
                 v |= (uint64_t)(uint8_t)buf[off + i] << ((big ? 7 - i : i) * 8);
@@ -1022,13 +1058,13 @@ static ModuleObj* modStruct(VM& vm) {
             if (i >= codes.size()) break;
             c = codes[i];
             if (count == 0) count = 1;
-            if (c == 's') { out.push_back(Value(new StrObj(buf.substr(off, count)))); off += count; }
-            else if (c == 'c') { out.push_back(Value(new StrObj(std::string(1, buf[off])))); off += 1; }
-            else if (c == '?') { out.push_back(Value((uint8_t)buf[off] != 0)); off += 1; }
+            if (c == 's') { require((size_t)count); out.push_back(Value(new StrObj(buf.substr(off, count)))); off += count; }
+            else if (c == 'c') { require(1); out.push_back(Value(new StrObj(std::string(1, buf[off])))); off += 1; }
+            else if (c == '?') { require(1); out.push_back(Value((uint8_t)buf[off] != 0)); off += 1; }
             else for (int k = 0; k < count; k++) {
                 switch (c) {
-                    case 'b': out.push_back(Value((int64_t)(int8_t)buf[off++])); break;
-                    case 'B': out.push_back(Value((int64_t)(uint8_t)buf[off++])); break;
+                    case 'b': require(1); out.push_back(Value((int64_t)(int8_t)buf[off++])); break;
+                    case 'B': require(1); out.push_back(Value((int64_t)(uint8_t)buf[off++])); break;
                     case 'h': out.push_back(Value((int64_t)(int16_t)get16())); break;
                     case 'H': out.push_back(Value((int64_t)get16())); break;
                     case 'i': case 'l': out.push_back(Value((int64_t)(int32_t)get32())); break;
@@ -1134,7 +1170,7 @@ static ModuleObj* modPathlib(VM& vm) {
     auto makePath = [&](VM&, CallArgs& a) -> Value {
         std::string path = strValue(arg(a, 0, "path"));
         auto* inst = new InstanceObj();
-        inst->cls = pathCls.cls;
+        inst->setClass(pathCls.cls);
         auto state = std::make_shared<std::string>(path);
         auto add = [&](const char* n, NativeFunction f) {
             auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f);
@@ -1221,7 +1257,7 @@ static ModuleObj* modCollections(VM& vm) {
             for (auto& [k, v] : *counts) if (eqValues(vm, k, x)) { v = Value(v.u.i + 1); found = true; break; }
             if (!found) counts->push_back({x, Value((int64_t)1)});
         }
-        auto* inst = new InstanceObj(); inst->cls = counterCls.cls;
+        auto* inst = new InstanceObj(); inst->setClass(counterCls.cls);
         auto add = [&](const char* n, NativeFunction f) {
             auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->setAttr(internUid(n), Value(fn)); };
         add("get", [counts, &vm](VM&, CallArgs& a) -> Value {
@@ -1257,7 +1293,7 @@ static ModuleObj* modCollections(VM& vm) {
         auto items = std::make_shared<std::deque<Value>>(init.begin(), init.end());
         int64_t maxlen = a.has("maxlen") ? (int64_t)num(a.get("maxlen", 1)) : -1;
         while (maxlen > 0 && (int64_t)items->size() > maxlen) items->pop_front();
-        auto* inst = new InstanceObj(); inst->cls = dequeCls.cls;
+        auto* inst = new InstanceObj(); inst->setClass(dequeCls.cls);
         auto add = [&](const char* n, NativeFunction f) {
             auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->setAttr(internUid(n), Value(fn)); };
         auto trim = [items, maxlen](bool fromBack) {
@@ -1696,7 +1732,7 @@ static ModuleObj* modDatetime(VM& vm) {
             t = mktime(&tmv);
         }
         auto tsp = std::make_shared<time_t>(t);
-        auto* inst = new InstanceObj(); inst->cls = withTime ? dtCls.cls : dateCls.cls;
+        auto* inst = new InstanceObj(); inst->setClass(withTime ? dtCls.cls : dateCls.cls);
         auto add = [&](const char* n, NativeFunction f) {
             auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->setAttr(internUid(n), Value(fn)); };
         // 字段作为属性（Python datetime 风格：dt.year 而非 dt.year()）
@@ -1726,7 +1762,7 @@ static ModuleObj* modDatetime(VM& vm) {
     vm.registerBuiltinInModule(m, "timedelta", [](VM&, CallArgs& a) -> Value {
         double days = num(arg(a, 0, "days")), seconds = num(arg(a, 1, "seconds"));
         auto secs = std::make_shared<double>(days * 86400 + seconds);
-        auto* inst = new InstanceObj(); inst->cls = tdCls.cls;
+        auto* inst = new InstanceObj(); inst->setClass(tdCls.cls);
         auto add = [&](const char* n, NativeFunction f) {
             auto* fn = new FuncObj(); fn->name = n; fn->native = std::move(f); inst->setAttr(internUid(n), Value(fn)); };
         add("total_seconds", [secs](VM&, CallArgs&) -> Value { return Value(*secs); });

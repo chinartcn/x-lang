@@ -88,6 +88,15 @@ void Compiler::emitConst(Gen& g, const FieldValue& v) {
 }
 
 // ---------------------------------------------------------------- 常量折叠
+// 与运行时 obj.cpp 的 wrapXxx 同义：有符号溢出是 UB，折叠阶段也必须用
+// 无符号位模式算，否则「折叠结果」与「运行结果」会不一致。
+static inline int64_t foldWrapAdd(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline int64_t foldWrapSub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+static inline int64_t foldWrapMul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+static inline int64_t foldWrapNeg(int64_t a)            { return (int64_t)(0u - (uint64_t)a); }
+static inline int64_t foldWrapShl(int64_t a, int64_t n) { return (int64_t)((uint64_t)a << (unsigned)n); }
+static constexpr int64_t kFoldIntMin = (int64_t)(-9223372036854775807LL - 1);
+
 static bool foldBinOp(int64_t op, const FieldValue& a, const FieldValue& b, FieldValue& out) {
     auto asNum = [](const FieldValue& v, double& d, bool& isInt, int64_t& i) -> bool {
         if (auto* p = std::get_if<int64_t>(&v)) { d = (double)*p; isInt = true; i = *p; return true; }
@@ -102,19 +111,35 @@ static bool foldBinOp(int64_t op, const FieldValue& a, const FieldValue& b, Fiel
     if (!asNum(a, da, ia, na) || !asNum(b, db, ib, nb)) return false;
     bool bothInt = ia && ib;
     switch (op) {
-        case Add: if (bothInt) { out = na + nb; return true; } out = da + db; return true;
-        case Sub: if (bothInt) { out = na - nb; return true; } out = da - db; return true;
-        case Mult: if (bothInt) { out = na * nb; return true; } out = da * db; return true;
+        case Add: if (bothInt) { out = foldWrapAdd(na, nb); return true; } out = da + db; return true;
+        case Sub: if (bothInt) { out = foldWrapSub(na, nb); return true; } out = da - db; return true;
+        case Mult: if (bothInt) { out = foldWrapMul(na, nb); return true; } out = da * db; return true;
         case Div:
             if (db == 0) return false;
             out = da / db; return true;
         case FloorDiv:
             if (db == 0) return false;
-            if (bothInt) { out = (int64_t)floor((double)na / (double)nb); return true; }
+            if (bothInt) {
+                // 曾经走 double：9223372036854775807 // 3 折叠出 …432，
+                // 运行期却是 …602（差 170）—— 63 位整数放不进 double 的 53 位尾数。
+                // 必须用整数除法 + 向负无穷修正。
+                if (nb == -1) {
+                    // INT64_MIN // -1 溢出：不折叠，交给运行时报 OverflowError，
+                    // 顺便避开 C++ 里的 SIGFPE。
+                    if (na == kFoldIntMin) return false;
+                    out = foldWrapNeg(na); return true;
+                }
+                int64_t q = na / nb;
+                if ((na % nb != 0) && ((na < 0) != (nb < 0))) q--;
+                out = q; return true;
+            }
             out = floor(da / db); return true;
         case Mod:
             if (db == 0) return false;
             if (bothInt) {
+                // na % -1 恒为 0；先前这里只判 db==0，INT64_MIN % -1 会让
+                // **编译器进程** SIGFPE（rc=136），一个源文件即可打死编译器。
+                if (nb == -1) { out = (int64_t)0; return true; }
                 int64_t r = na % nb;
                 if (r != 0 && ((r < 0) != (nb < 0))) r += nb;
                 out = r; return true;
@@ -136,7 +161,7 @@ static bool foldBinOp(int64_t op, const FieldValue& a, const FieldValue& b, Fiel
                 if (!overflow) { out = r; return true; }
               }
               out = pow(da, db); return true;
-        case LShift: if (bothInt && nb >= 0 && nb < 63) { out = na << nb; return true; } return false;
+        case LShift: if (bothInt && nb >= 0 && nb < 63) { out = foldWrapShl(na, nb); return true; } return false;
         case RShift: if (bothInt && nb >= 0 && nb < 63) { out = na >> nb; return true; } return false;
         case BitAnd: if (bothInt) { out = na & nb; return true; } return false;
         case BitOr: if (bothInt) { out = na | nb; return true; } return false;
@@ -157,7 +182,8 @@ static bool foldUnary(int64_t op, const FieldValue& a, FieldValue& out) {
         return true;
     }
     if (op == UAdd || op == USub) {
-        if (auto* p = std::get_if<int64_t>(&a)) { out = op == UAdd ? *p : -*p; return true; }
+        // -INT64_MIN 是有符号溢出 UB：用位模式取负，得到确定的补码结果
+        if (auto* p = std::get_if<int64_t>(&a)) { out = op == UAdd ? *p : foldWrapNeg(*p); return true; }
         if (auto* p = std::get_if<double>(&a)) { out = op == UAdd ? *p : -*p; return true; }
         return false;
     }
@@ -620,12 +646,15 @@ void Compiler::assignIRIndices(FnCtx* ctx) {
     if (auto* fd = dynamic_cast<FunctionDef*>(ctx->node)) {
         f.n_params = (uint16_t)ctx->scope->params.size();
         if (ctx->parentScopeCtx && ctx->parentScopeCtx->isClassBody) f.flags |= FF_METHOD;
-        // *args / **kwargs：最后一个（/倒数第二个）参数为可变参数
+        // *args / **kwargs：两者可以同时出现（def g(a, *b, **c)），
+        // 因此必须分别扫描所有形参 —— 之前只看 args.back()，
+        // `def g(a, *b, **c)` 会丢掉 FF_VARARG，g(1,2,3) 被误报「最多 2 个参数」。
         if (auto* args = dynamic_cast<arguments*>(fd->args)) {
-            if (!args->args.empty()) {
-                auto* last = dynamic_cast<arg*>(args->args.back());
-                if (last && last->vararg) f.flags |= FF_VARARG;
-                if (last && last->kwargs) f.flags |= FF_KWARGS;
+            for (auto* a : args->args) {
+                auto* aa = dynamic_cast<arg*>(a);
+                if (!aa) continue;
+                if (aa->vararg) f.flags |= FF_VARARG;
+                if (aa->kwargs) f.flags |= FF_KWARGS;
             }
         }
     }
@@ -1597,8 +1626,11 @@ void Compiler::genStmt(AST* node, Gen& g) {
             emit(g, OP_LOAD_GLOBAL); emitU32(g, prog.addName("sleep1ms"));
             emit(g, OP_CALL); emitU16(g, 0); emitU16(g, 0);
             emit(g, OP_POP);
-            emit(g, OP_JUMP);
-            emitI32(g, (int32_t)((int64_t)loopStart - (int64_t)(g.code.size())));
+            // 必须走 patchTo：它按 "operandPos+4" 为基准算相对偏移。
+            // 手算 loopStart - code.size() 少 3 字节，落点会偏到首条指令中间，
+            // 第一次重试就执行错位字节（未定义行为）。
+            size_t backJmp = emitJump(g, OP_JUMP);
+            patchTo(g, backJmp, loopStart);
         }
         size_t end = g.code.size();
         for (auto e : endJumps) patchTo(g, e, end);
@@ -1652,6 +1684,15 @@ void Compiler::genStmt(AST* node, Gen& g) {
         for (auto e : endJumps) patchTo(g, e, end);
         for (auto b : lc.breakJumps) patchTo(g, b, end);
         g.loops.pop_back();
+        // switch 里的 continue 作用于外层循环：把收集到的 continueJumps
+        // 转交给外层（此前从不回填 → continue 变成 no-op，循环体继续往下走）。
+        if (!lc.continueJumps.empty()) {
+            if (g.loops.empty())
+                for (auto j : lc.continueJumps) patchTo(g, j, end);   // 没有外层循环：等同 break
+            else
+                for (auto j : lc.continueJumps)
+                    g.loops.back()->continueJumps.push_back(j);
+        }
         return;
     }
 
@@ -1696,7 +1737,12 @@ void Compiler::genStmt(AST* node, Gen& g) {
         // 标签附着循环：编译循环前设置 pendingLabel
         std::string saved = g.pendingLabel;
         g.pendingLabel = s->label;
-        if (s->body) genStmt(s->body, g);
+        if (!s->stmts.empty()) {
+            // 缩进块：整块编译（标签给块内第一条循环用，其余语句照常执行）
+            for (auto* st : s->stmts) genStmt(st, g);
+        } else if (s->body) {
+            genStmt(s->body, g);
+        }
         g.pendingLabel = saved;
         return;
     }

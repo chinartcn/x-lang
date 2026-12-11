@@ -86,6 +86,18 @@ struct Value {
     explicit Value(double v) : tag(TAG_FLOAT) { u.d = v; }
     explicit Value(Obj* o) : tag(TAG_OBJ) { u.obj = o; }
 
+    // 从「借用」的裸指针构造（自动 incref，接 handing over 一份新引用）。
+    //
+    // Value(Obj*) 是**接管**语义（不 incref）：它假定调用方已经持有一份
+    // 属于自己的引用并且正在转移所有权。如果指针是从别处读出来的
+    // （InstanceObj::cls、ClassObj::bases[i]、容器内部元素……），那就是借用，
+    // 直接塞进 Value 会在 Value 析构时多减一次引用计数 → 悬垂指针 / UAF。
+    // 这类地方一律改用 Value::acquire()。
+    static Value acquire(Obj* o) {
+        if (o) o->incref();
+        return Value(o);
+    }
+
     // 引用计数管理
     Value(const Value& o) : tag(o.tag), u(o.u) { if (tag == TAG_OBJ) u.obj->incref(); }
     Value(Value&& o) noexcept : tag(o.tag), u(o.u) { o.tag = TAG_NONE; o.u.i = 0; }

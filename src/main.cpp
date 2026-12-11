@@ -9,6 +9,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fstream>
+#include <new>
+#include <exception>
 
 using namespace lax;
 
@@ -178,6 +180,13 @@ static void printSourceLine(const std::string& filename, int targetLine, int tar
     }
     if (ln != targetLine) return;
     if (!line.empty() && line.back() == '\r') line.pop_back();
+    // 超长行（压缩过的 JSON / 生成的表格）会把整条错误信息冲没，
+    // 截断到 200 字符；列号相应夹到截断点，避免 caret 跑到屏幕外。
+    static const size_t kMaxShow = 200;
+    if (line.size() > kMaxShow) {
+        line = line.substr(0, kMaxShow - 3) + "...";
+        if (targetCol > (int)kMaxShow) targetCol = (int)kMaxShow;
+    }
     std::string num = std::to_string(targetLine);
     std::string pad(num.size(), ' ');
     fprintf(stderr, "  %s | %s\n", num.c_str(), line.c_str());
@@ -306,6 +315,17 @@ int main(int argc, char** argv) {
             return 1;
         } catch (XError& e) {
             printRuntimeError(vm, "运行时错误", e.what());
+            samplerStop();
+            return 1;
+        } catch (std::bad_alloc&) {
+            // 大分配（如 [0]*1e8 在 ulimit 下）过去直接 std::terminate → rc=134，
+            // 脚本层面看不到任何信息。转成可读的 MemoryError。
+            printRuntimeError(vm, "运行时错误", "MemoryError: 内存不足");
+            samplerStop();
+            return 1;
+        } catch (std::exception& e) {
+            // 兜底：任何未预期的 C++ 异常都要变成一条正常报错，不能让进程 abort
+            printRuntimeError(vm, "运行时错误", std::string("内部错误: ") + e.what());
             samplerStop();
             return 1;
         }

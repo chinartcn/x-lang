@@ -1,5 +1,7 @@
 // lexer.cpp - x-lang 分词器实现
 #include "lexer.h"
+#include <cerrno>
+#include <cstdlib>
 
 namespace lax {
 
@@ -43,6 +45,18 @@ Token Lexer::readNumber() {
     int64_t intVal = 0;
     double floatVal = 0;
 
+    // strtoull 溢出时返回 ULLONG_MAX 并置 errno=ERANGE。
+    // 之前完全不查 errno：18446744073709551616 / 0xFFFF…F 这类字面量
+    // 会静默变成 -1（或 0x7FFF…），脚本拿到一个完全不相干的值。
+    auto parseUInt = [&](const std::string& digits, int base) -> int64_t {
+        errno = 0;
+        char* endp = nullptr;
+        unsigned long long v = strtoull(digits.c_str(), &endp, base);
+        if (errno == ERANGE || v > 0x7FFFFFFFFFFFFFFFULL)
+            err("整数常量超出 64 位有符号范围: " + digits);
+        return (int64_t)v;
+    };
+
     auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
     auto isHex = [&](char c) {
         return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
@@ -56,7 +70,7 @@ Token Lexer::readNumber() {
             advance();
         }
         if (digits.empty()) err("无效的十六进制数字");
-        intVal = (int64_t)strtoull(digits.c_str(), nullptr, 16);
+        intVal = parseUInt(digits, 16);
     } else if (cur() == '0' && (peek() == 'o' || peek() == 'O')) {
         text += "0o"; advance(); advance();
         std::string digits;
@@ -65,7 +79,7 @@ Token Lexer::readNumber() {
             advance();
         }
         if (digits.empty()) err("无效的八进制数字");
-        intVal = (int64_t)strtoull(digits.c_str(), nullptr, 8);
+        intVal = parseUInt(digits, 8);
     } else if (cur() == '0' && (peek() == 'b' || peek() == 'B')) {
         text += "0b"; advance(); advance();
         std::string digits;
@@ -74,7 +88,7 @@ Token Lexer::readNumber() {
             advance();
         }
         if (digits.empty()) err("无效的二进制数字");
-        intVal = (int64_t)strtoull(digits.c_str(), nullptr, 2);
+        intVal = parseUInt(digits, 2);
     } else {
         std::string num;
         while (!atEof() && (isDigit(cur()) || cur() == '_')) {
@@ -113,7 +127,7 @@ Token Lexer::readNumber() {
         }
         if (num.empty()) err("无效的数字");
         if (isFloat) floatVal = strtod(num.c_str(), nullptr);
-        else intVal = (int64_t)strtoull(num.c_str(), nullptr, 10);
+        else intVal = parseUInt(num, 10);
         text = num;
     }
 

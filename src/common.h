@@ -60,6 +60,14 @@ struct RuntimeError : XError {
         : XError(msg, file, l, c) {}
 };
 
+// 生成器耗尽信号（内部专用，不会呈现给脚本）。
+// 必须与 RuntimeError 区分开：过去 OP_AWAIT / 迭代器用 `catch (XError&)`
+// 冒充 StopIteration，结果生成器体内真实的 RuntimeError 被当成"迭代结束"
+// 静默吞掉（for 循环悄悄少跑几轮，await 返回旧值）。
+struct StopIterationSignal : RuntimeError {
+    StopIterationSignal() : RuntimeError("StopIteration") {}
+};
+
 // 工具：字符串格式化
 template <typename... Args>
 std::string strfmt(Args&&... args) {

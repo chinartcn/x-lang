@@ -312,6 +312,7 @@ public:
         topAddr(T1);
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         callC((const void*)&lax_jit_truthy, SLJIT_ARGS2(W, W, W));
+        jumpIfImm(SLJIT_SIG_LESS, SLJIT_R0, 0, 0, errLabel);   // -1 → 错误出口
         jumpIfImm(ifTrue ? SLJIT_NOT_EQUAL : SLJIT_EQUAL, SLJIT_R0, 0, 0, target);
         // 未命中：丢弃栈顶（释放引用并清空槽）
         topAddr(T0);
@@ -556,6 +557,9 @@ public:
             op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
             callC((const void*)&lax_jit_truthy_pop, SLJIT_ARGS2(W, W, W));
             op1(SLJIT_MOV, dst, 0, SLJIT_R0, 0);
+            // 助手返回 -1 表示出错（如 __bool__ 内 raise）：必须走错误出口，
+            // 否则会被当成「真」继续执行，错误信息被吞掉。
+            jumpIfImm(SLJIT_SIG_LESS, dst, 0, 0, errLabel);
             return;
         }
         load64(T1, T0, 0);
@@ -569,6 +573,7 @@ public:
         op1(SLJIT_MOV, SLJIT_R0, 0, R_VM, 0);
         callC((const void*)&lax_jit_truthy_pop, SLJIT_ARGS2(W, W, W));
         op1(SLJIT_MOV, dst, 0, SLJIT_R0, 0);
+        jumpIfImm(SLJIT_SIG_LESS, dst, 0, 0, errLabel);   // -1 → 错误出口
         jump(lDone);
 
         bind(lBool);
@@ -764,6 +769,9 @@ public:
         if (k == BK_MOD || k == BK_FLOORDIV) {
             // 除零 → 交给助手（产生正确的错误信息）
             jumpIfImm(SLJIT_EQUAL, T3, 0, 0, helperL);
+            // 除数为 -1 → 交给助手：SLJIT_DIVMOD_SW 在 INT64_MIN / -1 上是有符号
+            // 溢出（SLJIT 文档明确标注 UB），x86 直接 SIGFPE。助手里有特判。
+            jumpIfImm(SLJIT_EQUAL, T3, 0, -1, helperL);
             // q = a / b（截断），r = a % b
             op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
             op1(SLJIT_MOV, SLJIT_R1, 0, T3, 0);

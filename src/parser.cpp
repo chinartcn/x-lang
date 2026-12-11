@@ -130,7 +130,8 @@ std::vector<AST*> Parser::parseStatement() {
             auto stmts = parseStmtList();
             expectType(TokType::DEDENT, "块结束");
             if (stmts.empty()) err("标签块不能为空");
-            lab->body = stmts[0];
+            // 整块作为 body 保留（原来只取 stmts[0]，块内其余语句被静默丢掉）
+            lab->stmts = stmts;
         } else {
             auto stmts = parseStatement();
             if (!stmts.empty()) lab->body = stmts[0];
@@ -1454,20 +1455,25 @@ AST* Parser::parseSelect() {
             pos++;
             sc->isRecv = true;
             sc->chan = parseTest();
-        } else if (checkOp("<-")) {
-            pos++;
-            sc->isRecv = true;
-            sc->chan = parseTest();
         } else if (auto* cr = dynamic_cast<ChanRecv*>(lhs)) {
             // case <-ch:（parseTest 已把 <-ch 解析为 ChanRecv）
             sc->isRecv = true;
             sc->chan = cr->chan;
-        } else {
-            if (!checkOp("<-")) err("select case 需要 <- 形式");
+        } else if (auto* cs = dynamic_cast<ChanSend*>(lhs)) {
+            // case ch <- v:（parseTest 已经把整条解析成 ChanSend）
+            sc->isRecv = false;
+            sc->chan = cs->chan;
+            sc->value = cs->value;
+        } else if (checkOp("<-")) {
+            // case ch <- v: 发送分支。
+            // 这里必须先判断 lhs 是不是 ChanRecv —— 否则 `ch <- v` 会被当成
+            // 「接收 v」，方向丢掉，运行时报「不是通道」。
             pos++;
             sc->isRecv = false;
             sc->chan = lhs;
             sc->value = parseTest();
+        } else {
+            err("select case 需要 <- 形式");
         }
         sc->body = parseBlock();
         n->cases.push_back(sc);

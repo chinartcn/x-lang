@@ -22,6 +22,12 @@ static Value argAt(CallArgs& a, int i, const char* name) {
     return a.get(name, i, Value());
 }
 
+// hex/oct/bin 的符号前缀（Python 语义：hex(-1) == "-0x1"）
+// 之前一律按无符号打印，hex(-1) 会得到 0xffffffffffffffff。
+static std::string negPrefix(int64_t v, const char* p) {
+    return v < 0 ? std::string("-") + p : std::string(p);
+}
+
 // exec/eval 的 globals 参数：接受 ModuleObj 或 dict（Python 风格命名空间）
 static ModuleObj* globalsFromValue(const Value& v) {
     if (!v.isObj()) return nullptr;
@@ -302,16 +308,45 @@ void registerBuiltins(VM& vm) {
         if (digits <= 0) return Value((int64_t)r);
         return Value(r);
     });
+    // 64 位模乘（逐位加倍）：不用 __int128，32 位目标也能编译。
+    // a,b < m ≤ 2^63-1 时 a<<1 与 r+a 都不会溢出 uint64。
+    static auto mulModU = [](uint64_t a, uint64_t b, uint64_t m) -> uint64_t {
+        a %= m; b %= m;
+        uint64_t r = 0;
+        while (b) {
+            if (b & 1) { r += a; if (r >= m) r -= m; }
+            a <<= 1; if (a >= m) a -= m;
+            b >>= 1;
+        }
+        return r;
+    };
     vm.registerBuiltin("pow", [](VM& vm2, CallArgs& a) -> Value {
         Value x = argAt(a, 0, "base"), y = argAt(a, 1, "exp");
-        CallArgs ca;
-        ca.pos.push_back(x);
-        ca.pos.push_back(y);
-        if (!a.pos.empty() && a.pos.size() >= 3) {
-            // pow(x, y, mod)
-            Value out;
-            binaryOpValues(OP_BINARY_POW, x, y, out, vm2);
-            return out;
+        // pow(x, y, mod)：三参数形式是模幂。
+        // 之前虽然识别出"有第三个参数"，但照样把 mod 丢掉直接算 x**y ——
+        // 结果和 pow(x,y) 完全一样，密码学/哈希里用 pow 取模的代码全错。
+        Value modV;
+        for (auto& [k, v] : a.kw)
+            if (k == "mod") { modV = v; break; }
+        if (modV.isNone() && a.pos.size() >= 3) modV = a.pos[2];
+        if (!modV.isNone()) {
+            if (!x.isInt() || !y.isInt() || !modV.isInt())
+                vm2.runtimeError("TypeError: pow(x, y, mod) 需要三个整数");
+            int64_t m = modV.u.i;
+            if (m == 0) vm2.runtimeError("ValueError: pow() 的 mod 不能为 0");
+            if (y.u.i < 0) vm2.runtimeError("ValueError: pow(x, y, mod) 不支持负指数");
+            uint64_t um = (uint64_t)(m < 0 ? -m : m);
+            uint64_t r = 1 % um;
+            uint64_t b = (uint64_t)x.u.i % um;
+            uint64_t e = (uint64_t)y.u.i;
+            while (e > 0) {
+                if (e & 1) r = mulModU(r, b, um);
+                b = mulModU(b, b, um);
+                e >>= 1;
+            }
+            int64_t out = (int64_t)r;
+            if (m < 0 && out != 0) out -= (int64_t)um;   // 负模数：结果取负
+            return Value(out);
         }
         Value out;
         binaryOpValues(OP_BINARY_POW, x, y, out, vm2);
@@ -354,7 +389,12 @@ void registerBuiltins(VM& vm) {
     });
     vm.registerBuiltin("sum", [](VM& vm2, CallArgs& a) -> Value {
         Value it = makeIterator(vm2, argAt(a, 0, "iterable"));
+        // sum(it, start) 的 start 之前被完全忽略（sum([[1],[2]], []) 这类
+        // 用列表做累加器的写法会直接报错或得到错值）。
         Value acc = Value((int64_t)0);
+        for (auto& [k, v] : a.kw)
+            if (k == "start") acc = v;
+        if (a.pos.size() >= 2) acc = a.pos[1];
         Value v;
         bool has = false;
         while (iterNext(vm2, it, v, has)) {
@@ -430,13 +470,14 @@ void registerBuiltins(VM& vm) {
         } else if (it.isObj() && it.u.obj->type == ObjType::Generator) {
             try {
                 return vm2.generatorNext(it.as<GeneratorObj>());
-            } catch (XError&) {
+            } catch (StopIterationSignal&) {
+                // 耗尽：有默认值就返回默认值，否则抛真正的 StopIteration 异常
                 if (a.pos.size() >= 2) return a.pos[1];
-                throw;
+                vm2.throwException(makeException("StopIteration", ""));
             }
         }
         if (a.pos.size() >= 2) return a.pos[1];
-        throw RuntimeError("StopIteration");
+        vm2.throwException(makeException("StopIteration", ""));
     });
     vm.registerBuiltin("all", [](VM& vm2, CallArgs& a) -> Value {
         Value it = makeIterator(vm2, argAt(a, 0, "iterable"));
@@ -471,9 +512,30 @@ void registerBuiltins(VM& vm) {
         }
         return Value((int64_t)0);
     });
-    vm.registerBuiltin("chr", [](VM&, CallArgs& a) -> Value {
-        int64_t c = argAt(a, 0, "i").u.i;
-        return Value(new StrObj(std::string(1, (char)c)));
+    vm.registerBuiltin("chr", [](VM& vm2, CallArgs& a) -> Value {
+        Value iv = argAt(a, 0, "i");
+        if (!iv.isInt()) vm2.runtimeError("TypeError: chr() 需要整数");
+        int64_t c = iv.u.i;
+        if (c < 0 || c > 0x10FFFF)
+            vm2.runtimeError(strfmt("ValueError: chr() 的参数超出范围: ", c));
+        // 编码成 UTF-8。之前直接 (char)c 截成单字节，chr(0x4E2D) 得到乱码，
+        // 而且对 >255 的值连长度都不对。
+        std::string out;
+        if (c < 0x80) out += (char)c;
+        else if (c < 0x800) {
+            out += (char)(0xC0 | (c >> 6));
+            out += (char)(0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            out += (char)(0xE0 | (c >> 12));
+            out += (char)(0x80 | ((c >> 6) & 0x3F));
+            out += (char)(0x80 | (c & 0x3F));
+        } else {
+            out += (char)(0xF0 | (c >> 18));
+            out += (char)(0x80 | ((c >> 12) & 0x3F));
+            out += (char)(0x80 | ((c >> 6) & 0x3F));
+            out += (char)(0x80 | (c & 0x3F));
+        }
+        return Value(new StrObj(out));
     });
     vm.registerBuiltin("ord", [](VM& vm2, CallArgs& a) -> Value {
         Value v = argAt(a, 0, "c");
@@ -484,21 +546,26 @@ void registerBuiltins(VM& vm) {
         }
         vm2.runtimeError("ord() 需要字符串");
     });
+    // hex/oct/bin 负数要输出 "-0x1" 而不是把补码当成无符号数打成 0xffff…
     vm.registerBuiltin("hex", [](VM&, CallArgs& a) -> Value {
+        int64_t i = argAt(a, 0, "i").u.i;
+        std::string s = negPrefix(i, "0x");
         char buf[32];
-        snprintf(buf, sizeof buf, "0x%llx", (unsigned long long)argAt(a, 0, "i").u.i);
-        return Value(new StrObj(buf));
+        snprintf(buf, sizeof buf, "%llx", (unsigned long long)(i < 0 ? -i : i));
+        return Value(new StrObj(s + buf));
     });
     vm.registerBuiltin("oct", [](VM&, CallArgs& a) -> Value {
+        int64_t i = argAt(a, 0, "i").u.i;
+        std::string s = negPrefix(i, "0o");
         char buf[32];
-        snprintf(buf, sizeof buf, "0o%llo", (unsigned long long)argAt(a, 0, "i").u.i);
-        return Value(new StrObj(buf));
+        snprintf(buf, sizeof buf, "%llo", (unsigned long long)(i < 0 ? -i : i));
+        return Value(new StrObj(s + buf));
     });
     vm.registerBuiltin("bin", [](VM&, CallArgs& a) -> Value {
         int64_t v = argAt(a, 0, "i").u.i;
         if (v == 0) return Value(new StrObj("0b0"));
-        std::string s = "0b";
-        uint64_t u = (uint64_t)v;
+        std::string s = negPrefix(v, "0b");
+        uint64_t u = (uint64_t)(v < 0 ? -v : v);
         bool started = false;
         for (int i = 63; i >= 0; i--) {
             bool bit = (u >> i) & 1;
@@ -967,40 +1034,50 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
         };
         setMod(m, "compile", vm.makeNative("compile", compileFn));
 
-        // 内部：编译（若给字符串则临时编译）
-        auto ensurePattern = [](VM&, const Value& v) -> PatternObj* {
-            if (v.isObj() && v.u.obj->type == ObjType::Pattern) return v.as<PatternObj>();
+        // 内部：取 PatternObj；若给的是字符串则临时编译一份。
+        //
+        // 返回 Value（而不是裸 PatternObj*）：临时编译出来的 PatternObj
+        // 带一个 std::regex，过去从没有释放过 —— re.search("a", s) 每调一次
+        // 泄漏一个 Pattern（20 万次失败匹配 RSS ~200MB）。交给 Value 管引用计数
+        // 之后，函数返回时自动回收。
+        auto ensurePattern = [](VM&, const Value& v) -> Value {
+            if (v.isObj() && v.u.obj->type == ObjType::Pattern) return v;
             auto* p = new PatternObj();
             p->pattern = strValue(v);
             try {
                 p->regex = new std::regex(p->pattern);
             } catch (std::regex_error& e) {
+                p->decref();
                 throw RuntimeError(strfmt("re.error: ", e.what()));
             }
-            return p;
+            return Value(p);
         };
-        auto toMatchObj = [](PatternObj* p, const std::string& subj, std::smatch* sm) -> Value {
-            auto* m2 = new RegexMatchObj();
-            m2->smatch = sm;
-            m2->subject = subj;
-            m2->pattern = p;
-            return Value(m2);
+        // 参数校验：过去 re.* 直接取 a.pos[0] / a.pos[1]，缺参就是 vector 越界
+        auto needArgs = [](CallArgs& a, size_t n, const char* who) {
+            if (a.pos.size() < n)
+                throw RuntimeError(strfmt("TypeError: re.", who, "() 需要 ", n, " 个参数，得到 ",
+                                          a.pos.size()));
         };
 
-        vm.registerBuiltinInModule(m, "match", [ensurePattern](VM& v, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(v, a.pos[0]);
-            return makeRegexMatch(p, strValue(a.pos[1]), 1);
+        vm.registerBuiltinInModule(m, "match", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+            needArgs(a, 2, "match");
+            Value pv = ensurePattern(v, a.pos[0]);
+            return makeRegexMatch(pv.as<PatternObj>(), strValue(a.pos[1]), 1);
         });
-        vm.registerBuiltinInModule(m, "search", [ensurePattern](VM& v, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(v, a.pos[0]);
-            return makeRegexMatch(p, strValue(a.pos[1]), 0);
+        vm.registerBuiltinInModule(m, "search", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+            needArgs(a, 2, "search");
+            Value pv = ensurePattern(v, a.pos[0]);
+            return makeRegexMatch(pv.as<PatternObj>(), strValue(a.pos[1]), 0);
         });
-        vm.registerBuiltinInModule(m, "fullmatch", [ensurePattern](VM& v, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(v, a.pos[0]);
-            return makeRegexMatch(p, strValue(a.pos[1]), 2);
+        vm.registerBuiltinInModule(m, "fullmatch", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+            needArgs(a, 2, "fullmatch");
+            Value pv = ensurePattern(v, a.pos[0]);
+            return makeRegexMatch(pv.as<PatternObj>(), strValue(a.pos[1]), 2);
         });
-        vm.registerBuiltinInModule(m, "findall", [ensurePattern](VM& v, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(v, a.pos[0]);
+        vm.registerBuiltinInModule(m, "findall", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+            needArgs(a, 2, "findall");
+            Value pv = ensurePattern(v, a.pos[0]);
+            PatternObj* p = pv.as<PatternObj>();
             std::string subj = strValue(a.pos[1]);
             auto* r = new ListObj();
             auto* re = static_cast<std::regex*>(p->regex);
@@ -1021,8 +1098,10 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             }
             return Value(r);
         });
-        vm.registerBuiltinInModule(m, "finditer", [ensurePattern](VM& v, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(v, a.pos[0]);
+        vm.registerBuiltinInModule(m, "finditer", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+            needArgs(a, 2, "finditer");
+            Value pv = ensurePattern(v, a.pos[0]);
+            PatternObj* p = pv.as<PatternObj>();
             std::string subj = strValue(a.pos[1]);
             auto* r = new ListObj();
             auto* re = static_cast<std::regex*>(p->regex);
@@ -1041,8 +1120,10 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             }
             return Value(r);
         });
-        vm.registerBuiltinInModule(m, "sub", [ensurePattern](VM& v, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(v, a.pos[0]);
+        vm.registerBuiltinInModule(m, "sub", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+            needArgs(a, 3, "sub");
+            Value pv = ensurePattern(v, a.pos[0]);
+            PatternObj* p = pv.as<PatternObj>();
             std::string repl = strValue(a.pos[1]);
             std::string subj = strValue(a.pos[2]);
             // 替换中 \1 组引用（简化：$1 或 \1）
@@ -1074,8 +1155,10 @@ ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
             result += subj.substr(last);
             return Value(new StrObj(result));
         });
-        vm.registerBuiltinInModule(m, "split", [ensurePattern](VM& v, CallArgs& a) -> Value {
-            PatternObj* p = ensurePattern(v, a.pos[0]);
+        vm.registerBuiltinInModule(m, "split", [ensurePattern, needArgs](VM& v, CallArgs& a) -> Value {
+            needArgs(a, 2, "split");
+            Value pv = ensurePattern(v, a.pos[0]);
+            PatternObj* p = pv.as<PatternObj>();
             std::string subj = strValue(a.pos[1]);
             auto* r = new ListObj();
             auto begin = std::sregex_token_iterator(subj.begin(), subj.end(),

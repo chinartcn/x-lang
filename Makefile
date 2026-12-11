@@ -164,7 +164,7 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	          tests/smoke.x tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
-	          tests/random_module.x tests/bytearray.x; do \
+	          tests/random_module.x tests/bytearray.x tests/fixes.x; do \
 		out=$$($(BUILD)/lax run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
@@ -177,6 +177,13 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	   && echo "$$out" | grep -q '3 |     return items\[3\]'; then \
 		echo "  [PASS] 回溯文件名与源码行"; \
 	else echo "  [FAIL] 回溯文件名与源码行: $$out"; exit 1; fi
+	@echo "== 编译期拒绝（必须报错，不能崩溃）=="
+	@# 超出 int64 的整数字面量必须在编译期被拒绝：过去 strtoull 溢出后静默变 -1，
+	@# 脚本拿到一个完全不相干的值。这里同时确认进程没有异常退出（rc 必须是 1）。
+	@out=$$($(BUILD)/lax run tests/fixes_overflow.x 2>&1); rc=$$?; \
+	if [ $$rc -eq 1 ] && echo "$$out" | grep -q '整数常量超出 64 位有符号范围'; then \
+		echo "  [PASS] 整数字面量溢出被拒绝"; \
+	else echo "  [FAIL] 整数字面量溢出检查: rc=$$rc $$out"; exit 1; fi
 	@echo "== JIT 一致性 =="
 	@# 三种模式必须逐字节一致：默认阈值 / 强制首调即编译（--jit-threshold 1，
 	@# 让每个函数都真正走 JIT 代码路径）/ 纯解释器。
@@ -185,7 +192,7 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	          tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
-	          tests/random_module.x tests/bytearray.x; do \
+	          tests/random_module.x tests/bytearray.x tests/fixes.x; do \
 		$(BUILD)/lax run --jit-threshold 1 $$t > /tmp/lax_jit_hot.txt 2>&1; \
 		$(BUILD)/lax run $$t > /tmp/lax_jit_on.txt 2>&1; \
 		$(BUILD)/lax run --no-jit $$t > /tmp/lax_jit_off.txt 2>&1; \
@@ -231,7 +238,12 @@ test-cross:
 test-san:
 	$(MAKE) clean
 	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=thread -g -O1" LDFLAGS="$(LDFLAGS) -fsanitize=thread"
-	@$(BUILD)/lax run tests/regression.x 2>&1 | grep -E "PASSED|WARNING: ThreadSanitizer" | head -20
+	@# regression.x 不带 go，过去 TSAN 门禁根本看不到并发问题；
+	@# concurrency_api.x / fixes.x 覆盖 goroutine、通道、并发 import。
+	@for t in tests/regression.x tests/concurrency_api.x tests/fixes.x; do \
+		echo "  -- TSAN $$t"; \
+		$(BUILD)/lax run $$t 2>&1 | grep -E "PASSED|WARNING: ThreadSanitizer" | head -20; \
+	done
 	@$(MAKE) clean >/dev/null
 	@$(MAKE) >/dev/null
 
@@ -239,7 +251,10 @@ test-san:
 test-asan:
 	$(MAKE) clean
 	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=address,undefined -g -O1" LDFLAGS="$(LDFLAGS) -fsanitize=address,undefined"
-	@$(BUILD)/lax run tests/regression.x 2>&1 | grep -E "PASSED|ERROR: AddressSanitizer|runtime error" | head -20
+	@for t in tests/regression.x tests/concurrency_api.x tests/fixes.x; do \
+		echo "  -- ASAN $$t"; \
+		$(BUILD)/lax run $$t 2>&1 | grep -E "PASSED|ERROR: AddressSanitizer|runtime error" | head -20; \
+	done
 	@$(MAKE) clean >/dev/null
 	@$(MAKE) >/dev/null
 

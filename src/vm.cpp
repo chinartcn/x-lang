@@ -79,6 +79,10 @@ struct FrameHold {
 
 // 活动帧（每线程独立——goroutine 支持）
 thread_local std::vector<Frame*> VM::callStack;
+thread_local int VM::callDepth = 0;
+thread_local std::string VM::lastBacktrace;
+thread_local std::string VM::lastErrorFile;
+thread_local int VM::lastErrorLine = 0;
 // 当前程序（每线程独立——见 vm.h 的说明）
 thread_local const IRProgram* VM::prog = nullptr;
 // goroutine 标志（每线程独立）；主线程初值 false，子线程在入口置 true
@@ -88,7 +92,22 @@ VM::VM() {
     registerBuiltins(*this);
     jit = std::make_unique<JitEngine>();
 }
+void VM::joinAllTasks() {
+    std::vector<std::shared_ptr<TaskState>> ts;
+    {
+        std::lock_guard<std::mutex> lk(taskMu);
+        ts.swap(liveTasks);
+    }
+    for (auto& st : ts) {
+        if (!st) continue;
+        std::unique_lock<std::mutex> lk(st->mu);
+        st->cv.wait(lk, [&] { return st->done; });
+    }
+}
+
 VM::~VM() {
+    // 必须先等 goroutine 全部结束：它们持有本 VM 的裸指针
+    joinAllTasks();
     for (auto* r : jitRegions) {
         // 由 JIT 模块释放（munmap）
         (void)r;
@@ -138,6 +157,10 @@ static std::string displayPath(const std::string& p) {
 std::string VM::backtrace() {
     std::string out;
     bool innermost = true;
+    // 深递归（2000 层）时逐帧打印会刷出几十万字符，把真正的错误信息冲没。
+    // 只保留最内层 8 层 + 最外层 8 层，中间折叠成一行。
+    const size_t kKeepHead = 8, kKeepTail = 8;
+    std::vector<std::string> lines;
     for (auto it = callStack.rbegin(); it != callStack.rend(); ++it) {
         Frame* f = *it;
         if (!f || !f->fn) continue;
@@ -158,10 +181,17 @@ std::string VM::backtrace() {
         if (f->module && !f->module->path.empty()) file = f->module->path;
         file = displayPath(file);
         if (innermost) { lastErrorFile = file; lastErrorLine = lineNo; innermost = false; }
-        out += strfmt("  File \"", file,
-                      "\", line ", std::to_string(lineNo),
-                      ", in ", fnName, "\n");
+        lines.push_back(strfmt("  File \"", file,
+                               "\", line ", std::to_string(lineNo),
+                               ", in ", fnName, "\n"));
     }
+    if (lines.size() <= kKeepHead + kKeepTail + 1) {
+        for (auto& l : lines) out += l;
+        return out;
+    }
+    for (size_t i = 0; i < kKeepHead; i++) out += lines[i];
+    out += strfmt("  ... 省略 ", std::to_string(lines.size() - kKeepHead - kKeepTail), " 层 ...\n");
+    for (size_t i = lines.size() - kKeepTail; i < lines.size(); i++) out += lines[i];
     return out;
 }
 
@@ -812,7 +842,7 @@ Value VM::execute(Frame& frame) {
                     for (auto& b : bases) {
                         if (b.isObj() && b.u.obj->type == ObjType::Class) {
                             auto* bc = b.as<ClassObj>();
-                            cls->bases.push_back(bc);
+                            cls->addBase(bc);
                             if (bc->isInterface) cls->interfaces.push_back(bc->name);
                             if (bc->isException) cls->isException = true;
                         }
@@ -1126,6 +1156,13 @@ Value VM::execute(Frame& frame) {
                         // 结构化并发：创建带共享状态的任务，go 返回可 join 的句柄。
                         // 共享状态由 shared_ptr 持有，句柄丢弃也不影响任务完成。
                         auto state = std::make_shared<TaskState>();
+                        {
+                            // 登记，供 ~VM 等待；顺手清掉已完成的历史任务
+                            std::lock_guard<std::mutex> lk(taskMu);
+                            for (size_t i = liveTasks.size(); i-- > 0;)
+                                if (!liveTasks[i] || liveTasks[i]->done) liveTasks.erase(liveTasks.begin() + i);
+                            liveTasks.push_back(state);
+                        }
                         auto* task = new TaskObj(state);
                         // prog 是 thread_local：必须在创建线程里取出当前值，
                         // 再带进子线程（见 vm.h）。
@@ -1171,7 +1208,9 @@ Value VM::execute(Frame& frame) {
                         Value last;
                         try {
                             while (true) last = generatorNext(g);
-                        } catch (XError&) { /* StopIteration */ }
+                        } catch (StopIterationSignal&) { /* 正常耗尽 */ }
+                          // 只接住 StopIterationSignal：生成器体内真正的运行时
+                          // 错误必须照常向上抛（之前 catch(XError&) 会吞掉它）
                         push(last);
                     } else {
                         push(v);   // 非协程直接返回
@@ -1203,7 +1242,8 @@ Value VM::execute(Frame& frame) {
                     return Value();
                 }
                 default:
-                    callStack.pop_back();
+                    // 不要在这里 pop：下面的 catch(RuntimeError&) 会再 pop 一次，
+                    // 导致多弹一层（回溯里留下悬垂 Frame*），callStack 为空时更是 UB
                     throw RuntimeError(strfmt("未知指令: ", (int)op));
             }
         }
@@ -1361,7 +1401,7 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                 if (n == "Integer" || n == "Double" || n == "Boolean" || n == "String") {
                     // 装箱构造：Integer(7) → Instance{attrs.value=标量}
                     auto* inst = new InstanceObj();
-                    inst->cls = cls;
+                    inst->setClass(cls);
                     Value arg = args.pos.empty() ? Value() : args.pos[0];
                     if (n == "Integer") {
                         if (arg.isInt()) inst->setAttr(internUid("value"), arg);
@@ -1433,7 +1473,7 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
             // 用户类：创建实例 + __init__
             {
                 auto* inst = new InstanceObj();
-                inst->cls = cls;
+                inst->setClass(cls);
                 Value self(inst);
                 // 查找 __init__
                 std::function<bool(ClassObj*)> findInit = [&](ClassObj* c) -> bool {
@@ -1551,8 +1591,20 @@ static void checkGenericConstraints(VM& vm, const IRFunc& irf, CallArgs& args) {
     }
 }
 
+// 调用深度计数（RAII：异常展开时也能正确回退）
+namespace {
+struct CallDepthGuard {
+    int& d;
+    explicit CallDepthGuard(int& dd) : d(dd) { ++d; }
+    ~CallDepthGuard() { --d; }
+};
+} // namespace
+
 Value VM::callFunction(FuncObj* fn, CallArgs& args) {
     if (!fn->fn) throw RuntimeError("无效的函数对象");
+    if (callDepth >= MAX_CALL_DEPTH)
+        throw RuntimeError(strfmt("RecursionError: 超过最大递归深度 ", MAX_CALL_DEPTH));
+    CallDepthGuard depthGuard(callDepth);
     ProgScope progScope(prog, fn->ownerProg);  // 跨程序调用时切换常量/名字池
     const IRFunc& irf = *fn->fn;
     checkGenericConstraints(*this, irf, args);
@@ -1693,7 +1745,7 @@ const std::vector<std::string>& VM::names() const { return prog->names; }
 
 // ---------------------------------------------------------------- 生成器
 Value VM::generatorNext(GeneratorObj* g) {
-    if (g->done) throw RuntimeError("StopIteration");
+    if (g->done) throw StopIterationSignal();
     ProgScope progScope(prog, g->fn ? g->fn->ownerProg : nullptr);
     const IRFunc& irf = *g->fn->fn;
     Frame frame;
@@ -1723,11 +1775,13 @@ Value VM::generatorNext(GeneratorObj* g) {
         return g_yieldedValue;
     }
     g->done = true;
-    throw RuntimeError("StopIteration");
+    throw StopIterationSignal();
 }
 
 // ---------------------------------------------------------------- 模块
 ModuleObj* VM::loadModule(uint32_t idx) {
+    // 整个加载过程持锁：cache 插入与模块执行都可能被 goroutine 并发触发
+    std::lock_guard<std::recursive_mutex> modLk(modMutex);
     if (idx >= prog->modules.size()) throw RuntimeError("内部错误：模块索引越界");
     const auto& m = prog->modules[idx];
     if (m.kind == IRMOD_BUILTIN) return builtinModule(m.name);
@@ -1756,6 +1810,7 @@ ModuleObj* VM::loadModule(uint32_t idx) {
 }
 
 ModuleObj* VM::builtinModule(const std::string& name) {
+    std::lock_guard<std::recursive_mutex> modLk(modMutex);
     auto it = builtinModules.find(name);
     if (it != builtinModules.end()) {
         it->second.u.obj->incref();   // 调用方持有独立引用

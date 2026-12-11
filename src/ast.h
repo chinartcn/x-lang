@@ -1032,7 +1032,9 @@ public:
     const char* clsName() const override { return "MatchClass"; }
     LAX_ACCEPT(MatchClass)
     std::vector<std::string> fields() const override {
-        return {"cls", "patterns", "kw_names", "kw_patterns"};
+        // 必须和下面 GETFIELD/SETFIELD 的名字一致（都是 "class"），
+        // 否则 dump / 反射按 fields() 取字段时拿不到类名。
+        return {"class", "patterns", "kw_names", "kw_patterns"};
     }
     std::vector<std::string> fieldTypes() const override {
         return {"identifier", "expr*", "identifier*", "expr*"};
@@ -1272,16 +1274,24 @@ public:
     LAX_SETFIELD_BEGIN LAX_SETFIELD("subject", subject) LAX_SETFIELD("cases", cases) LAX_SETFIELD_END
 };
 
-// label: stmt
+// label: stmt / label:\n    块
 class Labeled : public AST {
 public:
     std::string label;
+    // 单语句形式（`label: stmt`）用 body；
+    // 缩进块形式（`label:` + 一段缩进代码）用 stmts —— 过去只把 stmts[0]
+    // 塞进 body，块内其余语句被静默丢弃（`outer:` 后的 for 整段消失）。
     AST* body = nullptr;
+    std::vector<AST*> stmts;
     const char* clsName() const override { return "Labeled"; }
     LAX_ACCEPT(Labeled)
     std::vector<std::string> fields() const override { return {"label", "body"}; }
     std::vector<std::string> fieldTypes() const override { return {"identifier", "stmt"}; }
-    std::vector<AST*> children() const override { return body ? std::vector<AST*>{body} : std::vector<AST*>{}; }
+    std::vector<AST*> children() const override {
+        std::vector<AST*> out = stmts;
+        if (body) out.push_back(body);
+        return out;
+    }
     LAX_GETFIELD_BEGIN LAX_GETFIELD("label", label) LAX_GETFIELD("body", body) LAX_GETFIELD_END
     LAX_SETFIELD_BEGIN LAX_SETFIELD("label", label) LAX_SETFIELD("body", body) LAX_SETFIELD_END
 };

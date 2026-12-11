@@ -26,9 +26,9 @@ int lax_jit_compare(VM* vm, int op, Value* a, Value* b);
 // 一元运算（NEG/POS/NOT）：结果写入 *a（栈顶槽）。
 int lax_jit_unary(VM* vm, int op, Value* a);
 // 真值判断（不抛异常）：返回 0/1，不改变 *v
-int lax_jit_truthy(VM* vm, Value* v);
+int64_t lax_jit_truthy(VM* vm, Value* v);
 // 真值判断并消费该槽：若为对象则释放引用，并清空槽（tag=NONE）。返回 0/1
-int lax_jit_truthy_pop(VM* vm, Value* v);
+int64_t lax_jit_truthy_pop(VM* vm, Value* v);
 // 引用计数（原子）：JIT 内联增减引用计数在多线程下不安全，统一走助手
 void lax_jit_incref(Obj* o);
 void lax_jit_release(Obj* o);
