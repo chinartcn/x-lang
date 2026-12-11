@@ -251,9 +251,13 @@ test-san:
 test-asan:
 	$(MAKE) clean
 	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=address,undefined -g -O1" LDFLAGS="$(LDFLAGS) -fsanitize=address,undefined"
+	@# 门禁只查「内存错误」（use-after-free / 越界 / UB），不含 LeakSanitizer：
+	@# 解释器故意不释放在进程退出时残留的全局常量池与编译器作用域，三份
+	@# 用例的基线分别是 ~23KB / ~15KB / ~42KB，纳入门禁会长期为红反而掩盖
+	@# 真问题。泄漏量单独打印，便于观察是否有异常增长。
 	@for t in tests/regression.x tests/concurrency_api.x tests/fixes.x; do \
 		echo "  -- ASAN $$t"; \
-		$(BUILD)/lax run $$t 2>&1 | grep -E "PASSED|ERROR: AddressSanitizer|runtime error" | head -20; \
+		$(BUILD)/lax run $$t 2>&1 | grep -E "PASSED|ERROR: AddressSanitizer|runtime error|SUMMARY: AddressSanitizer" | head -20; \
 	done
 	@$(MAKE) clean >/dev/null
 	@$(MAKE) >/dev/null

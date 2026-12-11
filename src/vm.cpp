@@ -40,6 +40,13 @@ thread_local Value g_yieldedValue;
 namespace {
 struct FramePool {
     std::vector<Frame*> free;
+    // 池里缓存的是裸指针：线程退出时若不 delete，LeakSanitizer 会把这些
+    // 「复用的缓冲区」全部报成泄漏（实测深递归后正好 N 个，N = 递归上限）。
+    // 此刻它们都已归还（在用的帧不在 free 里），可以安全释放。
+    ~FramePool() {
+        for (auto* f : free) delete f;
+        free.clear();
+    }
     Frame* get() {
         if (free.empty()) return new Frame();
         Frame* f = free.back();

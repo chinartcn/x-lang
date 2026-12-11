@@ -201,8 +201,22 @@ public:
     // 调用深度（thread_local：每个 goroutine 独立计数）。
     // 之前没有任何上限，深递归直接吃穿 C++ 栈 → SIGSEGV（无法被脚本捕获）。
     // 超过 MAX_CALL_DEPTH 抛可捕获的 RecursionError，与 CPython 行为一致。
+    //
+    // 上限值取决于**每帧的真实栈开销**：AddressSanitizer 会给每个栈帧加
+    // 红区并禁用部分优化，单帧可达数 KB，8MB 栈撑不到 2000 层（实测直接
+    // stack-overflow，比不设限还糟）。所以 sanitizer 构建下收紧到 600。
     static thread_local int callDepth;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    static constexpr int MAX_CALL_DEPTH = 600;
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    static constexpr int MAX_CALL_DEPTH = 600;
+#  else
     static constexpr int MAX_CALL_DEPTH = 2000;
+#  endif
+#else
+    static constexpr int MAX_CALL_DEPTH = 2000;
+#endif
     // goroutine 标志必须是 thread_local：若为普通成员，跨线程读写本身即数据竞争，
     // 且主线程的值会被子线程误读，导致子线程错误地启用 JIT 并写入共享引擎。
     static thread_local bool inGoroutine;   // goroutine 内禁用 JIT
