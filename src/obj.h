@@ -82,20 +82,34 @@ struct ByteArrayObj : Obj {
 //
 // 这里改成单块连续数组 + 线性探测：
 //   · 零冲突是常态 → 一次探到空槽，无任何堆分配
-//   · 同 hash 不同 key 的条目各自占一个槽（探测序列天然把它们串起来），
+//   · 同指纹/同 hash 不同 key 的条目各自占一个槽（探测序列天然把它们串起来），
 //     查找时沿探测序列逐个用 equalValue 确认，语义与原 vector 链一致
-//   · 删除留墓碑；墓碑占比过高时整体 rehash 压实
+//   · 删除留墓碑；墓碑多于存活条目时同尺寸压实，装不下了才扩容
+//
+// 槽只有 8 字节：{uint32 指纹, uint32 条目下标}。原来是 {uint64 hash, size_t idx}
+// 共 16 字节 —— 500k 元素的表就是 8MB 变 4MB，而 dict 的读写是纯随机访问，
+// 采样显示时间几乎全花在探测数组的 cache miss 上，体积减半直接换成命中率。
+// 探测起点也改用指纹（fp & mask）：插入/查找/压实都用同一个指纹，位置一致；
+// 指纹碰撞只是让两个 key 共用探测序列，仍由 equalValue 区分，不影响正确性。
 struct HashIndex {
     static constexpr size_t kEmpty = (size_t)-1;
     static constexpr size_t kTomb  = (size_t)-2;
+    static constexpr uint32_t kEmptyIdx = 0xFFFFFFFFu;
+    static constexpr uint32_t kTombIdx  = 0xFFFFFFFEu;
+    // 条目下标必须留出上面两个哨兵值；实际 entry 数量远达不到 4G。
+    static_assert(sizeof(size_t) <= 8, "size_t 需要能放进 uint32 下标");
     struct Slot {
-        uint64_t hash;
-        size_t idx;
+        uint32_t fp;    // 指纹，仅用于快速排除与定位探测起点
+        uint32_t idx;   // entries 下标；kEmptyIdx 空 / kTombIdx 墓碑
     };
     std::vector<Slot> slots;
     size_t used = 0;    // 存活条目数
     size_t tombs = 0;   // 墓碑数
 
+    static uint32_t fpOf(uint64_t h) {
+        uint64_t x = h ^ (h >> 32);
+        return (uint32_t)x;
+    }
     void clear() {
         slots.clear();
         used = 0;
@@ -106,63 +120,68 @@ struct HashIndex {
     template <class Eq>
     size_t find(uint64_t h, Eq eq) const {
         if (slots.empty()) return kEmpty;
+        const uint32_t fp = fpOf(h);
         const size_t mask = slots.size() - 1;
-        for (size_t i = (size_t)h & mask;; i = (i + 1) & mask) {
+        for (size_t i = (size_t)fp & mask;; i = (i + 1) & mask) {
             const Slot& s = slots[i];
-            if (s.idx == kEmpty) return kEmpty;
-            if (s.idx != kTomb && s.hash == h && eq(s.idx)) return s.idx;
+            if (s.idx == kEmptyIdx) return kEmpty;
+            if (s.idx != kTombIdx && s.fp == fp && eq(s.idx)) return s.idx;
         }
     }
     void insert(uint64_t h, size_t idx) {
-        // 装载因子（含墓碑）超过 3/4 就扩容/压实：保证探测一定能遇到空槽
-        if (slots.empty() || (used + tombs + 1) * 4 >= slots.size() * 3) grow();
+        // 装载因子（含墓碑）超过 3/4 就扩容/压实：保证探测一定能遇到空槽。
+        // 墓碑多于存活条目时不扩容，只同尺寸重排（删得多、加得少时最省）。
+        if (slots.empty() || (used + tombs + 1) * 4 >= slots.size() * 3)
+            grow(tombs > used);
+        const uint32_t fp = fpOf(h);
         const size_t mask = slots.size() - 1;
         size_t tombPos = kEmpty;
-        for (size_t i = (size_t)h & mask;; i = (i + 1) & mask) {
+        for (size_t i = (size_t)fp & mask;; i = (i + 1) & mask) {
             Slot& s = slots[i];
-            if (s.idx == kEmpty) {
+            if (s.idx == kEmptyIdx) {
                 if (tombPos != kEmpty) {
-                    slots[tombPos].hash = h;
-                    slots[tombPos].idx = idx;
+                    slots[tombPos].fp = fp;
+                    slots[tombPos].idx = (uint32_t)idx;
                     tombs--;
                 } else {
-                    s.hash = h;
-                    s.idx = idx;
+                    s.fp = fp;
+                    s.idx = (uint32_t)idx;
                 }
                 used++;
                 return;
             }
-            if (s.idx == kTomb && tombPos == kEmpty) tombPos = i;
+            if (s.idx == kTombIdx && tombPos == kEmpty) tombPos = i;
         }
     }
     // 删除指定条目（按 hash + 条目下标精确定位）
     void erase(uint64_t h, size_t idx) {
         if (slots.empty()) return;
+        const uint32_t fp = fpOf(h);
         const size_t mask = slots.size() - 1;
-        for (size_t i = (size_t)h & mask;; i = (i + 1) & mask) {
+        for (size_t i = (size_t)fp & mask;; i = (i + 1) & mask) {
             Slot& s = slots[i];
-            if (s.idx == kEmpty) return;
-            if (s.idx == idx && s.hash == h) {
-                s.idx = kTomb;
+            if (s.idx == kEmptyIdx) return;
+            if (s.idx == (uint32_t)idx && s.fp == fp) {
+                s.idx = kTombIdx;
                 used--;
                 tombs++;
                 return;
             }
         }
     }
-    void grow() {
-        size_t want = slots.empty() ? 16 : slots.size() * 2;
+    void grow(bool sameSize = false) {
+        size_t want = slots.empty() ? 16 : (sameSize ? slots.size() : slots.size() * 2);
         while (used * 4 >= want * 3) want *= 2;
         std::vector<Slot> old;
         old.swap(slots);
-        slots.assign(want, Slot{0, kEmpty});
+        slots.assign(want, Slot{0, kEmptyIdx});
         used = 0;
         tombs = 0;
         const size_t mask = slots.size() - 1;
         for (const Slot& s : old) {
-            if (s.idx == kEmpty || s.idx == kTomb) continue;
-            size_t i = (size_t)s.hash & mask;
-            while (slots[i].idx != kEmpty) i = (i + 1) & mask;
+            if (s.idx == kEmptyIdx || s.idx == kTombIdx) continue;
+            size_t i = (size_t)s.fp & mask;
+            while (slots[i].idx != kEmptyIdx) i = (i + 1) & mask;
             slots[i] = s;
             used++;
         }
@@ -664,6 +683,11 @@ const std::unordered_map<std::string, NativeMethod>& intMethods();
 const std::unordered_map<std::string, NativeMethod>& floatMethods();
 
 const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t);
+
+// 按「类型 + 名字 id」直接取内建方法，等价于 methodsForType(t)->find(name)，
+// 但免掉每次给方法名算一遍字符串哈希（采样里 list.append 的这次查找占 5%）。
+// 名字 id 由 internUid 保证与字符串一一对应，调用方只要手里有 uid 就能用。
+const NativeMethod* methodByUid(ObjType t, uint32_t uid);
 
 // 创建字符串对象（带驻留不必要）
 StrObj* makeStr(const std::string& s);

@@ -1672,9 +1672,10 @@ Value VM::callFunction(FuncObj* fn, CallArgs& args) {
 Value VM::execFrame(FuncObj* fn, Frame& frame) {
     const IRFunc& irf = *frame.fn;
     if (jit && jit->enabled && !inGoroutine && !(irf.flags & FF_GENERATOR) &&
-        irf.excTable.empty() && !jit->isDisabled(&irf)) {
-        // resolve 内部走 thread_local 无锁缓存：热路径（已编译函数/已判定
-        // 不可编译函数）完全不碰互斥锁。
+        irf.excTable.empty()) {
+        // 不再先问 isDisabled（那把锁在每次调用上都要抢一次，采样里
+        // 2% + 3% 的 mutex 开销）；resolve 的 thread_local 缓存里已经有
+        // 「已判定不可 JIT」的负结果，热路径全程无锁。
         size_t need = 0;
         JitFn jf = jit->resolve(&irf, &need);
         if (jf) {

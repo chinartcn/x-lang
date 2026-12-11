@@ -434,4 +434,67 @@ assert r.tag == "cls-attr"
 assert r.__class__.__name__ == "_R"
 assert _P().__dict__ == {"a": 1, "b": 2}
 
+# ---------- dict 索引：墓碑、压实、指纹碰撞 ----------
+# 建 800 条，删掉四分之三（墓碑多于存活），再全部补回：
+# 这一步会走「同尺寸压实」而不是扩容，值必须仍然对得上。
+_d = {}
+_i = 0
+while _i < 800:
+    _d[_i] = _i * 3
+    _i = _i + 1
+_i = 0
+while _i < 800:
+    if _i % 4 != 0:
+        del _d[_i]
+    _i = _i + 1
+assert len(_d) == 200
+_i = 0
+while _i < 800:
+    _d[_i] = _i * 3
+    _i = _i + 1
+assert len(_d) == 800
+_i = 0
+while _i < 800:
+    assert _d[_i] == _i * 3
+    _i = _i + 1
+
+# 同表混装 int / str / tuple 键：指纹碰撞不能让不同 key 串到一起
+_m = {}
+_i = 0
+while _i < 300:
+    _m[_i] = _i
+    _m["k" + str(_i)] = _i + 1
+    _m[(_i, "t")] = _i + 2
+    _i = _i + 1
+_i = 0
+while _i < 300:
+    assert _m[_i] == _i
+    assert _m["k" + str(_i)] == _i + 1
+    assert _m[(_i, "t")] == _i + 2
+    _i = _i + 1
+assert len(_m) == 900
+
+# set 同构：删除后重插
+_s = set()
+_i = 0
+while _i < 400:
+    _s.add(_i)
+    _i = _i + 1
+_i = 0
+while _i < 400:
+    _s.remove(_i)
+    _i = _i + 2
+assert len(_s) == 200
+_i = 0
+while _i < 400:
+    _s.add(_i)
+    _i = _i + 2
+assert len(_s) == 400 and 0 in _s and 399 in _s
+
+# 用例结束把这些全局容器删掉：否则它们会一直挂在模块全局表里，
+# 进程退出时被 LeakSanitizer 记成残留（门禁不看泄漏，但会淹没基线）。
+del _d
+del _m
+del _s
+
 print("PERF-REGRESSION PASSED")

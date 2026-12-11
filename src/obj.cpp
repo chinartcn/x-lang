@@ -2254,6 +2254,66 @@ const std::unordered_map<std::string, NativeMethod>* methodsForType(ObjType t) {
     }
 }
 
+// 内建方法表的扁平 uid 索引：键是 (ObjType << 32) | uid，值指向表内条目。
+// 所有方法表都是函数内 static const（进程内唯一、构造后不再变化），
+// 因此这份指针索引与表同寿命。首次访问时一次性建好，之后每次方法解析
+// 只是「一次 64 位整数哈希」，不再为方法名算字符串哈希。
+namespace {
+const std::unordered_map<uint64_t, const NativeMethod*>& allMethodMap() {
+    static const std::unordered_map<uint64_t, const NativeMethod*> m = [] {
+        std::unordered_map<uint64_t, const NativeMethod*> r;
+        r.reserve(512);
+        auto add = [&](ObjType t, const std::unordered_map<std::string, NativeMethod>& tb) {
+            const uint64_t base = (uint64_t)(uint32_t)t << 32;
+            for (const auto& kv : tb) r.emplace(base | internUid(kv.first), &kv.second);
+        };
+        add(ObjType::Str, strMethods());
+        add(ObjType::List, listMethods());
+        add(ObjType::ByteArray, byteArrayMethods());
+        add(ObjType::Dict, dictMethods());
+        add(ObjType::Set, setMethods());
+        add(ObjType::Tuple, tupleMethods());
+        add(ObjType::Func, funcMethods());
+        add(ObjType::Generator, genMethods());
+        add(ObjType::File, fileMethods());
+        add(ObjType::Instance, objMethods());
+        add(ObjType::Module, moduleMethods());
+        add(ObjType::Pattern, patternMethods());
+        add(ObjType::RegexMatch, regexMatchMethods());
+        add(ObjType::Token, tokenMethods());
+        add(ObjType::ArgParser, parserMethods());
+        add(ObjType::Channel, chanMethods());
+        add(ObjType::Task, taskMethods());
+        add(ObjType::Lock, lockMethods());
+        add(ObjType::Int, intMethods());
+        add(ObjType::Float, floatMethods());
+        return r;
+    }();
+    return m;
+}
+}  // namespace
+
+const NativeMethod* methodByUid(ObjType t, uint32_t uid) {
+    // 小型线程本地直接映射缓存：热循环里同一条属性指令总是查同一个
+    // (类型, 方法名)，命中率极高。命中路径 = 一次 TLS 访问 + 一次比较，
+    // 比 unordered_map 少一次哈希与一次随机访存（采样里 5.3%）。
+    // 8 项足够覆盖「一个函数里交替调用的几种方法」，冲突时退化为查表。
+    struct Ent {
+        uint64_t key;   // 存 (type<<32|uid)+1，0 表示空槽
+        const NativeMethod* p;
+    };
+    static thread_local Ent cache[8];
+    const uint64_t key = ((uint64_t)(uint32_t)t << 32) | uid;
+    Ent& e = cache[(size_t)(uid & 7u)];
+    if (e.key == key + 1) return e.p;
+    const auto& m = allMethodMap();
+    auto it = m.find(key);
+    const NativeMethod* r = (it == m.end() ? nullptr : it->second);
+    e.key = key + 1;
+    e.p = r;
+    return r;
+}
+
 // ---------------------------------------------------------------- 实例布局（隐藏类）
 // 见 obj.h 的说明。三个要点：
 //   1. Shape 不可变 + 全进程唯一：同一组字段、同一顺序只有一个 Shape 对象，
@@ -2978,16 +3038,14 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         }
         // 标量类型方法
         if (obj.isInt()) {
-            auto& t = intMethods();
-            auto it = t.find(name);
-            if (it != t.end()) {
+            if (const NativeMethod* mp = methodByUid(ObjType::Int, uid)) {
                 if (methodSelf) {
                     // 方法调用：复用单例派发函数（self 由调用方压栈传入）
-                    out = Value(stubFor(&it->second, name, it->second));
+                    out = Value(stubFor(mp, name, *mp));
                     *methodSelf = obj;
                     return true;
                 }
-                NativeMethod m = it->second;
+                NativeMethod m = *mp;
                 auto* nf = new FuncObj();
                 nf->name = name;
                 nf->native = [m, obj](VM& v, CallArgs& ca) -> Value { return m(v, obj, ca); };
@@ -2996,15 +3054,13 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
             }
         }
         if (obj.isFloat()) {
-            auto& t = floatMethods();
-            auto it = t.find(name);
-            if (it != t.end()) {
+            if (const NativeMethod* mp = methodByUid(ObjType::Float, uid)) {
                 if (methodSelf) {
-                    out = Value(stubFor(&it->second, name, it->second));
+                    out = Value(stubFor(mp, name, *mp));
                     *methodSelf = obj;
                     return true;
                 }
-                NativeMethod m = it->second;
+                NativeMethod m = *mp;
                 auto* nf = new FuncObj();
                 nf->name = name;
                 nf->native = [m, obj](VM& v, CallArgs& ca) -> Value { return m(v, obj, ca); };
@@ -3214,22 +3270,19 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
         out = Value(d);
         return true;
     }
-    if (auto* table = methodsForType(o->type)) {
-        auto it = table->find(name);
-        if (it != table->end()) {
-            if (methodSelf) {
-                // 方法调用：复用单例派发函数，省掉每次 new FuncObj + 闭包捕获
-                out = Value(stubFor(&it->second, name, it->second));
-                *methodSelf = obj;
-                return true;
-            }
-            NativeMethod m = it->second;
-            auto* nf = new FuncObj();
-            nf->name = name;
-            nf->native = [m, obj](VM& v, CallArgs& ca) -> Value { return m(v, obj, ca); };
-            out = Value(nf);
+    if (const NativeMethod* mp = methodByUid(o->type, uid)) {
+        if (methodSelf) {
+            // 方法调用：复用单例派发函数，省掉每次 new FuncObj + 闭包捕获
+            out = Value(stubFor(mp, name, *mp));
+            *methodSelf = obj;
             return true;
         }
+        NativeMethod m = *mp;
+        auto* nf = new FuncObj();
+        nf->name = name;
+        nf->native = [m, obj](VM& v, CallArgs& ca) -> Value { return m(v, obj, ca); };
+        out = Value(nf);
+        return true;
     }
     return false;
 }
