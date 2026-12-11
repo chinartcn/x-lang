@@ -241,4 +241,77 @@ assert hex(-255) == "-0xff"
 assert oct(-8) == "-0o10"
 assert bin(-5) == "-0b101"
 
+# ---------- 2.x 语义修正（与 Python 对齐） ----------
+# int 与等值 float 必须同 hash，否则 dict/set 查不到
+assert 2**53 == 2.0**53
+assert hash(2**53) == hash(2.0**53)
+dh = {}
+dh[2**53] = "x"
+assert dh[2.0**53] == "x"
+assert 2.0**53 in {2**53}
+
+# rsplit 从右切并遵守 maxsplit
+assert "a,b,c".rsplit(",", 1)[0] == "a,b"
+assert "a,b,c".rsplit(",", 1)[1] == "c"
+
+# strip 系列的 chars 参数
+assert "hello".lstrip("he") == "llo"
+assert "hello".rstrip("lo") == "he"
+assert "xxhixx".strip("x") == "hi"
+
+# find/rfind 的 start/end
+assert "abcabc".find("c", 2) == 2
+assert "abcabc".find("c", 0, 2) == -1
+assert "abcabc".rfind("a", 0, 4) == 3
+
+# 混型比较必须报错，不能按 repr 静默排序
+mixed_err = ""
+try:
+    sorted([3, "a", 2])
+except TypeError as e:
+    mixed_err = "ok"
+assert mixed_err == "ok"
+assert sorted([3, 1, 2]) == [1, 2, 3]
+assert sorted([2**53, 2**53 + 1])[1] == 2**53 + 1
+
+# 负数底数 + 非整数指数：无实数结果，必须报错而不是 NaN
+negpow_err = ""
+try:
+    v = (-1) ** 0.5
+except ValueError as e:
+    negpow_err = "ok"
+assert negpow_err == "ok"
+assert (-8) ** 2 == 64
+
+# 迭代期间修改 dict/set 必须报错（只替换 value 允许）
+mut_err = ""
+dmut = {"a": 1}
+try:
+    for k in dmut:
+        dmut["b"] = 2
+except Exception as e:
+    mut_err = "ok"
+assert mut_err == "ok"
+dkeep = {"a": 1}
+for k in dkeep:
+    dkeep[k] = 99
+assert dkeep["a"] == 99
+
+# 锁：非持有者 release 被拒绝
+lk = Lock()
+lk.acquire()
+lk.release()
+rel_err = ""
+try:
+    lk.release()
+except Exception as e:
+    rel_err = "ok"
+assert rel_err == "ok"
+
+# 解包（容器按引用读，不再整体拷贝）
+u1, u2 = [10, 20]
+assert u1 == 10 and u2 == 20
+u3, u4, u5 = (3, 4, 5)
+assert u3 + u4 + u5 == 12
+
 print("FIXES PASSED")
