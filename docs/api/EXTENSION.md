@@ -2,11 +2,11 @@
 
 x-lang 允许用 C/C++ 编写动态扩展库（`.so`），向运行时注册全局函数或模块函数。本文档描述对外 ABI 与使用流程，不含内部实现。
 
-> **ABI 实现方式**：扩展通过**函数指针表**与 VM 通信。`abi.h` 把 `lax_value_int` 等自由函数名重定向为函数指针调用，VM 加载 `.so` 时注入这张表。因此扩展 `.so` **不依赖宿主程序的任何符号**，静态链接的 `lax` 也能加载扩展。扩展源码写法不变，用新版 `abi.h` 重新编译即可。
+> **ABI 实现方式**：扩展通过**函数指针表**与 VM 通信。`abi.h` 把 `lax_value_int` 等自由函数名重定向为函数指针调用，VM 加载 `.so` 时注入这张表。因此扩展 `.so` **不依赖宿主程序的任何符号**，静态链接的 `xen` 也能加载扩展。扩展源码写法不变，用新版 `abi.h` 重新编译即可。
 
 ## 1. 头文件
 
-扩展源码 `#include "abi.h"`。该头文件随项目提供在 `src/abi.h`，`lax build --ext` 会自动生成一份等价的内嵌头文件供编译使用。
+扩展源码 `#include "abi.h"`。该头文件随项目提供在 `src/abi.h`，`xen build --ext` 会自动生成一份等价的内嵌头文件供编译使用。
 
 ## 2. ABI 类型
 
@@ -96,10 +96,10 @@ extern "C" void lax_extension_register(LaxVM* vm) {
 
 ```bash
 g++ -shared -fPIC -O2 -std=c++17 -I<项目>/src -o mathx.so mathx.cpp
-lax run --ext mathx.so app.x
+xen run --ext mathx.so app.x
 ```
 
-> 编译扩展时要用与目标 `lax` **同架构**的编译器（如 aarch64 目标用 `aarch64-linux-gnu-g++`）。因为函数指针表 ABI 不依赖宿主符号，交叉编译的**静态版** `lax` 也能正常加载用对应工具链编译的扩展。
+> 编译扩展时要用与目标 `xen` **同架构**的编译器（如 aarch64 目标用 `aarch64-linux-gnu-g++`）。因为函数指针表 ABI 不依赖宿主符号，交叉编译的**静态版** `lax` 也能正常加载用对应工具链编译的扩展。
 
 脚本中：
 
@@ -113,11 +113,11 @@ print(sqr(5), greet("x-lang"))    # 25 Hello, x-lang!
 **方式二：打包时内嵌**
 
 ```bash
-lax build app.x --ext mathx.cpp -o app
+xen build app.x --ext mathx.cpp -o app
 ./app
 ```
 
-`lax build` 会用与当前 lax 目标平台匹配的 C++ 编译器（例如 aarch64 目标用 `aarch64-linux-gnu-g++`）编译扩展，把 `.so` 字节写入 IR 的扩展表。运行独立程序时，内嵌扩展被写入临时文件、加载后立即删除，脚本无需 `--ext` 即可使用。
+`xen build` 会用与当前 xen 目标平台匹配的 C++ 编译器（例如 aarch64 目标用 `aarch64-linux-gnu-g++`）编译扩展，把 `.so` 字节写入 IR 的扩展表。运行独立程序时，内嵌扩展被写入临时文件、加载后立即删除，脚本无需 `--ext` 即可使用。
 
 ## 8. 注意事项
 

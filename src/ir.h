@@ -173,6 +173,16 @@ enum ClassFlags : uint8_t {
     CF_ENUM = 1 << 1,
 };
 
+// 导出面种类（import 2 的 export.e 元数据，见 docs/api/XEN.md）
+enum ExportKind : uint8_t {
+    EXK_ANY = 0,     // 普通绑定（import / 杂项）
+    EXK_FUNC = 1,    // 函数
+    EXK_CLASS = 2,   // 类
+    EXK_IFACE = 3,   // 接口（interface）
+    EXK_BOX = 4,     // 装箱类型（boxing）
+    EXK_CONST = 5,   // 常量（模块级赋值）
+};
+
 struct IRClass {
     std::string name;
     uint32_t name_idx = UINT32_MAX;
@@ -216,6 +226,19 @@ struct IRProgram {
     std::vector<std::pair<std::string, std::vector<uint8_t>>> extensions;
     // 概念注册（ConceptDef）：名 → 方法列表
     std::vector<std::pair<std::string, std::string>> concepts;
+
+    // ---- IR 版本 4：包机制（xen）----
+    // 导出面（export.x 编译产物）：(名字, ExportKind)。
+    // export.e 的顶层绑定即模块导出；这里记录名字与种类供工具/meta.json 使用。
+    std::vector<std::pair<std::string, uint8_t>> exports;
+    // 项目注册表种子（x.json 的 registry 段，xen build 编译期焊进二进制）。
+    // 形如 JSON 对象：{ "path\\to\\key": {"name": value, ...}, ... }
+    std::string registrySeed;
+    // 所属包标识（xen pack 填写；普通构建为空）
+    std::string pkgName, pkgVersion;
+    // 内嵌依赖包：包名 → export.e 字节。xen build 把已安装依赖焊进单文件产物，
+    // 运行时 import 先查这里，再查磁盘（~/.x/module/<名>/export.e）。
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> embeddedPkgs;
 
     // 编译期去重索引。
     // addConst / addName 原来是线性扫描，大程序里「每个常量 × 已有常量数」

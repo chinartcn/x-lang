@@ -11,6 +11,11 @@ struct CompileOptions {
     std::vector<std::string> searchDirs;     // import 文件模块查找目录
     bool optimize = true;
     bool foldConstants = true;
+    // export.x 严格模式（import 2）：顶层导出名重复直接报错，
+    // 导出面记入 IRProgram::exports
+    bool exportMode = false;
+    // 编译期间读过的源码文件（调用方提供，供 .e 缓存做指纹）；可空
+    std::vector<std::string>* sourceLog = nullptr;
     // 读取模块文件（默认用文件系统）
     std::function<std::string(const std::string& path)> readFile;
     // 模块源码缓存（path -> 已编译函数 idx），防循环 import
@@ -105,6 +110,7 @@ private:
     CompileOptions opts;
     IRProgram prog;
     std::string curFile;                      // 当前编译文件（import 相对路径）
+    std::string exportEntry;                  // exportMode 时的导出面文件（只对它做重名检查）
     FnCtx* rootCtx = nullptr;
 
     // 构建
@@ -167,6 +173,8 @@ private:
     uint32_t addStrConst(const std::string& s);
     uint32_t registerModule(const std::string& modName, const std::string& fromFile, int line = 0);
     uint32_t compileModuleSource(const std::string& src, const std::string& name);
+    // import 2 命名检查：导出面重名 / from-import 与作用域已有名冲突
+    void checkNameConflicts(ast::AST* node, std::unordered_set<std::string>& bound, int depth);
     void optimize();
     IRFunc& funcAt(uint32_t idx) { return prog.funcs[idx]; }
     // 类型别名 / 概念 / constexpr 函数（编译期注册）

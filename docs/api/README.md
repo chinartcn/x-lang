@@ -18,13 +18,13 @@ x-lang 的对外接口分为四层：
 └─────────────────────────────────────────────┘
 ```
 
-此外，命令行工具 `lax` 本身也是一层接口（编译、运行、打包、查看 AST/IR）。
+此外，命令行工具 `xen` 本身也是一层接口（编译、运行、打包、查看 AST/IR）。
 
 ## 文档索引
 
 | 层级 | 文档 | 内容 |
 |------|------|------|
-| 命令行 | [CLI.md](CLI.md) | `lax run/ast/build/version` 语法、选项、退出码 |
+| 命令行 | [CLI.md](CLI.md) | `xen run/ast/build/init/pack/install/update/cmd` 语法、选项、退出码 |
 | 语言 | [LANGUAGE.md](LANGUAGE.md) | 词法、数据类型、运算符、表达式、语句、函数、类、类型系统、并发 |
 | 内置 | [BUILTINS.md](BUILTINS.md) | 全局函数、类型对象、反射与元编程接口 |
 | 标准库 | [STDLIB.md](STDLIB.md) | 28 个内置模块的函数与常量（满血版） |
@@ -36,10 +36,10 @@ x-lang 的对外接口分为四层：
 ### 命令行
 
 ```bash
-lax run <file.x> [--ext so] [--no-opt] [--no-jit] [--trace] [args...]
-lax ast <file.x> [--disasm]
-lax build <file.x> [-o out] [--ext e.cpp] [--no-opt]
-lax version
+xen run <file.x> [--ext so] [--no-opt] [--no-jit] [--trace] [args...]
+xen ast <file.x> [--disasm]
+xen build <file.x> [-o out] [--ext e.cpp] [--no-opt]
+xen version
 ```
 
 ### 常用内置（详见 [BUILTINS.md](BUILTINS.md)）

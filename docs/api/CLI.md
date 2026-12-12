@@ -1,33 +1,41 @@
 # 命令行接口
 
-`lax` 是 x-lang 的编译器与运行时入口。一般用法：
+`xen` 是 x 语言的统一 CLI（运行 + 包管理，xenon 氙；类似 npm + node 合体）。发行版只含这一个可执行文件（`x.install.sh` 会同时注册 `x` 短别名）。一般用法：
 
 ```bash
-lax <command> [options] [arguments]
+xen <command> [options] [arguments]
 ```
 
-不带参数或输入 `lax help` / `lax -h` 会打印用法说明。
+不带参数或输入 `xen help` / `xen -h` 会打印用法说明。
 
 ## 命令总览
 
 | 命令 | 作用 |
 |------|------|
-| `lax run <file.x> [args...]` | 编译并运行脚本（VM + JIT） |
-| `lax ast <file.x> [--disasm]` | 输出 AST（JSON）或 IR 反汇编 |
-| `lax build <file.x> [-o out]` | 打包为独立可执行文件 |
-| `lax version` | 打印版本、构建 commit 与支持的 JIT 平台 |
+| `xen run <file.x\|脚本名> [args...]` | 编译并运行脚本（VM + JIT）；支持项目入口与 x.json scripts |
+| `xen ast <file.x> [--disasm]` | 输出 AST（JSON）或 IR 反汇编 |
+| `xen build <file.x\|.> [-o out] [--ext e.cpp]` | 打包为独立可执行文件；项目目录可整包（含内嵌依赖与注册表种子） |
+| `xen init <name> [--module\|--mod]` | 创建应用项目 / 模块脚手架 |
+| `xen pack [build] [path] [-o out.xe]` | 构建模块并打包为 `.xe` |
+| `xen install <file.xe> [--local]` | 安装 `.xe` 包 |
+| `xen update` | 更新 x 语言到最新 release（多镜像 + sha256） |
+| `xen cmd list\|register <name> <so>\|remove <name>` | 管理全局注册指令（扩展 CLI） |
+| `xen version` | 打印版本、构建 commit 与支持的 JIT 平台 |
 
-## 1. `lax run`
+内置命令未命中时的动态派发顺序：**x.json `scripts`**（npm 式脚本，`.x` 直跑 / 其余 `sh -c`）→ **全局注册指令**（`xen cmd register` 注册的扩展，dlopen 调 `lax_cmd_main`）。
+
+## 1. `xen run`
 
 ```bash
-lax run <file.x> [--ext <so>] [--no-opt] [--no-jit | --jit] [--trace] [--] [args...]
+xen run <file.x> [--ext <so>] [--no-opt] [--no-jit | --jit] [--trace] [--] [args...]
+xen run <脚本名> [args...]      # 命中当前项目 x.json 的 scripts
 ```
 
 **参数**
 
 | 参数 | 说明 |
 |------|------|
-| `<file.x>` | 要运行的脚本路径（第一个非选项参数） |
+| `<file.x>` | 要运行的脚本路径（第一个非选项参数）；目录或项目入口自动读 `x.json` |
 | `--ext <so>` | 加载 C/C++ 扩展动态库，可多次指定；等价于脚本中的 `import` 前置注册 |
 | `--no-opt` | 关闭编译优化 |
 | `--no-jit` | 禁用 JIT，纯解释执行 |
@@ -38,24 +46,26 @@ lax run <file.x> [--ext <so>] [--no-opt] [--no-jit | --jit] [--trace] [--] [args
 
 **行为**
 
-1. 编译目标文件（含其 `import` 的文件模块）为 `IRProgram`；
-2. 加载 `--ext` 指定的扩展与脚本中内嵌的扩展；
-3. 由 VM 执行主模块；
-4. 编译错误打印 `编译错误: ...` 并返回 1；运行时错误打印 `运行时错误: ...` 与调用回溯并返回 1。
+1. 编译目标文件（含其 `import` 的文件模块）为 `IRProgram`（IR v4）；
+2. 读取当前项目 `x.json` 的 `registry` 段焊入 `registrySeed`（项目级注册表首开播种）；
+3. 加载 `--ext` 指定的扩展与脚本中内嵌的扩展；
+4. 由 VM 执行主模块；`import` 未命中内置模块时按「项目源码 → 项目 `.x/module/` → 全局 `~/.x/module/`」解析包。
+
+**缓存**：编译产物缓存在源码旁的 `_x_/<entry>.e`（格式 `XECCH` + 源码指纹 + IR 字节）。入口及其依赖的路径/mtime/size 全命中才复用，否则重编译。删除 `_x_` 目录即强制重编。
 
 **示例**
 
 ```bash
-lax run tests/full_test.x
-lax run app.x --port 8080          # --port 作为程序参数传入
-lax run app.x --ext ./mathx.so     # 加载扩展
-lax run --no-jit app.x             # 对照 JIT 问题
+xen run tests/full_test.x
+xen run app.x --port 8080          # --port 作为程序参数传入
+xen run app.x --ext ./mathx.so     # 加载扩展
+xen run hello                      # 项目 x.json scripts["hello"]
 ```
 
-## 2. `lax ast`
+## 2. `xen ast`
 
 ```bash
-lax ast <file.x> [--disasm]
+xen ast <file.x> [--disasm]
 ```
 
 **参数**
@@ -72,14 +82,14 @@ lax ast <file.x> [--disasm]
 **示例**
 
 ```bash
-lax ast tests/smoke.x
-lax ast tests/smoke.x --disasm
+xen ast tests/smoke.x
+xen ast tests/smoke.x --disasm
 ```
 
 输出示例（反汇编）：
 
 ```text
-; lax IR disassembly — hello.x
+; xen IR disassembly — hello.x
 ; constants: 3, names: 3, funcs: 2, classes: 0
 
 func[0] <module> (params=0, locals=0, cells=0, free=0, module)
@@ -87,60 +97,131 @@ func[0] <module> (params=0, locals=0, cells=0, free=0, module)
      9: STORE_GLOBAL fib (0)
 ```
 
-## 3. `lax build`
+## 3. `xen build`
 
 ```bash
-lax build <file.x> [-o <out>] [--ext <e.cpp>] [--no-opt] [--] [args...]
+xen build <file.x> [-o <out>] [--ext <e.cpp>] [--no-opt] [--] [args...]
+xen build . [-o <out>]          # 项目模式：x.json 入口 + 依赖内嵌
 ```
 
 **参数**
 
 | 参数 | 说明 |
 |------|------|
-| `<file.x>` | 入口脚本 |
+| `<file.x>` 或 `.` | 入口脚本，或项目目录（读 `x.json`） |
 | `-o <out>` | 输出路径；默认去掉 `.x` 后缀 |
 | `--ext <e.cpp>` | 把 C/C++ 扩展源码编译为 `.so` 并内嵌进产物，可多次指定 |
 | `--no-opt` | 关闭编译优化 |
-| `args...` | 预留的启动参数 |
 
 **行为**
 
-1. 编译脚本为 IR；
-2. 对每个 `--ext`，用与当前 lax 目标平台匹配的 C++ 编译器生成 `.so`，写入 IR 的扩展表；
-3. 序列化 IR；
-4. 读取 lax 自身二进制，依次写入「自身 + IR + `LAXTRAIL` 魔数 + IR 长度」，设置可执行权限。
+1. 编译脚本（项目模式下含依赖）为 IR；
+2. 项目模式下把 `dependencies` 对应包的 `export.e` 字节焊入 `embeddedPkgs`，把 `registry` 段焊入 `registrySeed` —— 产物在无 `~/.x` 的机器上也可独立运行；
+3. 对每个 `--ext`，用与当前 xen 目标平台匹配的 C++ 编译器生成 `.so`，写入 IR 的扩展表；
+4. 读取 xen 自身二进制，依次写入「自身 + IR + `LAXTRAIL` 魔数 + IR 长度」，设置可执行权限。
 
-**输出**
-
-```text
-已构建 hello（IR 364 字节，函数 2，常量 3）
-```
-
-产物可直接运行，启动时会检测自身尾部的 `LAXTRAIL` 标记，反序列化 IR 并进入执行，无需安装 lax 或保留源码。
+产物可直接运行，启动时检测自身尾部 `LAXTRAIL` 标记，反序列化 IR 并执行，无需安装 xen 或保留源码。
 
 **示例**
 
 ```bash
-lax build hello.x -o hello
+xen build hello.x -o hello
 ./hello
 
-lax build app.x --ext extensions/demo.cpp -o app   # 内嵌 mathx 模块
+xen build app.x --ext extensions/demo.cpp -o app   # 内嵌 mathx 模块
+xen build . -o myapp                               # 项目整包（依赖内嵌）
 ```
 
-## 4. `lax version`
+## 4. `xen init`
+
+```bash
+xen init <name>              # 应用项目：src/main.x + x.json + x.lock.json
+xen init <name> --module     # 模块：x.mod.json + x.lock.json + src/main.x + src/export.x + .c++/
+```
+
+应用清单 `x.json` 支持 npm 式自定义指令：
+
+```json
+{
+  "name": "abc", "version": "0.1.0", "entry": "src/main.x",
+  "scripts": { "hello": "src/main.x", "build": "xen build ." },
+  "dependencies": { "demo": "1.0.0" },
+  "registry": { "keys": ["app/config"] }
+}
+```
+
+`xen <脚本名>` 直接触发 `scripts` 里的命令。模块清单 `x.mod.json` 声明 `export`（导出入口，默认 `src/export.x`）、`cxx`（C++ 扩展产物）、`deps`。纯 `.x` 模块可删除 `.c++/` 目录。
+
+## 5. `xen pack build`
+
+```bash
+xen pack build . [-o out.xe]
+```
+
+把模块整合为 `.xe` 自定义二进制容器（**非 zip**）：
 
 ```text
-x-lang 1.0.0 (lax)
+XEPKG\0\0\0 | u32 version | manifest JSON | 文件段（path|arch|kind|data）
+```
+
+- `export.x` 以严格导出模式编译为 `export.e`（导出面名字+种类：FUNC/CLASS/IFACE/BOX/CONST；重名直接编译报错）；
+- 入口编译为 `module/<名>.e`；
+- C++ 扩展自动扫描 `.c++/*.cpp`（编译）与 `<arch>/*.so`（直接打包），按 arch 标记（ANY/x86_64/x86/aarch64/armv7）。
+
+## 6. `xen install`
+
+```bash
+xen install <file.xe> [--local]
+```
+
+- 只解出**当前平台**的 C++ 产物；包内有 C++ 段但缺当前平台 `.so` 时报错；
+- 装到「安装目录/.x/module/示例/」：`module/*.e`、`c++/<arch>/*.so`、`meta.json`、`export.e`；
+- 默认全局（`~/.x/module/`，`$X_HOME` 可覆盖），`--local` 装项目 `.x/module/`；
+- 自动更新 `x.lock.json`（`lockfileVersion` + `packages{version,integrity}`，integrity 为 sha256，借鉴 npm）。
+
+安装后全局可 `import`：
+
+```python
+from demo import hello, VERSION
+```
+
+import 2 精确导入命名冲突直接报错：`export.x` 内重名报「导出名冲突」，与当前作用域已有名字冲突报「导入名冲突」。
+
+## 7. `xen update`
+
+```bash
+xen update            # XEN_MIRRORS="A B ..." 可定制镜像
+```
+
+按「官方 → 镜像」回退下载与本机匹配的 `xen-linux-<arch>.tar.gz`，SHA256 校验通过后原地替换自身。Termux / Android 自动选 `*-bionic` 构建（glibc 二进制会被 bionic seccomp 以 SIGSYS 杀掉）。
+
+## 8. `xen cmd`（扩展 CLI 全局指令）
+
+```bash
+xen cmd register <name> <so>   # 注册：复制 .so 到 ~/.x/cmds/ 并写 ~/.x/cmds.json
+xen cmd list
+xen cmd remove <name>
+xen <name> [args...]           # 派发：dlopen → lax_set_api → lax_extension_register → lax_cmd_main
+```
+
+扩展也可以在运行期自注册（`lax_register_command` API，见 [扩展文档](EXTENSION.md)），由 xen 统一持久化。派发时返回进程退出码。
+
+## 9. `xen version`
+
+```text
+xen 1.0.0 (x-lang)
 构建: 926e1da (2026-12-10T12:14:36Z)
 VM + JIT (x86-64/x86-32/arm64/arm32)
 ```
 
-第二行是编译时注入的源码 commit 与 UTC 构建时间（`make` 从 `git rev-parse` 取），用来快速判断「跑的是不是最新代码」：改完源码忘了 `make`、或者 `build/native/lax` 与 `~/.local/bin/lax` 不是同一个文件时，这一行会立刻暴露。
+第二行是编译时注入的源码 commit 与 UTC 构建时间（`make` 从 `git rev-parse` 取），用来快速判断「跑的是不是最新代码」：改完源码忘了 `make`、或者 `build/native/xen` 与 `~/.local/bin/xen` 不是同一个文件时，这一行会立刻暴露。
 
 ## 环境变量
 
 | 变量 | 作用 |
 |------|------|
+| `X_HOME` | xen 全局安装目录（默认 `~/.x`）：`module/`（包）、`cmds/` 与 `cmds.json`（全局指令） |
+| `XEN_MIRRORS` | `xen update` 的镜像前缀列表（空格分隔） |
 | `LAX_JIT_TRACE=1` | 打印 JIT 函数调用跟踪（参数列表） |
 | `LAX_JIT_STATS=1` | 打印哪些函数编译成功/失败及原因（编译期一次性输出） |
 | `LAX_JIT_DUMP=1` | 打印每个函数的 `maxStack`、生成代码长度、未绑定标签等 |

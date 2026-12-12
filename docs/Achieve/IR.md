@@ -226,7 +226,7 @@ u32 doc_idx
 - 版本历史：1 = 初版；2 = 函数表增加异常处理器表（`excTable`）；3 = 模块表增加 `path`。
   读端按版本条件读取（`ver >= 2` 读 excTable，`ver >= 3` 读 path），旧文件仍可加载。
 
-此格式同时用于 `lax build` 的独立程序与嵌入模式加载，见 [打包与扩展实现](PACKAGING.md)。
+此格式同时用于 `xen build` 的独立程序与嵌入模式加载，见 [打包与扩展实现](PACKAGING.md)。
 
 ## 5. 反汇编
 
@@ -244,4 +244,4 @@ func[0] <module> (params=0, locals=0, cells=0, free=0, module)
 
 实现遍历每个函数，用 `decodeInsn()` 逐条解码，先输出固定字段（opcode 名与数字操作数），再按 `OpInfo::fmt` 解析变长操作数（如 `var-u32`）与 name/const 引用（附注释显示值）。跳转目标由相对偏移计算后以 `-> target` 形式显示。
 
-`lax ast --disasm` 调用此函数。
+`xen ast --disasm` 调用此函数。

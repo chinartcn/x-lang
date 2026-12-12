@@ -6,11 +6,11 @@
 ## 1. 基准与复现
 
 ```bash
-make -j                                   # 构建 build/native/lax
+make -j                                   # 构建 build/native/xen
 bench/run.sh                              # 6 个基准，各跑 3 次取最小墙钟
 bench/run.sh --no-jit                     # 只看解释器路径
-LAX_SAMPLE=1 ./build/native/lax run bench/attr.x          # 1ms PC 采样
-LAX_JIT_STATS=1 ./build/native/lax run --jit-threshold 1 bench/call.x
+LAX_SAMPLE=1 ./build/native/xen run bench/attr.x          # 1ms PC 采样
+LAX_JIT_STATS=1 ./build/native/xen run --jit-threshold 1 bench/call.x
 ```
 
 同一台机器、同一时段背靠背跑的两轮（避免「早上 vs 晚上」的机器噪声），

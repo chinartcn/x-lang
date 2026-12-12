@@ -778,9 +778,12 @@ static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->setG
 
 // 满血标准库扩展（stdlib.cpp）：优先接管升级/新增的模块；返回 nullptr 走下方原有实现
 ModuleObj* createExtendedModule(VM& vm, const std::string& name);
+// SQL 与注册表（sqlmod.cpp）：sqlite 包装 + 类 Windows 注册表 API
+ModuleObj* createSqlRegistryModule(VM& vm, const std::string& name);
 
 ModuleObj* createBuiltinModule(VM& vm, const std::string& name) {
     if (ModuleObj* ext = createExtendedModule(vm, name)) return ext;
+    if (ModuleObj* sq = createSqlRegistryModule(vm, name)) return sq;
     if (name == "sys") {
         auto* m = new ModuleObj("sys");
         auto* argv = new ListObj();

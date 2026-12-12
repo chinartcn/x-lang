@@ -38,6 +38,11 @@ enum {
 // 返回值：若返回非 NULL，VM 接管该值（转移引用）；返回 NULL 表示 None。
 typedef LaxValue* (*LaxNativeFn)(LaxVM* vm, LaxValue** args, int argc, void* userdata);
 
+// 扩展 CLI 指令签名（xen <name> 派发）。返回进程退出码。
+// 持久注册后 xen 从 .so 里找固定入口：
+//   extern "C" int lax_cmd_main(LaxVM* vm, int argc, const char** argv);
+typedef int (*LaxCommandFn)(LaxVM* vm, int argc, const char** argv, void* userdata);
+
 // ---- API 函数指针表 ----
 // VM 加载扩展时通过 dlsym("lax_set_api") 把自己的 API 表注入进来。
 typedef struct LaxApi {
@@ -55,6 +60,9 @@ typedef struct LaxApi {
     const char* (*value_type_name)(LaxValue* v);
     void (*register_function)(LaxVM* vm, const char* module, const char* name,
                               LaxNativeFn fn, void* userdata);
+    // 全局注册指令（由 xen 统一管理：写入 ~/.x/cmds.json，之后可 `xen <name>`）
+    void (*register_command)(LaxVM* vm, const char* name, const char* help,
+                             LaxCommandFn fn, void* userdata);
 } LaxApi;
 
 // 宿主（实现这些 API 的 VM 侧代码）在 include 前定义 LAX_ABI_HOST，
@@ -87,6 +95,7 @@ inline LAX_USED void lax_set_api(LaxApi* api) { lax_api = api; }
 #define lax_value_string_data  (lax_api->value_string_data)
 #define lax_value_type_name    (lax_api->value_type_name)
 #define lax_register_function  (lax_api->register_function)
+#define lax_register_command   (lax_api->register_command)
 #endif // !LAX_ABI_HOST
 
 // ---- 扩展入口（每个扩展必须导出）----

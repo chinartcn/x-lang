@@ -69,20 +69,24 @@ ANDROID_NDK ?=
 NDK_TOOLCHAIN := $(ANDROID_NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin
 ifeq ($(TARGET),arm-bionic)
   TOOL_CXX := $(NDK_TOOLCHAIN)/armv7a-linux-androideabi24-clang++
+  TOOL_CC := $(NDK_TOOLCHAIN)/armv7a-linux-androideabi24-clang
   ARCH_CXXFLAGS := -march=armv7-a -mfloat-abi=softfp -mfpu=vfpv3
 endif
 ifeq ($(TARGET),arm64-bionic)
   TOOL_CXX := $(NDK_TOOLCHAIN)/aarch64-linux-android24-clang++
+  TOOL_CC := $(NDK_TOOLCHAIN)/aarch64-linux-android24-clang
   ARCH_CXXFLAGS := -march=armv8-a
 endif
 
 CROSS ?= $(DEFAULT_CROSS)
 ifeq ($(TARGET),native)
   TOOL_CXX := $(CXX)
+  TOOL_CC := gcc
 else ifneq ($(filter arm-bionic arm64-bionic,$(TARGET)),)
-  # TOOL_CXX 已由上面的 NDK wrapper 设定
+  # TOOL_CXX / TOOL_CC 已由上面的 NDK wrapper 设定
 else
   TOOL_CXX := $(CROSS)$(CXX)
+  TOOL_CC := $(CROSS)gcc
 endif
 
 # ---------- 第三方依赖 ----------
@@ -98,7 +102,7 @@ SRCS := $(wildcard src/*.cpp)
 OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o)
 DEPS := $(OBJS:.o=.d)
 
-# 构建标识：`lax --version` 会打印出来，用来区分「源码已更新但二进制还是旧的」
+# 构建标识：`xen --version` 会打印出来，用来区分「源码已更新但二进制还是旧的」
 LAX_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
 LAX_BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 ifneq ($(LAX_COMMIT),)
@@ -107,10 +111,10 @@ endif
 
 ALL_CXXFLAGS := $(CXXFLAGS) $(ARCH_CXXFLAGS) $(BUILD_INFO_FLAGS)
 
-all: $(BUILD)/lax
+all: $(BUILD)/xen
 
-$(BUILD)/lax: $(OBJS) $(BUILD)/sljit.o
-	$(TOOL_CXX) $(ALL_CXXFLAGS) -o $@ $(OBJS) $(BUILD)/sljit.o $(LDFLAGS)
+$(BUILD)/xen: $(OBJS) $(BUILD)/sljit.o $(BUILD)/sqlite3.o
+	$(TOOL_CXX) $(ALL_CXXFLAGS) -o $@ $(OBJS) $(BUILD)/sljit.o $(BUILD)/sqlite3.o $(LDFLAGS)
 
 $(BUILD)/%.o: src/%.cpp | $(BUILD)
 	$(TOOL_CXX) $(ALL_CXXFLAGS) $(SLJIT_INC) -MMD -MP -c -o $@ $<
@@ -118,6 +122,13 @@ $(BUILD)/%.o: src/%.cpp | $(BUILD)
 # SLJIT 以独立编译单元构建（它是一个大文件，且内部使用条件编译选择架构后端）
 $(BUILD)/sljit.o: $(SLJIT_DIR)/sljitLir.c | $(BUILD)
 	$(TOOL_CXX) $(ALL_CXXFLAGS) $(SLJIT_INC) -c -o $@ $<
+
+# SQLite amalgamation（公有领域单文件）：SQL API 与注册表的存储引擎。
+# WAL + 每进程独立连接正是它的模型；单文件、无外部依赖，交叉编译同样直接编。
+# 注意：必须按 C 编译（g++ 会按 C++ 解析，sqlite3.c 里的 new 等标识符会炸）。
+ALL_CFLAGS := -O2 -Wall -fPIC $(ARCH_CXXFLAGS)
+$(BUILD)/sqlite3.o: third_party/sqlite/sqlite3.c | $(BUILD)
+	$(TOOL_CC) $(ALL_CFLAGS) -DSQLITE_THREADSAFE=1 -c -o $@ $<
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -152,11 +163,11 @@ UNIT_DEPS := $(UNIT_OBJS:.o=.d)
 $(BUILD)/test_%.o: src/%.cpp | $(BUILD)
 	$(TOOL_CXX) $(ALL_CXXFLAGS) $(SLJIT_INC) -MMD -MP -c -o $@ $<
 
-$(BUILD)/unit_tests: tests/unit_tests.cpp $(UNIT_OBJS) $(BUILD)/sljit.o
-	$(TOOL_CXX) $(ALL_CXXFLAGS) -o $@ tests/unit_tests.cpp $(UNIT_OBJS) $(BUILD)/sljit.o $(LDFLAGS)
+$(BUILD)/unit_tests: tests/unit_tests.cpp $(UNIT_OBJS) $(BUILD)/sljit.o $(BUILD)/sqlite3.o
+	$(TOOL_CXX) $(ALL_CXXFLAGS) -o $@ tests/unit_tests.cpp $(UNIT_OBJS) $(BUILD)/sljit.o $(BUILD)/sqlite3.o $(LDFLAGS)
 
 # make test：构建 + 单元测试 + .x 集成测试 + JIT 一致性
-test: $(BUILD)/lax $(BUILD)/unit_tests
+test: $(BUILD)/xen $(BUILD)/unit_tests
 	@echo "== 单元测试 =="
 	@$(BUILD)/unit_tests
 	@echo "== 功能测试 =="
@@ -164,15 +175,17 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	          tests/smoke.x tests/language_core.x tests/patterns_features.x tests/oop_types.x \
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
-	          tests/random_module.x tests/bytearray.x tests/fixes.x; do \
-		out=$$($(BUILD)/lax run $$t 2>&1); \
+	          tests/random_module.x tests/bytearray.x tests/fixes.x tests/sql_registry.x; do \
+		out=$$($(BUILD)/xen run $$t 2>&1); \
 		if echo "$$out" | grep -q "PASSED"; then echo "  [PASS] $$t"; \
 		else echo "  [FAIL] $$t: $$out"; exit 1; fi; \
 	done
+	@echo "== 包机制端到端 =="
+	@sh tests/pkg_e2e.sh $(BUILD)/xen
 	@echo "== 错误定位 =="
 	@# 子模块里的运行时错误必须报出子模块文件名 + 出错那行源码。
 	@# 过去回溯一律显示主脚本名，导致"报错指向第 N 行，而那行是空行"的误导。
-	@out=$$($(BUILD)/lax run tests/traceback/main.x 2>&1 || true); \
+	@out=$$($(BUILD)/xen run tests/traceback/main.x 2>&1 || true); \
 	if echo "$$out" | grep -q 'File "tests/traceback/helper.x", line 3, in boom' \
 	   && echo "$$out" | grep -q '3 |     return items\[3\]'; then \
 		echo "  [PASS] 回溯文件名与源码行"; \
@@ -180,7 +193,7 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	@echo "== 编译期拒绝（必须报错，不能崩溃）=="
 	@# 超出 int64 的整数字面量必须在编译期被拒绝：过去 strtoull 溢出后静默变 -1，
 	@# 脚本拿到一个完全不相干的值。这里同时确认进程没有异常退出（rc 必须是 1）。
-	@out=$$($(BUILD)/lax run tests/fixes_overflow.x 2>&1); rc=$$?; \
+	@out=$$($(BUILD)/xen run tests/fixes_overflow.x 2>&1); rc=$$?; \
 	if [ $$rc -eq 1 ] && echo "$$out" | grep -q '整数常量超出 64 位有符号范围'; then \
 		echo "  [PASS] 整数字面量溢出被拒绝"; \
 	else echo "  [FAIL] 整数字面量溢出检查: rc=$$rc $$out"; exit 1; fi
@@ -193,15 +206,15 @@ test: $(BUILD)/lax $(BUILD)/unit_tests
 	          tests/stdlib_api.x tests/concurrency_api.x tests/comprehensive.x \
 	          tests/exceptions.x tests/del.x tests/genexpr.x tests/module_name.x \
 	          tests/random_module.x tests/bytearray.x tests/fixes.x; do \
-		$(BUILD)/lax run --jit-threshold 1 $$t > /tmp/lax_jit_hot.txt 2>&1; \
-		$(BUILD)/lax run $$t > /tmp/lax_jit_on.txt 2>&1; \
-		$(BUILD)/lax run --no-jit $$t > /tmp/lax_jit_off.txt 2>&1; \
-		if diff -q /tmp/lax_jit_hot.txt /tmp/lax_jit_off.txt >/dev/null && \
-		   diff -q /tmp/lax_jit_on.txt  /tmp/lax_jit_off.txt >/dev/null; then \
+		$(BUILD)/xen run --jit-threshold 1 $$t > /tmp/xen_jit_hot.txt 2>&1; \
+		$(BUILD)/xen run $$t > /tmp/xen_jit_on.txt 2>&1; \
+		$(BUILD)/xen run --no-jit $$t > /tmp/xen_jit_off.txt 2>&1; \
+		if diff -q /tmp/xen_jit_hot.txt /tmp/xen_jit_off.txt >/dev/null && \
+		   diff -q /tmp/xen_jit_on.txt  /tmp/xen_jit_off.txt >/dev/null; then \
 			echo "  [PASS] JIT 一致 $$t"; \
 		else \
 			echo "  [FAIL] JIT 不一致 $$t"; \
-			diff /tmp/lax_jit_hot.txt /tmp/lax_jit_off.txt | head -20; exit 1; \
+			diff /tmp/xen_jit_hot.txt /tmp/xen_jit_off.txt | head -20; exit 1; \
 		fi; \
 	done
 	@echo "ALL TESTS PASSED"
@@ -223,13 +236,13 @@ test-cross:
 		echo "== 交叉 JIT 一致性 $$target =="; \
 		$(MAKE) $$target >/dev/null || exit 1; \
 		for t in tests/jit_semantics.x tests/smoke.x tests/stdlib.x; do \
-			$$qemu -L $$sysroot build/$$target/lax run --jit-threshold 1 $$t > /tmp/lax_cx_hot.txt 2>&1 || true; \
-			$$qemu -L $$sysroot build/$$target/lax run --no-jit $$t > /tmp/lax_cx_off.txt 2>&1 || true; \
-			if diff -q /tmp/lax_cx_hot.txt /tmp/lax_cx_off.txt >/dev/null; then \
+			$$qemu -L $$sysroot build/$$target/xen run --jit-threshold 1 $$t > /tmp/xen_cx_hot.txt 2>&1 || true; \
+			$$qemu -L $$sysroot build/$$target/xen run --no-jit $$t > /tmp/xen_cx_off.txt 2>&1 || true; \
+			if diff -q /tmp/xen_cx_hot.txt /tmp/xen_cx_off.txt >/dev/null; then \
 				echo "  [PASS] $$target JIT 一致 $$t"; \
 			else \
 				echo "  [FAIL] $$target JIT 不一致 $$t"; \
-				diff /tmp/lax_cx_hot.txt /tmp/lax_cx_off.txt | head -20; exit 1; \
+				diff /tmp/xen_cx_hot.txt /tmp/xen_cx_off.txt | head -20; exit 1; \
 			fi; \
 		done; \
 	done
@@ -246,7 +259,7 @@ test-san:
 	@# 警告/运行时错误都判失败。
 	@fail=0; for t in tests/regression.x tests/concurrency_api.x tests/fixes.x; do \
 		echo "  -- TSAN $$t"; \
-		out=$$($(BUILD)/lax run $$t 2>&1); \
+		out=$$($(BUILD)/xen run $$t 2>&1); \
 		echo "$$out" | grep -E "PASSED|WARNING: ThreadSanitizer|SUMMARY|运行时错误" | head -20; \
 		if ! echo "$$out" | grep -q "PASSED"; then echo "  [FAIL] $$t: 缺 PASSED 标记"; fail=1; fi; \
 		if echo "$$out" | grep -qE "WARNING: ThreadSanitizer|AssertionError|运行时错误"; then fail=1; fi; \
@@ -266,7 +279,7 @@ test-asan:
 	@# 门禁会长期为红反而掩盖真问题。泄漏量单独打印，便于观察异常增长。
 	@fail=0; for t in tests/regression.x tests/concurrency_api.x tests/fixes.x; do \
 		echo "  -- ASAN $$t"; \
-		out=$$($(BUILD)/lax run $$t 2>&1); \
+		out=$$($(BUILD)/xen run $$t 2>&1); \
 		echo "$$out" | grep -E "PASSED|ERROR: AddressSanitizer|runtime error|SUMMARY: AddressSanitizer" | head -20; \
 		if ! echo "$$out" | grep -q "PASSED"; then echo "  [FAIL] $$t: 缺 PASSED 标记"; fail=1; fi; \
 		if echo "$$out" | grep -qE "ERROR: AddressSanitizer|runtime error|AssertionError|运行时错误"; then fail=1; fi; \

@@ -8,7 +8,7 @@ AST 层承担三项职责：
 
 1. 为 Parser 提供带位置信息的语法节点；
 2. 为 Compiler 提供稳定的遍历与访问接口；
-3. 提供类 Python `ast` 模块的反射能力（`_fields`、`_field_types`、Visitor、`dump()`），供 `lax ast` 与 `ast` 标准库模块使用。
+3. 提供类 Python `ast` 模块的反射能力（`_fields`、`_field_types`、Visitor、`dump()`），供 `xen ast` 与 `ast` 标准库模块使用。
 
 ## 2. AST 基类
 
@@ -33,7 +33,7 @@ public:
 - `fields()` / `fieldTypes()`：类似 Python 的 `_fields` / `_field_types`；
 - `children()`：子节点列表，供遍历；
 - `getField/setField`：按名字读写字段，统一通过 `FieldValue` 类型擦除；
-- `dump()`：JSON 输出，`lax ast` 使用；
+- `dump()`：JSON 输出，`xen ast` 使用；
 - `walk()`：深度优先收集所有节点。
 
 ## 3. FieldValue 与反射
@@ -150,4 +150,4 @@ void Assign::accept(Visitor& v) override { v.visitAssign(*this); }
 - `vector<AST*>` 输出数组；
 - 标量按类型输出。
 
-`repr()` 提供 Python 风格的紧凑表示。`lax ast <file>` 直接打印 `mod->dump()`。
+`repr()` 提供 Python 风格的紧凑表示。`xen ast <file>` 直接打印 `mod->dump()`。

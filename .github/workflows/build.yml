@@ -116,7 +116,7 @@ jobs:
 
       - name: Verify binary
         run: |
-          BIN="build/${{ matrix.target }}/lax"
+          BIN="build/${{ matrix.target }}/xen"
           test -x "$BIN" || { echo "missing $BIN"; exit 1; }
           file "$BIN"
           if [ "${{ matrix.libc }}" = "bionic" ]; then
@@ -134,17 +134,17 @@ jobs:
       - name: Package
         run: |
           set -euo pipefail
-          ASSET="lax-${{ matrix.name }}"
+          ASSET="xen-${{ matrix.name }}"
           mkdir -p dist
-          cp "build/${{ matrix.target }}/lax" dist/lax
-          chmod +x dist/lax
+          cp "build/${{ matrix.target }}/xen" dist/xen
+          chmod +x dist/xen
           cp LICENSE README.md dist/
           {
             echo "commit=$GITHUB_SHA"
             echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "arch=${{ matrix.name }}"
           } > dist/BUILD_INFO.txt
-          tar -czf "${ASSET}.tar.gz" -C dist lax LICENSE README.md BUILD_INFO.txt
+          tar -czf "${ASSET}.tar.gz" -C dist xen LICENSE README.md BUILD_INFO.txt
           sha256sum "${ASSET}.tar.gz" > "${ASSET}.tar.gz.sha256"
           cat "${ASSET}.tar.gz.sha256"
 
@@ -152,8 +152,8 @@ jobs:
         with:
           name: ${{ matrix.name }}
           path: |
-            lax-${{ matrix.name }}.tar.gz
-            lax-${{ matrix.name }}.tar.gz.sha256
+            xen-${{ matrix.name }}.tar.gz
+            xen-${{ matrix.name }}.tar.gz.sha256
           if-no-files-found: error
 
   # 测试门禁：native 构建必须通过测试才发布
@@ -186,23 +186,46 @@ jobs:
             echo
             echo "| Asset | Platform |"
             echo "| --- | --- |"
-            echo "| lax-linux-x86_64.tar.gz | x86-64 (dynamic, glibc) |"
-            echo "| lax-linux-aarch64.tar.gz | ARM64 (static glibc, general Linux) |"
-            echo "| lax-linux-armv7.tar.gz | ARMv7 hard-float (static glibc, general Linux) |"
-            echo "| lax-linux-i686.tar.gz | 32-bit x86 (static glibc) |"
-            echo "| lax-linux-aarch64-bionic.tar.gz | ARM64 (bionic, **Termux / Android**) |"
-            echo "| lax-linux-armv7-bionic.tar.gz | ARMv7 (bionic, **Termux / Android**) |"
+            echo "| xen-linux-x86_64.tar.gz | x86-64 (dynamic, glibc) |"
+            echo "| xen-linux-aarch64.tar.gz | ARM64 (static glibc, general Linux) |"
+            echo "| xen-linux-armv7.tar.gz | ARMv7 hard-float (static glibc, general Linux) |"
+            echo "| xen-linux-i686.tar.gz | 32-bit x86 (static glibc) |"
+            echo "| xen-linux-aarch64-bionic.tar.gz | ARM64 (bionic, **Termux / Android**) |"
+            echo "| xen-linux-armv7-bionic.tar.gz | ARMv7 (bionic, **Termux / Android**) |"
+            echo "| xen-docs.tar.gz | docs/ (optional) |"
             echo
-            echo "Use the \`*-bionic\` builds on Termux / Android. glibc binaries cannot run"
-            echo "on Android: bionic's seccomp kills them with SIGSYS (\`Bad system call\`),"
-            echo "static or dynamic. Other cross builds are statically linked glibc so they"
-            echo "run on any compatible CPU regardless of installed glibc. Native x86-64 is"
-            echo "dynamic and supports the \`dlopen\` extension API."
-            echo
-            echo "\`scripts/update.sh\` picks the right build automatically (bionic on Termux)."
-            echo "Each \`.tar.gz\` has a matching \`.sha256\`."
-            echo "Run \`scripts/update.sh\` to update automatically."
+            echo "Install: \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/master/x.install.sh | sh\`"
+            echo "Update: \`xen update\` (multi-mirror). Use the \`*-bionic\` builds on"
+            echo "Termux / Android — glibc binaries are killed by bionic's seccomp with SIGSYS."
+            echo "Each \`.tar.gz\` has a matching \`.sha256\`; \`latest.json\` describes all assets."
           } > notes.md
+
+      - name: Package docs and latest.json
+        env:
+          BUILD_DATE: ${{ github.event.head_commit.timestamp }}
+        run: |
+          set -euo pipefail
+          tar -czf artifacts/xen-docs.tar.gz docs
+          sha256sum artifacts/xen-docs.tar.gz > artifacts/xen-docs.tar.gz.sha256
+          # latest.json：xen update 与 x.install.sh 的资产清单（含 sha256）
+          python3 - <<'EOF'
+          import hashlib, json, os, glob
+          assets = {}
+          for f in sorted(glob.glob("artifacts/*.tar.gz")):
+              name = os.path.basename(f)
+              h = hashlib.sha256(open(f, "rb").read()).hexdigest()
+              assets[name] = {"sha256": h, "size": os.path.getsize(f)}
+          info = {
+              "name": "xen",
+              "commit": os.environ.get("GITHUB_SHA", ""),
+              "date": os.environ.get("BUILD_DATE", ""),
+              "tag": "latest",
+              "assets": assets,
+          }
+          with open("artifacts/latest.json", "w") as fp:
+              json.dump(info, fp, indent=2)
+          print(json.dumps(info, indent=2))
+          EOF
 
       - name: Publish rolling release
         env:

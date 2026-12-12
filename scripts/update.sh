@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# update.sh - 更新仓库并下载与本机 CPU 匹配的最新预编译 lax
+# update.sh - 更新仓库并下载与本机 CPU 匹配的最新预编译 xen
 #
 # 用法:
-#   scripts/update.sh                 # git pull + 下载最新构建覆盖 build/native/lax
+#   scripts/update.sh                 # git pull + 下载最新构建覆盖 build/native/xen
 #   scripts/update.sh --check-only    # 只检查是否有新构建，不下载、不覆盖
 #   scripts/update.sh --no-pull       # 不执行 git pull，仅下载构建
 #   scripts/update.sh --force         # 即使本地已是该版本也重新下载
@@ -52,8 +52,8 @@ DEBUG="${LAX_DEBUG:-0}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-BIN_PATH="${REPO_ROOT}/build/native/lax"
-STATE_FILE="${REPO_ROOT}/.lax-build-commit"
+BIN_PATH="${REPO_ROOT}/build/native/xen"
+STATE_FILE="${REPO_ROOT}/.xen-build-commit"
 CACHE_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/x-lang/source-cache"
 
 ORIG_ORIGIN=""          # 被临时改写的 remote.origin.url（中断时兜底恢复）
@@ -89,10 +89,10 @@ arch_to_asset() {
     local arch="$1" libc="${2:-glibc}" suffix=""
     [[ "$libc" == "bionic" ]] && suffix="-bionic"
     case "$arch" in
-        x86_64|amd64)                echo "lax-linux-x86_64" ;;
-        aarch64|arm64)               echo "lax-linux-aarch64${suffix}" ;;
-        armv7l|armv7*|armv8l|armhf)  echo "lax-linux-armv7${suffix}" ;;
-        i386|i486|i586|i686)         echo "lax-linux-i686" ;;
+        x86_64|amd64)                echo "xen-linux-x86_64" ;;
+        aarch64|arm64)               echo "xen-linux-aarch64${suffix}" ;;
+        armv7l|armv7*|armv8l|armhf)  echo "xen-linux-armv7${suffix}" ;;
+        i386|i486|i586|i686)         echo "xen-linux-i686" ;;
         *) return 1 ;;
     esac
 }
@@ -101,16 +101,16 @@ self_test() {
     local got want fail=0 libc arch c
     # 每条：arch:libc:期望产物
     local cases=(
-        "x86_64:glibc:lax-linux-x86_64"
-        "aarch64:glibc:lax-linux-aarch64"
-        "armv7l:glibc:lax-linux-armv7"
-        "armv8l:glibc:lax-linux-armv7"
-        "i686:glibc:lax-linux-i686"
-        "aarch64:bionic:lax-linux-aarch64-bionic"
-        "arm64:bionic:lax-linux-aarch64-bionic"
-        "armv7l:bionic:lax-linux-armv7-bionic"
-        "armv8l:bionic:lax-linux-armv7-bionic"
-        "x86_64:bionic:lax-linux-x86_64"
+        "x86_64:glibc:xen-linux-x86_64"
+        "aarch64:glibc:xen-linux-aarch64"
+        "armv7l:glibc:xen-linux-armv7"
+        "armv8l:glibc:xen-linux-armv7"
+        "i686:glibc:xen-linux-i686"
+        "aarch64:bionic:xen-linux-aarch64-bionic"
+        "arm64:bionic:xen-linux-aarch64-bionic"
+        "armv7l:bionic:xen-linux-armv7-bionic"
+        "armv8l:bionic:xen-linux-armv7-bionic"
+        "x86_64:bionic:xen-linux-x86_64"
     )
     for c in "${cases[@]}"; do
         arch="${c%%:*}"; c="${c#*:}"; libc="${c%%:*}"; want="${c#*:}"
@@ -222,7 +222,7 @@ short_err() {
 
 # 测试官方与各镜像连通性（取一个小文件，正好验证 release 资源是否真的能拿）
 test_mirrors() {
-    local probe="${BASE_URL}/lax-linux-x86_64.tar.gz.sha256" src target code
+    local probe="${BASE_URL}/xen-linux-x86_64.tar.gz.sha256" src target code
     echo "== 连通性测试（源记忆: $(describe_cache)） =="
     for src in "${SOURCE_ORDER[@]}"; do
         target="$(source_url "$src" "$probe")"
@@ -458,7 +458,7 @@ ASSET="$(arch_to_asset "$ARCH" "$LIBC")" || {
     exit 1
 }
 # 状态文件按 libc 区分：从 glibc 切到 bionic 时强制重新下载（旧的坏二进制不能复用）
-STATE_FILE="${REPO_ROOT}/.lax-build-commit-${LIBC}"
+STATE_FILE="${REPO_ROOT}/.xen-build-commit-${LIBC}"
 echo "== 架构: $ARCH / $LIBC -> $ASSET =="
 echo "== 网络源: $(describe_cache) =="
 
@@ -543,7 +543,7 @@ if ! (cd "$TMPDIR" && sha256sum -c "${ASSET}.tar.gz.sha256"); then
 fi
 
 echo "== 解压并检查版本 =="
-tar -xzf "${TMPDIR}/${ASSET}.tar.gz" -C "$TMPDIR" lax BUILD_INFO.txt
+tar -xzf "${TMPDIR}/${ASSET}.tar.gz" -C "$TMPDIR" xen BUILD_INFO.txt
 REMOTE_COMMIT="$(grep '^commit=' "$TMPDIR/BUILD_INFO.txt" | cut -d= -f2 || true)"
 
 # ---- 4.5 构建是否真的对应当前源码 ----
@@ -561,7 +561,7 @@ if [[ -n "$EXPECT_COMMIT" && -n "$REMOTE_COMMIT" && "$REMOTE_COMMIT" != "$EXPECT
         if (cd "$RETRY_DIR" && sha256sum -c "${ASSET}.tar.gz.sha256" >/dev/null 2>&1); then
             NEW_COMMIT="$(read_build_commit "${RETRY_DIR}/${ASSET}.tar.gz")"
             if [[ -n "$NEW_COMMIT" ]]; then
-                tar -xzf "${RETRY_DIR}/${ASSET}.tar.gz" -C "$TMPDIR" lax BUILD_INFO.txt
+                tar -xzf "${RETRY_DIR}/${ASSET}.tar.gz" -C "$TMPDIR" xen BUILD_INFO.txt
                 REMOTE_COMMIT="$NEW_COMMIT"
                 echo "  ✓ 重新下载后构建版本: ${REMOTE_COMMIT:0:12}"
             fi
@@ -585,7 +585,7 @@ fi
 
 # ---- 5. 覆盖本地二进制 ----
 mkdir -p "$(dirname "$BIN_PATH")"
-install -m 0755 "${TMPDIR}/lax" "$BIN_PATH"
+install -m 0755 "${TMPDIR}/xen" "$BIN_PATH"
 [[ -n "$REMOTE_COMMIT" ]] && echo "$REMOTE_COMMIT" > "$STATE_FILE"
 
 echo "== 完成 =="
@@ -597,8 +597,8 @@ if [[ -n "$EXPECT_COMMIT" && "$REMOTE_COMMIT" != "$EXPECT_COMMIT"* ]]; then
 fi
 # 自检：装好的二进制自报的 commit 是否与包内 BUILD_INFO 一致。
 # BUILD_INFO 说什么是一回事，文件有没有真被换掉是另一回事（BIN_PATH 指错、
-# 旧文件没覆盖、或 PATH 上还有另一个 lax 时，这一行立刻暴露）。
-SELF_COMMIT="$("$BIN_PATH" --version 2>/dev/null | sed -n 's/^构建: \([0-9a-f]\{7,40\}\).*/\1/p' | head -1)"
+# 旧文件没覆盖、或 PATH 上还有另一个 xen 时，这一行立刻暴露）。
+SELF_COMMIT="$("$BIN_PATH" version 2>/dev/null | sed -n 's/^构建: \([0-9a-f]\{7,40\}\).*/\1/p' | head -1)"
 if [[ -n "$SELF_COMMIT" && -n "$REMOTE_COMMIT" ]]; then
     if [[ "$REMOTE_COMMIT" == "$SELF_COMMIT"* ]]; then
         echo "自检: 二进制自报构建 ${SELF_COMMIT} ✓"

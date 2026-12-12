@@ -1,0 +1,85 @@
+// pkg.h - xen 包管理：清单 / .xe 容器 / 安装布局 / _x_ 缓存 / 架构标记
+//
+// 模型对齐 npm：x.json（应用清单，可自定义指令）、x.mod.json（模块清单）、
+// x.lock.json（依赖锁）。包产物是 .xe —— 自定义二进制容器（不是 zip），
+// 内含元信息、.e（x 二进制 IR）与各平台 C++ 扩展（按 arch 标记，安装时
+// 只取当前平台，缺了报错）。
+#pragma once
+#include "common.h"
+#include "ir.h"
+
+namespace lax {
+
+// ---------------------------------------------------------------- 架构标记
+enum : uint8_t {
+    XE_ARCH_ANY = 0,
+    XE_ARCH_X86_64 = 1,
+    XE_ARCH_X86 = 2,
+    XE_ARCH_AARCH64 = 3,
+    XE_ARCH_ARMV7 = 4,
+};
+uint8_t pkgCurrentArch();
+const char* pkgArchName(uint8_t a);
+
+// ---------------------------------------------------------------- 路径
+std::string pkgHome();                       // $X_HOME，默认 ~/.x
+std::string pkgModuleRoot(bool local);       // <root>/module（local=true → ./.x/module）
+std::string pkgModuleDir(const std::string& name, bool local);
+// 查已安装包的导出面：先项目 .x/module/，再全局 ~/.x/module/
+bool pkgFindInstalledExport(const std::string& name, std::vector<uint8_t>& out,
+                            std::string* pathOut = nullptr);
+bool pkgReadFile(const std::string& path, std::vector<uint8_t>& out);
+bool pkgWriteFile(const std::string& path, const void* data, size_t n);
+bool pkgMkdirs(const std::string& path);
+
+// ---------------------------------------------------------------- 哈希
+std::string pkgSha256Hex(const std::string& data);
+
+// ---------------------------------------------------------------- 清单
+struct PkgManifest {
+    std::string name, version;
+    std::string entry = "src/main.x";        // 入口源码
+    std::string exportFile;                  // 导出面（模块包默认 src/export.x）
+    bool isModule = false;
+    std::vector<std::string> cxx;            // .c++/<名>.cpp 扩展列表
+    std::map<std::string, std::string> deps; // 依赖名 → 版本约束
+    std::map<std::string, std::string> scripts;  // x.json 自定义指令（npm 式）
+    std::string registryJson;                // x.json registry 段（原样 JSON 文本）
+    std::string rawJson;                     // 完整清单（meta.json 用）
+    std::string dir;                         // 清单所在目录
+};
+// dir 下找 x.mod.json（模块）或 x.json（应用）；找不到返回 false
+bool pkgLoadManifest(const std::string& dir, PkgManifest& out, std::string* err);
+// 生成模块/应用脚手架清单文本
+std::string pkgMakeAppJson(const std::string& name);
+std::string pkgMakeModJson(const std::string& name);
+std::string pkgMakeLockJson();   // 空锁
+// 更新 dir 下的 x.lock.json：记录 name → version + integrity（npm lock 简化版）
+void pkgUpdateLockEntry(const std::string& dir, const std::string& name,
+                        const std::string& version, const std::string& integrity);
+
+// ---------------------------------------------------------------- .xe 容器
+struct XeFile {
+    std::string path;        // 包内相对路径（module/x.e、c++/<arch>/x.so …）
+    uint8_t arch = XE_ARCH_ANY;
+    uint8_t kind = 0;        // 0=module .e  1=export.e  2=so  3=meta  4=other
+    std::vector<uint8_t> data;
+};
+struct XePkg {
+    std::string manifestJson;
+    std::vector<XeFile> files;
+};
+std::vector<uint8_t> xeWrite(const XePkg& pkg);
+bool xeRead(const std::vector<uint8_t>& blob, XePkg& out, std::string* err);
+
+// ---------------------------------------------------------------- _x_ 缓存
+// 运行时 IR 生成的 .e 缓存（Python __pycache__ 同款思路）：
+// <entry目录>/_x_/<entry去扩展名>.e，内含源码指纹（path+mtime+size），全命中才复用。
+bool xcacheLoad(const std::string& entryPath, std::vector<uint8_t>& irOut);
+void xcacheStore(const std::string& entryPath, const std::vector<uint8_t>& irBytes,
+                 const std::vector<std::string>& sources);
+
+// ---------------------------------------------------------------- C++ 扩展
+bool pkgCompileCxx(const std::string& srcPath, const std::string& outSo, std::string* err);
+
+} // namespace lax

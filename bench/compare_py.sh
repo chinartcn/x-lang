@@ -1,5 +1,5 @@
 #!/bin/sh
-# 与 CPython 的对照基准：lax(JIT) / lax(解释器) / python3 三方交替运行，取最小墙钟。
+# 与 CPython 的对照基准：xen(JIT) / xen(解释器) / python3 三方交替运行，取最小墙钟。
 #
 #   bench/compare_py.sh              全部 11 个基准
 #   ROUNDS=3 bench/compare_py.sh     调整交替轮数（默认 5）
@@ -9,7 +9,7 @@
 # 计时用 date +%s%N 相减，不依赖 /usr/bin/time 的格式差异。
 # 同时给出扣除启动开销后的净值：CPython 启动约 40ms，对短基准影响明显。
 set -e
-BIN=${LAX:-build/native/lax}
+BIN=${XEN:-build/native/xen}
 PY=${PY:-python3}
 DIR=$(dirname "$0")
 ROUNDS=${ROUNDS:-5}
@@ -26,11 +26,11 @@ startup() {           # $1... = 命令
 SL=$(startup "$BIN" run /tmp/_empty.x)
 SP=$(startup "$PY" /tmp/_empty.x)
 
-echo "lax: $("$BIN" version 2>/dev/null | head -1)  |  python: $($PY -V 2>&1)"
-echo "startup: lax ${SL}ms, python ${SP}ms"
+echo "xen: $("$BIN" version 2>/dev/null | head -1)  |  python: $($PY -V 2>&1)"
+echo "startup: xen ${SL}ms, python ${SP}ms"
 echo
 printf '%-8s %9s %9s %9s | %9s %9s %9s | %8s %8s\n' \
-    bench lax-jit lax-nojit python 'jit-net' 'nojit-net' 'py-net' 'jit/py' 'nojit/py'
+    bench xen-jit xen-nojit python 'jit-net' 'nojit-net' 'py-net' 'jit/py' 'nojit/py'
 for b in arith attr call dict method str fib foriter strcat closure exc; do
     f="$DIR/$b.x"
     [ -f "$f" ] || continue

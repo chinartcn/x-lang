@@ -4,9 +4,15 @@ build/
 *.d
 *.so
 lax
+xen
 
 # 打包产物
 *.laxpkg
+*.xe
+
+# 运行时缓存与本地包目录
+_x_/
+.x/
 
 # 更新脚本状态
 .lax-build-commit*

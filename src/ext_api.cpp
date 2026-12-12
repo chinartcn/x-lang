@@ -2,14 +2,25 @@
 #define LAX_ABI_HOST  // 宿主侧：保留真实函数定义，不启用扩展用的重定向宏
 #include "abi.h"
 #include "vm.h"
+#include "pkg.h"
+#include <nlohmann/json.hpp>
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <unistd.h>
+#include <sys/stat.h>
 
 using namespace lax;
+
+namespace lax {
+// dlopen 加载扩展期间的 .so 路径：register_command 用它把全局指令记到该扩展上
+std::string g_currentExtPath;
+// 全局注册指令（xen 管理：~/.x/cmds.json + ~/.x/cmds/<name>.so）
+void registerGlobalCommand(const std::string& name, const std::string& help,
+                           const std::string& soPath);
+}
 
 // ---------------------------------------------------------------- C 值接口
 extern "C" {
@@ -103,6 +114,16 @@ void lax_register_function(LaxVM* vm, const char* module, const char* name,
     }
 }
 
+// 全局注册指令（由 xen 统一管理）：记录 name → 扩展 .so，
+// 之后 `xen <name> [args]` 会加载该 .so 并调用 lax_cmd_main。
+// 当前加载中的 .so 路径由 loadExtension 设置。
+void lax_register_command(LaxVM* vm, const char* name, const char* help,
+                          LaxCommandFn fn, void* userdata) {
+    (void)vm; (void)fn; (void)userdata;
+    if (!name || !*name) return;
+    lax::registerGlobalCommand(name, help ? help : "", lax::g_currentExtPath);
+}
+
 } // extern "C"
 
 // ---------------------------------------------------------------- dlopen 加载
@@ -124,7 +145,8 @@ static LaxApi g_extApi = {
     &lax_value_truthy,
     &lax_value_string_data,
     &lax_value_type_name,
-    &lax_register_function
+    &lax_register_function,
+    &lax_register_command
 };
 
 void VM::loadExtension(const std::string& path) {
@@ -144,7 +166,9 @@ void VM::loadExtension(const std::string& path) {
         dlclose(handle);
         throw RuntimeError(strfmt("扩展缺少 lax_extension_register 入口: ", path));
     }
+    g_currentExtPath = path;   // register_command 记录全局指令时使用
     reg((LaxVM*)this);
+    g_currentExtPath.clear();
     extHandles.push_back(handle);
 }
 
@@ -172,6 +196,86 @@ void VM::loadEmbeddedExtensions(const std::vector<std::pair<std::string, std::ve
     }
 }
 
+// ---------------------------------------------------------------- 全局注册指令
+// 由 xen 统一管理：写 ~/.x/cmds.json（name → {so, help}），.so 复制到 ~/.x/cmds/。
+void registerGlobalCommand(const std::string& name, const std::string& help,
+                           const std::string& soPath) {
+    if (name.empty() || soPath.empty()) return;
+    std::string home = pkgHome();
+    pkgMkdirs(home + "/cmds");
+    std::string dest = home + "/cmds/" + name + ".so";
+
+    // 源与目标是同一个文件（或同 inode）时跳过复制：
+    // 派发 `xen <name>` 时扩展的 lax_extension_register 会再次注册，
+    // 此时 soPath 就是已 dlopen 映射的 cmds/<name>.so，原地截断重写会
+    // 破坏其内存映射，导致 SIGSEGV。
+    bool sameFile = (dest == soPath);
+    if (!sameFile) {
+        struct stat sa{}, sb{};
+        if (::stat(soPath.c_str(), &sa) == 0 && ::stat(dest.c_str(), &sb) == 0)
+            sameFile = (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino);
+    }
+    if (!sameFile) {
+        // 原子替换：写临时文件后 rename。rename 不破坏已映射旧 inode
+        // 的内存映射（即使目标 .so 正被 dlopen 使用）。
+        std::vector<uint8_t> bytes;
+        if (pkgReadFile(soPath, bytes)) {
+            std::string tmp = dest + ".tmp";
+            if (pkgWriteFile(tmp, bytes.data(), bytes.size())) {
+                if (::rename(tmp.c_str(), dest.c_str()) != 0) {
+                    pkgWriteFile(dest, bytes.data(), bytes.size());
+                    ::unlink(tmp.c_str());
+                }
+            }
+        } else {
+            dest = soPath;
+        }
+    }
+
+    std::string jp = home + "/cmds.json";
+    nlohmann::json j = nlohmann::json::object();
+    {
+        std::vector<uint8_t> old;
+        if (pkgReadFile(jp, old)) {
+            try {
+                j = nlohmann::json::parse(std::string(old.begin(), old.end()));
+            } catch (...) {
+                j = nlohmann::json::object();
+            }
+        }
+    }
+    j[name] = {{"so", dest}, {"help", help}};
+    std::string js = j.dump(2);
+    pkgWriteFile(jp, js.data(), js.size());
+}
+
+// 扩展 CLI 指令派发：加载 .so → 注入 API → 初始化注册表 → 调 lax_cmd_main
+int runExtCommand(VM& vm, const std::string& soPath, int argc, const char** argv) {
+    void* handle = dlopen(soPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        const char* e = dlerror();
+        throw RuntimeError(strfmt("扩展加载失败: ", soPath, " - ", e ? e : "未知错误"));
+    }
+    // 先把符号一次性解析完（注册代码会分配/构造，避开之后再 dlsym 的路径）
+    auto setApi = (void (*)(LaxApi*))dlsym(handle, "lax_set_api");
+    auto reg = (void (*)(LaxVM*))dlsym(handle, "lax_extension_register");
+    using CmdFn = int (*)(LaxVM*, int, const char**);
+    auto cmd = (CmdFn)dlsym(handle, "lax_cmd_main");
+    if (!cmd) {
+        dlclose(handle);
+        throw RuntimeError(strfmt("扩展缺少 lax_cmd_main 入口: ", soPath));
+    }
+    if (setApi) setApi(&g_extApi);
+    if (reg) {
+        g_currentExtPath = soPath;
+        reg((LaxVM*)&vm);
+        g_currentExtPath.clear();
+    }
+    int rc = cmd((LaxVM*)&vm, argc, argv);
+    // 不 dlclose：扩展注册的函数对象仍可能被 VM 引用（析构时也不该卸载代码段）
+    return rc;
+}
+
 // build 时使用的 abi.h 文本（自包含，无需外部头文件）
 // 与 src/abi.h 等价：函数指针表 ABI，扩展不引用宿主符号。
 const char* embeddedAbiHeader() {
@@ -184,6 +288,7 @@ typedef struct LaxVM LaxVM;
 typedef struct LaxValue LaxValue;
 enum { LAX_T_NONE = 0, LAX_T_BOOL = 1, LAX_T_INT = 2, LAX_T_FLOAT = 3, LAX_T_OBJ = 4 };
 typedef LaxValue* (*LaxNativeFn)(LaxVM* vm, LaxValue** args, int argc, void* userdata);
+typedef int (*LaxCommandFn)(LaxVM* vm, int argc, const char** argv, void* userdata);
 typedef struct LaxApi {
     LaxValue* (*value_none)(void);
     LaxValue* (*value_int)(int64_t v);
@@ -199,6 +304,8 @@ typedef struct LaxApi {
     const char* (*value_type_name)(LaxValue* v);
     void (*register_function)(LaxVM* vm, const char* module, const char* name,
                               LaxNativeFn fn, void* userdata);
+    void (*register_command)(LaxVM* vm, const char* name, const char* help,
+                             LaxCommandFn fn, void* userdata);
 } LaxApi;
 #ifdef __cplusplus
 #if defined(__GNUC__)
@@ -222,6 +329,7 @@ inline LAX_USED void lax_set_api(LaxApi* api) { lax_api = api; }
 #define lax_value_string_data  (lax_api->value_string_data)
 #define lax_value_type_name    (lax_api->value_type_name)
 #define lax_register_function  (lax_api->register_function)
+#define lax_register_command   (lax_api->register_command)
 #ifdef __cplusplus
 }
 #endif

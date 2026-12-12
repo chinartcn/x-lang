@@ -148,6 +148,8 @@ public:
     // ---- 模块 ----
     ModuleObj* loadModule(uint32_t idx);                 // 按 IR 模块表加载（带缓存）
     ModuleObj* builtinModule(const std::string& name);   // 内置模块（惰性创建）
+    // import 2：运行时加载包模块（export.e 字节 → ModuleObj）
+    ModuleObj* loadPkgModule(const std::string& name, const std::vector<uint8_t>& irBytes);
 
     // ---- 内置注册 ----
     void registerBuiltin(const std::string& name, NativeFunction fn);
@@ -284,6 +286,9 @@ public:
     GlobalTable builtins;
     std::unordered_map<std::string, Value> builtinModules;   // 已创建的内置模块
     std::vector<Value> loadedModules;                  // 文件模块缓存（按 IR idx，Value 持有引用）
+    // import 2：已加载包的 IRProgram（保持存活 —— FuncObj 只持 raw IRFunc*，
+    // 程序本体由这里兜底持有；进程生命周期内包只加载一次）
+    std::vector<std::shared_ptr<const IRProgram>> pkgProgs;
     std::vector<char*> jitRegions;          // JIT 分配的可执行内存
     bool traceMode = false;
     uint64_t insnCount = 0;

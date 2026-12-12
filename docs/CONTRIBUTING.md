@@ -7,7 +7,7 @@
 - 编译器：支持 C++17 的 `g++`（`clang++` 亦可，需设置 `CXX`）
 - 构建工具：`make`
 - 平台：Linux（代码使用 `dlopen`、`mmap`、`/proc/self/exe` 等 POSIX 接口）
-- 可选：交叉编译器（用于构建其他架构的 `lax` 与扩展）
+- 可选：交叉编译器（用于构建其他架构的 `xen` 与扩展）
 
 构建命令：
 
@@ -31,18 +31,18 @@ make test-asan   # ASAN + UBSan（内存/未定义行为）
 make test-san    # TSAN（线程安全，需重新编译）
 
 # 单独跑某个功能测试
-./build/native/lax run tests/exceptions.x
+./build/native/xen run tests/exceptions.x
 
 # 语法冒烟测试（解析覆盖用，含故意未定义的名字，不用于通过性判断）
-./build/native/lax ast tests/smoke.x          # 输出 AST JSON
-./build/native/lax ast tests/smoke.x --disasm # 输出 IR 反汇编
+./build/native/xen ast tests/smoke.x          # 输出 AST JSON
+./build/native/xen ast tests/smoke.x --disasm # 输出 IR 反汇编
 
 # 调试选项
-./build/native/lax run --trace tests/full_test.x
-LAX_JIT_TRACE=1 ./build/native/lax run tests/full_test.x
-LAX_JIT_DUMP=1 ./build/native/lax run tests/full_test.x    # JIT 编译诊断
-LAX_SAMPLE=1 ./build/native/lax run tests/full_test.x      # 1ms 采样剖析
-LAX_JIT_DENY=OP_LOAD_ATTR ./build/native/lax run tests/jit_semantics.x  # 二分定位
+./build/native/xen run --trace tests/full_test.x
+LAX_JIT_TRACE=1 ./build/native/xen run tests/full_test.x
+LAX_JIT_DUMP=1 ./build/native/xen run tests/full_test.x    # JIT 编译诊断
+LAX_SAMPLE=1 ./build/native/xen run tests/full_test.x      # 1ms 采样剖析
+LAX_JIT_DENY=OP_LOAD_ATTR ./build/native/xen run tests/jit_semantics.x  # 二分定位
 ```
 
 新增测试请放在 `tests/` 下，并在提交前用上述命令验证。改性能相关代码时跑
@@ -143,5 +143,5 @@ docs: 补充并发实现文档
 git status --short
 make
 make test
-./build/native/lax run tests/full_test.x
+./build/native/xen run tests/full_test.x
 ```

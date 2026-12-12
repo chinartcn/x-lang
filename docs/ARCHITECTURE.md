@@ -4,7 +4,7 @@
 
 ## 1. 总体视图
 
-x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三段式运行时。编译器与运行时被链接进同一个可执行文件 `lax`；`lax build` 利用这一点，把自身二进制与序列化后的 IR 拼接成独立程序。
+x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三段式运行时。编译器与运行时被链接进同一个可执行文件 `xen`；`xen build` 利用这一点，把自身二进制与序列化后的 IR 拼接成独立程序。
 
 ```
                      编译期（Compiler）                              运行期（VM）
@@ -22,7 +22,7 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
                         │                                          │              │
                         ▼                                          ▼              ▼
               ┌──────────────────┐                    ┌─────────────────┐  ┌────────────┐
-              │ lax build 自拼接 │                    │ VM::run → execute│  │ ast --disasm│
+              │ xen build 自拼接 │                    │ VM::run → execute│  │ ast --disasm│
               │ → 独立可执行文件 │                    │ （逐指令分派）   │  │ 反汇编查看 │
               └──────────────────┘                    └────────┬────────┘  └────────────┘
                                                                │ 热点调用
@@ -75,11 +75,15 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 | `modules` | 模块表：内置模块或文件模块入口函数 |
 | `extensions` | 内嵌扩展（`.so` 字节） |
 | `concepts` | 概念注册表 |
+| `exports` | 导出面（v4）：名字 + 种类（FUNC/CLASS/IFACE/BOX/CONST），export 模式编译时登记 |
+| `registrySeed` | 项目级注册表种子（v4）：x.json `registry` 段编译期焊入，运行时首开播种 |
+| `pkgName` / `pkgVersion` | 包标识（v4） |
+| `embeddedPkgs` | 内嵌包（v4）：包名 → `export.e` 字节，`xen build` 项目模式焊入依赖 |
 | `main_func` | 主模块函数索引 |
 
 指令按用途分为：栈操作、常量/变量读写、属性/下标、调用/构造、容器构建、控制流、运算与比较、迭代与返回、生成器与断言、import、新特性（类型检查、通道、并发、await）等。每条指令的操作数编码由 `opInfo()` 描述，`decodeInsn()` 统一解码，供 VM、JIT 和反汇编共用。
 
-序列化格式以 `LAXIR\0` 魔数开头，后跟版本与各表的长度前缀数据，详见 [IR 实现文档](Achieve/IR.md)。
+序列化格式以 `LAXIR\0` 魔数开头，后跟 u16 版本（**当前 v4**，反序列化兼容 v3）与各表的长度前缀数据；v4 在尾部新增 exports / registrySeed / pkgName / embeddedPkgs 四段。详见 [IR 实现文档](Achieve/IR.md)。
 
 ## 4. 执行引擎
 
@@ -185,6 +189,12 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 
 `import` 在编译期解析为 `IRModuleEntry`：内置模块（`IRMOD_BUILTIN`）在运行时由 `createBuiltinModule()` 惰性创建并缓存；文件模块（`IRMOD_FILE`）编译为独立入口函数，运行时执行其模块函数得到 `ModuleObj`。模块缓存防止循环导入。
 
+**包解析（import 2）**：内置模块未命中时回落包机制——先查 `prog->embeddedPkgs`（`xen build` 内嵌的依赖），再查磁盘安装目录（项目源码 → 项目 `.x/module/` → 全局 `~/.x/module/`，`$X_HOME` 可覆盖），命中后 `loadPkgModule` 反序列化 `export.e` 并在临时 `ProgScope` 中执行模块体，导出面即顶层绑定。`from m import a, b` 精确导入；命名冲突（`export.x` 内重名、导入名与作用域冲突）在编译期报错。跨 IRProgram 调用通过 `FuncObj::ownerProg` 保持所属常量池（JIT 编译期常量内联在 execFrame 中切换 `jit->consts`）。
+
+**`_x_` 缓存**：`xen run` 把编译产物缓存在源码旁 `_x_/<entry>.e`（`XECCH` 魔数 + 源码指纹 + IR 字节），入口及依赖的路径/mtime/size 全命中才复用。
+
+**SQL / 注册表**：`sql` 与 `registry` 为内置模块（`sqlmod.cpp`）：SQLite 3.49 amalgamation（公有领域，`third_party/sqlite/`）按 C 编译；注册表为类 Windows 的根/子键/值树，SQLite WAL 存储、每进程独立连接，支持 global / project（registrySeed 播种）/ `x-uid:` 临时注册表。
+
 `createBuiltinModule()` 开头调用扩展钩子 `createExtendedModule()`（`stdlib.cpp`），优先提供 23 个满血标准库模块（与内核模块 `sys`/`argparse`/`ast`/`tokenize`/`re` 合计 28 个可导入模块）；其中 json / hashlib / base64 / binascii 由 header-only 单文件库（nlohmann/json、自写 xhash）实现，其余由 C++17 标准库包装。类式对象（哈希对象、Path、Counter/deque）复用 `InstanceObj` + 闭包捕获状态实现，不新增 ObjType，因此与 JIT 完全解耦。详见 [标准库实现](Achieve/STDLIB.md)。
 
 ### 6.2 扩展 ABI
@@ -193,11 +203,11 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 
 ## 7. 打包格式
 
-`lax build file.x -o out` 的产物布局：
+`xen build file.x -o out` 的产物布局：
 
 ```
 ┌──────────────────────────────────┐
-│ lax 自身可执行文件（VM + JIT +  │
+│ xen 自身可执行文件（VM + JIT +  │
 │ 内置函数 + 标准库）               │
 ├──────────────────────────────────┤
 │ 序列化 IR（serializeIR 输出）     │
@@ -209,6 +219,23 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 ```
 
 启动时 `main()` 通过 `/proc/self/exe` 读取自身，检查尾部 16 字节的 `LAXTRAIL` 魔数；若存在则反序列化 IR 并直接运行，跳过 CLI 解析。这就是独立可执行文件的原理。
+
+**`.xe` 包容器**（`xen pack build` 产物，非 zip）：
+
+```
+┌──────────────────────────────────┐
+│ "XEPKG   "（8 字节魔数）        │
+├──────────────────────────────────┤
+│ u32 版本                          │
+├──────────────────────────────────┤
+│ manifest JSON（清单 + 文件表）     │
+├──────────────────────────────────┤
+│ 文件段序列：path|arch|kind|data   │
+│ （module.e / export.e / so / meta）│
+└──────────────────────────────────┘
+```
+
+C++ 扩展按 arch 标记（ANY/x86_64/x86/aarch64/armv7）；`xen install` 只解出当前平台产物，缺平台 `.so` 报错。
 
 ## 8. 模块依赖图
 
@@ -224,7 +251,9 @@ common.h ──▶ lexer.h ──▶ parser.h ──▶ ast.h
                         │
                         ├──▶ builtins.cpp
                         ├──▶ ext_api.cpp
-                        └──▶ main.cpp
+                        ├──▶ pkg.cpp（包机制：.xe 容器 / 清单 / _x_ 缓存）
+                        ├──▶ sqlmod.cpp（SQL + 注册表模块）
+                        └──▶ main.cpp（xen CLI）
 ```
 
 - `common.h`：基础类型、错误、格式化

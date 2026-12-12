@@ -4,10 +4,10 @@
 #   bench/run.sh            对比 JIT 与解释器
 #   bench/run.sh --no-jit   只测解释器
 #
-# 需要先 make（产物 build/native/lax）。计时用 date +%s%N（纳秒）相减，
+# 需要先 make（产物 build/native/xen）。计时用 date +%s%N（纳秒）相减，
 # 避免依赖 /usr/bin/time 的格式差异。
 set -e
-BIN=${LAX:-build/native/lax}
+BIN=${XEN:-build/native/xen}
 DIR=$(dirname "$0")
 ONLY_NOJIT=0
 [ "$1" = "--no-jit" ] && ONLY_NOJIT=1

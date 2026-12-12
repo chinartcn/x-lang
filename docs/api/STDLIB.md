@@ -194,6 +194,60 @@ assert struct.unpack(">hi", struct.pack(">hi", 258, 16909060)) == [258, 16909060
 
 `copyfile(src,dst)` `copy(src,dst)`（递归目录）`move(src,dst)` `rmtree(path)` `disk_usage(path)` → `[total,free,available]`。
 
+## 25. `sql` — 嵌入式 SQL（SQLite 3.49）
+
+内嵌 SQLite amalgamation（公有领域），WAL 模式、每进程独立连接。
+
+```python
+from sql import open as sql_open
+
+db = sql_open(":memory:")        # 或文件路径
+db.exec("create table t(name text, n int)")
+db.exec("insert into t values('a', 1)")
+
+rows = db.query("select name, n from t")   # [{列名: 值}, ...]
+st = db.prepare("select n from t where name = ?")
+st.bind(0, "a")                # 0 基参数下标
+while st.step():               # 有下一行返回 True
+    print(st.column(0))        # 按下标取列
+    print(st.row())            # 整行 {列名: 值}
+st.close()
+db.close()
+```
+
+| API | 说明 |
+|-----|------|
+| `open(path)` | 打开连接（`:memory:` 内存库） |
+| `Connection.exec(sql)` | 执行 DDL/DML |
+| `Connection.query(sql)` | 查询，返回字典列表 |
+| `Connection.prepare(sql)` | 预编译语句 → `Statement` |
+| `Connection.close()` | 关闭连接 |
+| `Statement.bind(i, v)` | 绑定第 i 个参数（0 基） |
+| `Statement.step()` | 推进到下一行（有行 True / 结束 False） |
+| `Statement.column(i)` / `row()` | 取列值 / 整行字典 |
+| `Statement.close()` | 释放语句 |
+
+## 26. `registry` — 注册表（类 Windows 机制，xen 统一管理）
+
+「根/子键/值」树，路径用 `\` 分隔；SQLite WAL 存储、每进程独立连接。分三类作用域：
+
+- **global**：全局注册表（`$X_HOME/registry.db`）；
+- **project**：项目级注册表——`x.json` 的 `registry` 段在编译期焊进二进制（IRProgram::registrySeed），首次打开自动播种；
+- **临时**：`create_temp()` 创建 `x-uid:<32hex>` 临时注册表。
+
+```python
+from registry import create_temp, open as reg_open
+
+r = reg_open(create_temp())     # 或 reg_open("global") / reg_open("project")
+r.set("app\cfg", "port", 8080)
+r.get("app\cfg", "port")       # 8080
+r.keys("app\cfg")              # 该键下的值名列表
+r.subkeys("app")                # 子键名列表 ["cfg", ...]
+r.delete("app\cfg", "port")    # 删值（返回是否删除）
+r.remove("app\cfg")            # 删整个键（含子键）
+r.close()
+```
+
 ## 模块导入形式
 
 ```python

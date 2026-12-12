@@ -30,7 +30,7 @@
 | 文档 | 内容 |
 |------|------|
 | [API 总览](api/README.md) | 所有对外接口的索引与分层说明 |
-| [命令行接口](api/CLI.md) | `lax` 命令、参数、退出码 |
+| [命令行接口](api/CLI.md) | `xen` 命令、参数、退出码 |
 | [语言参考](api/LANGUAGE.md) | 语法、数据类型、表达式、语句、类型系统、并发 |
 | [内置函数](api/BUILTINS.md) | 全局函数、类型对象、反射与元编程接口 |
 | [标准库](api/STDLIB.md) | 28 个内置模块：`sys` `os` `math` `json` `time` `random` `re` `hashlib` `base64` `uuid` `pathlib` `collections` … |
@@ -51,7 +51,7 @@
 | [对象模型实现](Achieve/OBJECTS.md) | 值表示与哨兵、引用计数、隐藏类、字典/全局表布局 |
 | [标准库实现](Achieve/STDLIB.md) | 单文件库选型、模块接入、24 模块实现要点 |
 | [并发实现](Achieve/CONCURRENCY.md) | `go`、`chan`、`select`、`await`、`defer` 的运行时支撑 |
-| [打包与扩展实现](Achieve/PACKAGING.md) | IR 序列化、`lax build` 自拼接、`.so` 加载与内嵌 |
+| [打包与扩展实现](Achieve/PACKAGING.md) | IR 序列化、`xen build` 自拼接、`.so` 加载与内嵌 |
 | [可靠性改造记录](Achieve/RELIABILITY.md) | 并发安全 / 类型语义 / JIT 正确性 / 测试体系 |
 
 ## 贡献者文档

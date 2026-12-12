@@ -18,6 +18,8 @@ bool isBuiltinModuleName(const std::string& name) {
         "struct", "csv", "pathlib", "collections", "itertools",
         "functools", "statistics", "heapq", "bisect", "string",
         "textwrap", "datetime", "shutil",
+        // SQL 与注册表（sqlmod.cpp：SQLite WAL + 类 Windows 注册表）
+        "sql", "registry",
     };
     for (auto* b : builtins)
         if (name == b) return true;
@@ -2644,6 +2646,145 @@ void Compiler::genFunction(FnCtx* ctx) {
     f.excTable = std::move(g.excTable);
 }
 
+// ---------------------------------------------------------------- import 2 命名检查
+// 按出现顺序收集作用域内的绑定名：
+//   * exportMode 的导出面（export.x 顶层）：任何重复绑定 → 「导出名冲突」，
+//     并把 (名字, 种类) 记入 prog.exports —— 函数/类/接口/装箱/常量都可导出；
+//   * from-import 绑定与「当前作用域已有名字」冲突 → 「导入名冲突」（严格模式）。
+// 函数/类/接口体是新作用域（形参先入集合，名字在 def 处绑定）；
+// if/try/for/while/with/match 的子块与外层同作用域。
+static void collectTargetNames(ast::AST* t, std::vector<std::pair<std::string, int>>& out) {
+    using namespace ast;
+    if (auto* nm = dynamic_cast<Name*>(t)) out.push_back({nm->id, nm->line});
+    else if (auto* tu = dynamic_cast<Tuple*>(t))
+        for (auto* e : tu->elts) collectTargetNames(e, out);
+    else if (auto* ls = dynamic_cast<List*>(t))
+        for (auto* e : ls->elts) collectTargetNames(e, out);
+}
+
+void Compiler::checkNameConflicts(ast::AST* node, std::unordered_set<std::string>& bound,
+                                  int depth) {
+    using namespace ast;
+    if (!node) return;
+    const bool exportTop = depth == 0 && opts.exportMode && !exportEntry.empty() &&
+                           curFile == exportEntry;
+    auto addBinding = [&](const std::string& n, int line, uint8_t kind, bool isFromImport) {
+        if (n.empty() || n == "_") return;
+        if (exportTop && bound.count(n))
+            err(strfmt("导出名冲突: '", n, "' 在导出面中重复定义（import 2 不允许重名导出）"), line);
+        if (!exportTop && isFromImport && bound.count(n))
+            err(strfmt("导入名冲突: '", n, "' 已在当前作用域定义（import 2 严格模式）"), line);
+        bound.insert(n);
+        if (exportTop) prog.exports.push_back({n, kind});
+    };
+
+    if (auto* imf = dynamic_cast<ImportFrom*>(node)) {
+        for (auto* a : imf->names) {
+            auto* al = dynamic_cast<Alias*>(a);
+            if (!al) continue;
+            addBinding(al->asname.empty() ? al->name : al->asname, al->line, EXK_ANY, true);
+        }
+        return;
+    }
+    if (auto* im = dynamic_cast<Import*>(node)) {
+        for (auto* a : im->names) {
+            auto* al = dynamic_cast<Alias*>(a);
+            if (!al) continue;
+            std::string bn = al->asname.empty() ? al->name.substr(0, al->name.find('.'))
+                                                : al->asname;
+            addBinding(bn, al->line, EXK_ANY, false);
+        }
+        return;
+    }
+    if (auto* fd = dynamic_cast<FunctionDef*>(node)) {
+        // 函数名在 def 处绑定；函数体是新作用域，形参先入集合
+        addBinding(fd->name, fd->line, EXK_FUNC, false);
+        std::unordered_set<std::string> inner;
+        if (auto* ag = dynamic_cast<arguments*>(fd->args)) {
+            for (auto* a : ag->args) {
+                auto* ap = dynamic_cast<arg*>(a);
+                if (ap) inner.insert(ap->name);
+            }
+        }
+        for (auto* s : fd->body) checkNameConflicts(s, inner, depth + 1);
+        return;
+    }
+    if (auto* cd = dynamic_cast<ClassDef*>(node)) {
+        uint8_t kind = EXK_CLASS;
+        for (auto* b : cd->bases) {
+            if (auto* nm = dynamic_cast<Name*>(b)) {
+                const std::string& bn = nm->id;
+                if (bn == "Integer" || bn == "Double" || bn == "Boolean" || bn == "String")
+                    kind = EXK_BOX;
+            }
+        }
+        addBinding(cd->name, cd->line, kind, false);
+        std::unordered_set<std::string> inner;
+        for (auto* s : cd->body) checkNameConflicts(s, inner, depth + 1);
+        return;
+    }
+    if (auto* id = dynamic_cast<InterfaceDef*>(node)) {
+        addBinding(id->name, id->line, EXK_IFACE, false);
+        std::unordered_set<std::string> inner;
+        for (auto* s : id->body) checkNameConflicts(s, inner, depth + 1);
+        return;
+    }
+    if (auto* as = dynamic_cast<Assign*>(node)) {
+        for (auto* t : as->targets) {
+            std::vector<std::pair<std::string, int>> names;
+            collectTargetNames(t, names);
+            for (auto& [n, ln] : names) addBinding(n, ln, EXK_CONST, false);
+        }
+        return;   // value 是表达式，不含可绑定语句
+    }
+    if (auto* aas = dynamic_cast<AnnAssign*>(node)) {
+        std::vector<std::pair<std::string, int>> names;
+        collectTargetNames(aas->target, names);
+        for (auto& [n, ln] : names) addBinding(n, ln, EXK_CONST, false);
+        return;
+    }
+    if (auto* fs = dynamic_cast<For*>(node)) {
+        std::vector<std::pair<std::string, int>> names;
+        collectTargetNames(fs->target, names);
+        for (auto& [n, ln] : names) addBinding(n, ln, EXK_ANY, false);
+        for (auto* s : fs->body) checkNameConflicts(s, bound, depth);
+        return;
+    }
+    if (auto* ws = dynamic_cast<With*>(node)) {
+        for (auto* it : ws->items) {
+            auto* wi = dynamic_cast<WithItem*>(it);
+            if (wi && wi->target) {
+                std::vector<std::pair<std::string, int>> names;
+                collectTargetNames(wi->target, names);
+                for (auto& [n, ln] : names) addBinding(n, ln, EXK_ANY, false);
+            }
+        }
+        for (auto* s : ws->body) checkNameConflicts(s, bound, depth);
+        return;
+    }
+    if (auto* tr = dynamic_cast<Try*>(node)) {
+        for (auto* s : tr->body) checkNameConflicts(s, bound, depth);
+        for (auto* h : tr->handlers) {
+            auto* eh = dynamic_cast<ExceptHandler*>(h);
+            if (eh && !eh->name.empty()) addBinding(eh->name, eh->line, EXK_ANY, false);
+            if (eh) for (auto* s : eh->body) checkNameConflicts(s, bound, depth);
+        }
+        for (auto* s : tr->orelse) checkNameConflicts(s, bound, depth);
+        for (auto* s : tr->finalbody) checkNameConflicts(s, bound, depth);
+        return;
+    }
+    if (auto* ma = dynamic_cast<MatchAs*>(node)) {
+        if (!ma->name.empty() && ma->name != "_") addBinding(ma->name, ma->line, EXK_ANY, false);
+        if (ma->pattern) checkNameConflicts(ma->pattern, bound, depth);
+        return;
+    }
+    if (dynamic_cast<Lambda*>(node)) return;   // lambda 体是表达式，无绑定语句
+
+    // 其余节点（if/while/match/switch 等语句与各种表达式）：
+    // 子块与外层同作用域，递归下潜即可 —— 表达式里不会有 import/赋值绑定。
+    for (auto* c : node->children()) checkNameConflicts(c, bound, depth);
+}
+
 // ---------------------------------------------------------------- import 注册
 uint32_t Compiler::registerModule(const std::string& modName, const std::string& fromFile, int line) {
     auto it = opts.moduleNameCache.find(modName);
@@ -2686,6 +2827,7 @@ uint32_t Compiler::registerModule(const std::string& modName, const std::string&
         opts.moduleNameCache[modName] = idx;
         return idx;
     }
+    if (opts.sourceLog) opts.sourceLog->push_back(found);
 
     // 先占位（防循环 import），编译后填充 func_idx
     IRModuleEntry e;
@@ -2720,6 +2862,12 @@ uint32_t Compiler::compileModuleSource(const std::string& src, const std::string
     Lexer lx(src, name);
     Parser p(lx.tokenize(), name);
     Module* mod = p.parseModule();
+
+    // import 2 命名检查（导出面重名 / from-import 与作用域已有名冲突）
+    {
+        std::unordered_set<std::string> bound0;
+        for (auto* s : mod->body) checkNameConflicts(s, bound0, 0);
+    }
 
     FnCtx* prevRoot = rootCtx;
     FnCtx* ctx = buildCtxTree(mod);
@@ -2817,6 +2965,9 @@ IRProgram Compiler::compileSource(const std::string& src, const std::string& sou
     opts.moduleCache.clear();
     curFile = sourceName;
     prog.source_name = sourceName;
+    // exportMode：重名检查只针对导出面文件本身（被 import 的子模块不查）
+    exportEntry = opts.exportMode ? sourceName : std::string();
+    if (opts.sourceLog) opts.sourceLog->push_back(sourceName);
     uint32_t mainIdx = compileModuleSource(src, sourceName);
     prog.main_func = mainIdx;
     optimize();

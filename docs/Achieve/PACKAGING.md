@@ -4,7 +4,7 @@
 
 ## 1. IR 序列化落盘
 
-`lax build` 的第一步是编译并序列化：
+`xen build` 的第一步是编译并序列化：
 
 ```cpp
 IRProgram prog = comp.compileFile(file);
@@ -82,7 +82,7 @@ if (loadEmbeddedIR("/proc/self/exe", irBytes)) {
 4. 从 `size - 16 - irSize` 处读取 `irSize` 字节到 `out`；
 5. 成功返回 true。
 
-若文件尾部没有标记（普通 `lax`），则走正常 CLI 解析（`run/ast/build/version`）。
+若文件尾部没有标记（普通 `xen`），则走正常 CLI 解析（`run/ast/build/version`）。
 
 ## 5. 扩展加载
 
@@ -104,7 +104,7 @@ extHandles.push_back(handle);
 - 查找并调用 `lax_extension_register(LaxVM*)` 入口；
 - 句柄保存在 `extHandles`（进程生命周期内不关闭）。
 
-**为什么用函数指针表**：静态链接的可执行文件不导出动态符号（`--export-dynamic` 对静态链接无效），扩展 `.so` 若直接引用 `lax_value_int` 等宿主符号会在 `dlopen` 时报 `undefined symbol`。改为函数指针表后，`abi.h` 的宏把 `lax_value_int(...)` 展开为 `lax_api->value_int(...)`，扩展 `.so` 里只有自己持有的 `lax_api` 全局符号，**零宿主符号依赖**，因此静态版 `lax` 也能加载扩展。扩展源码写法完全不变。
+**为什么用函数指针表**：静态链接的可执行文件不导出动态符号（`--export-dynamic` 对静态链接无效），扩展 `.so` 若直接引用 `lax_value_int` 等宿主符号会在 `dlopen` 时报 `undefined symbol`。改为函数指针表后，`abi.h` 的宏把 `lax_value_int(...)` 展开为 `lax_api->value_int(...)`，扩展 `.so` 里只有自己持有的 `lax_api` 全局符号，**零宿主符号依赖**，因此静态版 `xen` 也能加载扩展。扩展源码写法完全不变。
 
 ### 5.2 内嵌扩展
 

@@ -91,7 +91,7 @@ struct Value { uint64_t tag; union { bool b; int64_t i; double d; Obj* obj; } u;
 
 ## 3. 回归验证要点
 
-- `make test` 的「JIT 一致性」目标：`lax run tests/regression.x` 与 `lax run --no-jit tests/regression.x` 输出必须完全一致。
+- `make test` 的「JIT 一致性」目标：`xen run tests/regression.x` 与 `xen run --no-jit tests/regression.x` 输出必须完全一致。
 - 历史 bug 不得回归：`None` 常量、`%` / `//`、一元负号。
 - 新增覆盖：负数比较、NaN 比较、布尔常量 tag、除零、负位移量、字符串 `+`。
 

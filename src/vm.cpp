@@ -1,6 +1,7 @@
 // vm.cpp - x-lang 虚拟机实现（栈式解释器）
 #include "vm.h"
 #include "compiler.h"
+#include "pkg.h"
 #include <cmath>
 #include <unistd.h>   // getcwd（回溯里把绝对路径显示成相对路径）
 
@@ -1733,7 +1734,12 @@ Value VM::execFrame(FuncObj* fn, Frame& frame) {
         // 2% + 3% 的 mutex 开销）；resolve 的 thread_local 缓存里已经有
         // 「已判定不可 JIT」的负结果，热路径全程无锁。
         size_t need = 0;
+        // 跨程序调用（exec/包模块）：JIT 编译期把常量**内联**进机器码，
+        // 必须用当前 prog（即 fn->ownerProg，由 ProgScope 切好）的常量池。
+        const std::vector<IRConst>* savedConsts = jit->consts;
+        jit->consts = &prog->consts;
         JitFn jf = jit->resolve(&irf, &need);
+        jit->consts = savedConsts;
         if (jf) {
             // JIT 直接使用 Frame::stack 作为值栈：必须先分配好槽位，
             // 否则 stack.data() 为空（vector 未分配）→ 段错误。
@@ -1974,10 +1980,62 @@ ModuleObj* VM::builtinModule(const std::string& name) {
         return it->second.as<ModuleObj>();
     }
     ModuleObj* mod = createBuiltinModule(*this, name);
-    if (!mod) throw RuntimeError(strfmt("ImportError: 未知内置模块 '", name, "'"));
+    if (!mod) {
+        // import 2：内置未命中 → 查内嵌包（xen build 焊进来的）→ 查已安装包
+        std::vector<uint8_t> irBytes;
+        if (prog) {
+            for (auto& [pname, pbytes] : prog->embeddedPkgs) {
+                if (pname == name) { irBytes = pbytes; break; }
+            }
+        }
+        if (irBytes.empty()) {
+            std::string path;
+            if (pkgFindInstalledExport(name, irBytes, &path)) { /* 已填充 irBytes */ }
+        }
+        if (!irBytes.empty()) mod = loadPkgModule(name, irBytes);
+    }
+    if (!mod) throw RuntimeError(strfmt("ImportError: 未知模块 '", name, "'"));
     mod->setGlobal("__name__", Value(makeStr(name)));   // 内置模块同样可自省
     builtinModules[name] = Value(mod);   // 缓存持有 refcount=1
     mod->incref();                       // 调用方持有独立引用
+    return mod;
+}
+
+// import 2：把一个 export.e（序列化 IR）作为模块体执行，顶层绑定即导出面。
+// 与 doExec 同一手法：临时切换 thread_local prog，函数对象经 ownerProgRef
+// 持有程序、调用时由 ProgScope 切回常量/名字池。
+ModuleObj* VM::loadPkgModule(const std::string& name, const std::vector<uint8_t>& irBytes) {
+    std::shared_ptr<IRProgram> progPtr;
+    try {
+        progPtr = std::make_shared<IRProgram>(deserializeIR(irBytes));
+    } catch (XError& e) {
+        throw RuntimeError(strfmt("ImportError: 包 '", name, "' 的 export.e 无效: ", e.what()));
+    }
+    if (progPtr->strCache.size() != progPtr->consts.size())
+        progPtr->strCache.assign(progPtr->consts.size(), nullptr);
+    for (auto& [cname, cmethods] : progPtr->concepts) conceptMethods[cname] = cmethods;
+    pkgProgs.push_back(progPtr);   // 保持程序存活（FuncObj::fn 指向其 funcs）
+
+    auto* mod = new ModuleObj(name);
+    mod->setGlobal("__name__", Value(makeStr(name)));
+    const IRProgram* savedProg = prog;
+    prog = progPtr.get();
+    try {
+        Frame frame;
+        frame.fn = &prog->funcs[prog->main_func];
+        frame.progRef = progPtr;
+        frame.module = mod;
+        frame.locals.resize(frame.fn->n_locals);
+        for (size_t i = 0; i < frame.fn->n_cells; i++)
+            frame.cells.push_back(Value(new CellObj()));
+        if (isExcMark(execute(frame)))
+            throw RaisedException(takePendingExc());
+    } catch (...) {
+        prog = savedProg;
+        mod->decref();
+        throw;
+    }
+    prog = savedProg;
     return mod;
 }
 

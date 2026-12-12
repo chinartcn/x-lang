@@ -1,8 +1,8 @@
 # x-lang
 
-**x-lang** 是一门 Python 风格、图灵完备的脚本语言。本项目（`lax`）是它的完整实现：一个用 C++17 编写的编译器与运行时，包含词法分析、语法分析、AST、字节码编译器、寄存器/栈式混合 IR、虚拟机、基于 SLJIT 的四平台 JIT、标准库、C/C++ 扩展 ABI，以及将脚本打包为独立可执行文件的能力。
+**x-lang** 是一门 Python 风格、图灵完备的脚本语言。本项目（`xen`）是它的完整实现：一个用 C++17 编写的编译器与运行时，包含词法分析、语法分析、AST、字节码编译器、寄存器/栈式混合 IR、虚拟机、基于 SLJIT 的四平台 JIT、标准库、C/C++ 扩展 ABI，以及将脚本打包为独立可执行文件的能力。
 
-第三方依赖均为 header-only 单文件库：内嵌的 SLJIT（BSD-2-Clause，`third_party/sljit/`）用于 JIT 代码生成；nlohmann/json（MIT，`third_party/nlohmann/`）用于满血 JSON；自写的 xhash（MIT，`third_party/xhash/`）用于哈希与编码。其余仅用 C++ 标准库与 POSIX 接口（`dlopen`、`mmap`），编译产物为单个可执行文件 `build/native/lax`。
+第三方依赖均为 header-only 单文件库：内嵌的 SLJIT（BSD-2-Clause，`third_party/sljit/`）用于 JIT 代码生成；nlohmann/json（MIT，`third_party/nlohmann/`）用于满血 JSON；自写的 xhash（MIT，`third_party/xhash/`）用于哈希与编码。其余仅用 C++ 标准库与 POSIX 接口（`dlopen`、`mmap`），编译产物为单个可执行文件 `build/native/xen`。
 
 ## 特性速览
 
@@ -12,29 +12,32 @@
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
 - **标准库**：约 50 个内置函数与类型，**28 个内置模块**（满血版）。除基础模块 `os` `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
 - **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译；属性读写与全局读走单态内联缓存，引用计数内联。与 CPython 3.11 的对照基准见 [性能记录](docs/PERF.md)。
-- **工程能力**：IR 可序列化为二进制，`lax build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌。
+- **工程能力**：IR 可序列化为二进制，`xen build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌。
 
 完整清单见 [特性总览](docs/FEATURES.md)。
 
 ## 快速开始
 
 ```bash
-# 构建（需要 g++ 与 make，C++17）
+# 一键安装（x 语言二进制 + xen CLI，装到 ~/.local/bin）
+curl -fsSL https://raw.githubusercontent.com/chinartcn/x-lang/master/x.install.sh | sh
+
+# 或从源码构建（需要 g++ 与 make，C++17）
 make
 
 # 查看版本与帮助
-./build/native/lax version
-./build/native/lax help
+./build/native/xen version
+./build/native/xen help
 
 # 运行脚本
-
+./build/native/xen run hello.x
 
 # 查看 AST（JSON）或 IR 反汇编
-./build/native/lax ast tests/smoke.x
-./build/native/lax ast tests/smoke.x --disasm
+./build/native/xen ast tests/smoke.x
+./build/native/xen ast tests/smoke.x --disasm
 
 # 打包为独立可执行文件
-./build/native/lax build /tmp/hello.x -o /tmp/hello
+./build/native/xen build /tmp/hello.x -o /tmp/hello
 /tmp/hello
 ```
 
@@ -53,21 +56,30 @@ print(fib(10))   # 输出 55
 
 
 ```bash
-./build/native/lax run hello.x          # 解释执行（含 JIT）
-./build/native/lax build hello.x -o hello
-./hello                          # 独立运行，无需 lax
+./build/native/xen run hello.x          # 解释执行（含 JIT）
+./build/native/xen build hello.x -o hello
+./hello                          # 独立运行，无需 xen
 ```
 
 ## 命令行接口
 
-| 命令                                          | 作用                   |
-| ------------------------------------------- | -------------------- |
-| `lax run <file.x> [args...]`                | 编译并执行（VM + JIT）      |
-| `lax ast <file.x> [--disasm]`               | 输出 AST（JSON）或 IR 反汇编 |
-| `lax build <file.x> [-o out] [--ext e.cpp]` | 打包为独立可执行文件           |
-| `lax version`                               | 版本、构建 commit 与平台信息   |
+xen 是 x 语言的统一 CLI（运行 + 包管理，类似 npm + node 合体）：
+
+| 命令 | 作用 |
+| --- | --- |
+| `xen run <file.x\|脚本名> [args...]` | 编译并执行（VM + JIT）；项目入口 / x.json scripts |
+| `xen ast <file.x> [--disasm]` | 输出 AST（JSON）或 IR 反汇编 |
+| `xen build <file.x\|.> [-o out] [--ext e.cpp]` | 打包为独立可执行文件；项目目录可整包（含内嵌依赖） |
+| `xen init <name> [--module]` | 创建应用项目（x.json）/ 模块（x.mod.json）脚手架 |
+| `xen pack build [path] [-o out.xe]` | 构建模块并打包为 `.xe`（元信息 + .e + 各平台 C++ 扩展） |
+| `xen install <file.xe> [--local]` | 安装 `.xe` 包（默认全局 `~/.x/module/`，`--local` 装项目 `.x/`） |
+| `xen update` | 更新 x 语言到最新 release（多镜像 + sha256 校验） |
+| `xen cmd list\|register <name> <so>\|remove <name>` | 管理全局注册指令（`xen <name>` 派发扩展 CLI） |
+| `xen version` | 版本、构建 commit 与平台信息 |
 
 `run` 常用选项：`--no-opt`（关闭编译优化）、`--no-jit` / `--jit`、`--jit-threshold N`（热点阈值，1 表示首调即编译，用于测试）、`--trace`（执行跟踪）、`--ext <so>`（加载扩展）。详细接口见 [CLI 文档](docs/api/CLI.md)。
+
+**包机制**：`x.json`（应用清单，含 npm 式 `scripts`/`dependencies`/`registry`）与 `x.mod.json`（模块清单，`export`/`cxx`/`deps`）声明项目，`x.lock.json` 锁定依赖版本。模块的 `src/export.x` 声明导出面（函数/类/接口/boxing/常量），import 2 支持 `from m import a, b` 精确导入，命名冲突直接编译报错。运行时解析顺序：项目源码 → 项目 `.x/module/` → 全局 `~/.x/module/`。编译产物缓存在源码旁 `_x_/` 目录（`.e`），源码不变直接复用。
 
 ## 预编译构建与自动更新
 
@@ -75,17 +87,33 @@ GitHub Actions 在每次推送时构建六个平台，测试通过后发布到 [
 
 | 构建 | 平台 | 说明 |
 | --- | --- | --- |
-| `lax-linux-x86_64` | x86-64 | 动态链接，扩展可用 |
-| `lax-linux-aarch64` | ARM64 | 静态 glibc，通用 Linux |
-| `lax-linux-armv7` | ARMv7 hard-float | 静态 glibc，通用 Linux |
-| `lax-linux-i686` | 32-bit x86 | 静态 glibc |
-| `lax-linux-aarch64-bionic` | ARM64 | **bionic，Termux / Android** |
-| `lax-linux-armv7-bionic` | ARMv7 | **bionic，Termux / Android** |
+| `xen-linux-x86_64` | x86-64 | 动态链接，扩展可用 |
+| `xen-linux-aarch64` | ARM64 | 静态 glibc，通用 Linux |
+| `xen-linux-armv7` | ARMv7 hard-float | 静态 glibc，通用 Linux |
+| `xen-linux-i686` | 32-bit x86 | 静态 glibc |
+| `xen-linux-aarch64-bionic` | ARM64 | **bionic，Termux / Android** |
+| `xen-linux-armv7-bionic` | ARMv7 | **bionic，Termux / Android** |
+| `xen-docs.tar.gz` | — | 可选文档（`x.install.sh --with-docs`） |
 
-不想本地 `make` 的话，用更新脚本一步到位：
+release 同时提供每个包的 `.sha256` 与汇总清单 `latest.json`（`xen update` 据此校验与回退镜像）。
+
+**一键安装**（多镜像自动回退，装 `xen` + `x` 别名到 `~/.local/bin`）：
 
 ```bash
-# 拉取源码 + 下载与本机 CPU 匹配的构建 + 覆盖 build/native/lax
+curl -fsSL https://raw.githubusercontent.com/chinartcn/x-lang/master/x.install.sh | sh
+
+# 常用变体
+sh x.install.sh --with-docs                 # 附带 docs/
+sh x.install.sh --system --prefix /usr/local  # 全局安装
+sh x.install.sh --mirrors "https://my.mirror/"  # 自定义镜像优先
+```
+
+**语言自更新**：`xen update` 按「官方 → 镜像」回退下载、SHA256 校验后原地替换自身（`XEN_MIRRORS` 可定制镜像）。
+
+开发者克隆仓库后可用更新脚本拉源码并覆盖本地构建：
+
+```bash
+# 拉取源码 + 下载与本机 CPU 匹配的构建 + 覆盖 build/native/xen
 ./scripts/update.sh
 
 # 只检查有没有新构建，不下载、不覆盖
@@ -112,19 +140,19 @@ GitHub Actions 在每次推送时构建六个平台，测试通过后发布到 [
 
 ### 改动没生效？先看构建 commit
 
-`lax version` 会打印编译时注入的源码 commit：
+`xen version` 会打印编译时注入的源码 commit：
 
 ```text
-$ lax version
-x-lang 1.0.0 (lax)
+$ xen version
+xen 1.0.0 (x-lang)
 构建: 926e1da (2026-12-10T12:14:36Z)
 VM + JIT (x86-64/x86-32/arm64/arm32)
 ```
 
 这一行和 `git log -1 --oneline` 一致，才说明跑的是当前源码。两个常见原因：
 
-- **源码树里的 `build/native/lax` 是旧的**：`git pull` 之后要再 `make`（只拉源码不会重编二进制）；
-- **跑的不是同一个文件**：`update.sh` 装到 `~/.local/bin/lax`，源码树的产物在 `build/native/lax`，用 `which lax` / `./build/native/lax version` 确认自己到底在执行哪个。
+- **源码树里的 `build/native/xen` 是旧的**：`git pull` 之后要再 `make`（只拉源码不会重编二进制）；
+- **跑的不是同一个文件**：`update.sh` 装到 `~/.local/bin/xen`，源码树的产物在 `build/native/xen`，用 `which xen` / `./build/native/xen version` 确认自己到底在执行哪个。
 
 **构建与源码一致性校验（防 CDN 缓存旧包）**：release 资产是「同名覆盖」的，
 `github.com/.../releases/download/latest/...` 会 302 到 CDN，中途任何一层都可能缓存着
@@ -170,7 +198,7 @@ LAX_LIBC=bionic ./scripts/update.sh                                           # 
 
 ```
 x-lang/
-├── Makefile               # 构建脚本：src/*.cpp → build/<target>/ → lax；含交叉编译目标
+├── Makefile               # 构建脚本：src/*.cpp → build/<target>/ → xen；含交叉编译目标
 ├── .github/workflows/     # CI：六平台构建（glibc + bionic）+ 测试门禁 + 发布 latest release
 ├── scripts/update.sh      # 更新脚本：git pull + 下载匹配 CPU 的最新构建
 ├── src/
@@ -235,24 +263,24 @@ make crosstool   # 用 crosstool-NG 构建交叉工具链（见 crosstool/README
 单独运行某个 `.x` 脚本：
 
 ```bash
-./build/native/lax run tests/new_features.x      # 新特性
-./build/native/lax run tests/advanced_features.x # 高级特性
-./build/native/lax run tests/full_test.x         # 综合测试
-./build/native/lax run tests/regression.x        # 可靠性回归（并发/类型/JIT）
-./build/native/lax run tests/smoke.x             # 全语法冒烟测试
-./build/native/lax run tests/language_core.x      # 语言核心（字面量/运算符/控制流/函数）
-./build/native/lax run tests/patterns_features.x  # 模式匹配（match/switch/类模式）
-./build/native/lax run tests/oop_types.x          # 面向对象与类型系统
-./build/native/lax run tests/stdlib_api.x         # 标准库 API 覆盖
-./build/native/lax run tests/concurrency_api.x    # 并发（协程/goroutine/通道/defer/Lock）
-./build/native/lax run tests/exceptions.x        # 异常（try/except/else/finally/raise）
-./build/native/lax run tests/del.x                # 删除语句（del 名字/属性/下标）
-./build/native/lax run tests/genexpr.x            # 生成器表达式（惰性/短路/作用域）
-./build/native/lax run tests/module_name.x        # 模块自省（__name__ / __file__）
-./build/native/lax run tests/bytearray.x          # 字节数组（bytearray/bytes）
-./build/native/lax run tests/random_module.x      # random 模块
-./build/native/lax run tests/comprehensive.x      # 综合覆盖
-./build/native/lax run tests/fixes.x              # 历轮修复的回归
+./build/native/xen run tests/new_features.x      # 新特性
+./build/native/xen run tests/advanced_features.x # 高级特性
+./build/native/xen run tests/full_test.x         # 综合测试
+./build/native/xen run tests/regression.x        # 可靠性回归（并发/类型/JIT）
+./build/native/xen run tests/smoke.x             # 全语法冒烟测试
+./build/native/xen run tests/language_core.x      # 语言核心（字面量/运算符/控制流/函数）
+./build/native/xen run tests/patterns_features.x  # 模式匹配（match/switch/类模式）
+./build/native/xen run tests/oop_types.x          # 面向对象与类型系统
+./build/native/xen run tests/stdlib_api.x         # 标准库 API 覆盖
+./build/native/xen run tests/concurrency_api.x    # 并发（协程/goroutine/通道/defer/Lock）
+./build/native/xen run tests/exceptions.x        # 异常（try/except/else/finally/raise）
+./build/native/xen run tests/del.x                # 删除语句（del 名字/属性/下标）
+./build/native/xen run tests/genexpr.x            # 生成器表达式（惰性/短路/作用域）
+./build/native/xen run tests/module_name.x        # 模块自省（__name__ / __file__）
+./build/native/xen run tests/bytearray.x          # 字节数组（bytearray/bytes）
+./build/native/xen run tests/random_module.x      # random 模块
+./build/native/xen run tests/comprehensive.x      # 综合覆盖
+./build/native/xen run tests/fixes.x              # 历轮修复的回归
 ```
 
 以上 `.x` 脚本全部纳入 `make test`：既跑运行时通过性（输出 `PASSED` 标记），也跑
@@ -261,8 +289,8 @@ JIT / 解释器 / 强制预热三种模式的一致性比对。
 性能基准（`bench/`，与 CPython 对照的方法与数据见 [性能记录](docs/PERF.md)）：
 
 ```bash
-bench/run.sh                        # lax 自身的 6 项基准
-bench/compare_py.sh                 # 11 项，lax JIT / lax 解释器 / CPython 三方交替
+bench/run.sh                        # xen 自身的 6 项基准
+bench/compare_py.sh                 # 11 项，xen JIT / xen 解释器 / CPython 三方交替
 ROUNDS=9 bench/compare_py.sh        # 更多轮次
 PY=/path/to/python3.12 bench/compare_py.sh   # 换 Python 版本
 ```
@@ -272,9 +300,9 @@ PY=/path/to/python3.12 bench/compare_py.sh   # 换 Python 版本
 项目使用内嵌的 [SLJIT](https://github.com/zherczeg/sljit) 作为唯一 JIT 后端，一套代码覆盖 x86-64 / x86-32 / arm64 / arm32。native 之外可通过 Makefile 目标切换：
 
 ```bash
-make arm        # 输出 build/arm/lax       （arm-linux-gnueabihf-g++）
-make arm64      # 输出 build/arm64/lax     （aarch64-linux-gnu-g++）
-make x86-32     # 输出 build/x86-32/lax    （i686-linux-gnu-g++）
+make arm        # 输出 build/arm/xen       （arm-linux-gnueabihf-g++）
+make arm64      # 输出 build/arm64/xen     （aarch64-linux-gnu-g++）
+make x86-32     # 输出 build/x86-32/xen    （i686-linux-gnu-g++）
 make crosstool  # 用 crosstool-NG 构建上述工具链（默认镜像源）
 ```
 

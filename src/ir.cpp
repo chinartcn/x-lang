@@ -452,7 +452,7 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
     // magic + version
     const char magic[6] = {'L', 'A', 'X', 'I', 'R', '\0'};
     b.insert(b.end(), magic, magic + 6);
-    w.u16(3);              // version（2: 异常处理器表；3: 模块 path）
+    w.u16(4);              // version（2: 异常处理器表；3: 模块 path；4: 包机制段）
     w.u32(prog.flags);
     w.str(prog.source_name);
     w.u32(prog.main_func);
@@ -538,6 +538,17 @@ std::vector<uint8_t> serializeIR(const IRProgram& prog) {
         w.str(m.name);
         w.str(m.path);
     }
+    // ---- 版本 4：包机制段 ----
+    // 导出面（export.e）
+    w.u32((uint32_t)prog.exports.size());
+    for (auto& [ename, ekind] : prog.exports) { w.str(ename); w.u8(ekind); }
+    // 项目注册表种子 + 包标识
+    w.str(prog.registrySeed);
+    w.str(prog.pkgName);
+    w.str(prog.pkgVersion);
+    // 内嵌依赖包（包名 → export.e 字节）
+    w.u32((uint32_t)prog.embeddedPkgs.size());
+    for (auto& [pname, pbytes] : prog.embeddedPkgs) { w.str(pname); w.bytes(pbytes); }
     return b;
 }
 
@@ -549,7 +560,7 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
     if (memcmp(r.p, magic, 6) != 0) throw XError("不是有效的 lax IR 文件");
     r.off = 6;
     uint16_t ver = r.u16();
-    if (ver < 1 || ver > 3) throw XError(strfmt("不支持的 IR 版本: ", ver));
+    if (ver < 1 || ver > 4) throw XError(strfmt("不支持的 IR 版本: ", ver));
 
     IRProgram p;
     p.flags = r.u32();
@@ -650,6 +661,18 @@ IRProgram deserializeIR(const std::vector<uint8_t>& bytes) {
         m.func_idx = r.u32();
         m.name = r.str();
         if (ver >= 3) m.path = r.str();
+    }
+    // ---- 版本 4：包机制段（v3 及以下为空）----
+    if (ver >= 4) {
+        n = r.u32();
+        p.exports.resize(n);
+        for (auto& [ename, ekind] : p.exports) { ename = r.str(); ekind = r.u8(); }
+        p.registrySeed = r.str();
+        p.pkgName = r.str();
+        p.pkgVersion = r.str();
+        n = r.u32();
+        p.embeddedPkgs.resize(n);
+        for (auto& [pname, pbytes] : p.embeddedPkgs) { pname = r.str(); pbytes = r.bytes(); }
     }
     p.finalizeNameIds();
     return p;
