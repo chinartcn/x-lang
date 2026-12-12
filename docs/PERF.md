@@ -330,3 +330,89 @@ frame->module == ic->module          // 单态模块
 
 `bench/arith.x`、`attr.x`、`call.x`、`dict.x`、`method.x`、`str.x`，驱动脚本
 `bench/run.sh`。
+
+## 6. 与 CPython 的对照
+
+`bench/compare_py.sh` 把同一份 `.x` 源码同时喂给 lax（JIT / 解释器）和 CPython，
+三方**交替**运行（默认 5 轮，可 `ROUNDS=9`），取最小墙钟，并分别扣除各自
+的启动开销（lax 约 2ms，CPython 约 9ms）。基准文件本身就是合法 Python，
+两边输出逐字节相同（已逐个核对），所以比的是纯粹的执行速度。
+
+环境：AMD EPYC 9K65，g++ 13.3.0 -O2，x-lang 1.0.0（`a0dd81a`），
+CPython 3.11.1（该版本已带自适应特化解释器），无 PyPy 可比。
+
+净耗时（毫秒，已扣启动），`py/jit` > 1 表示 lax 更快：
+
+| 基准      | 测什么                        | lax JIT | lax 解释器 | CPython | py/jit | py/nojit |
+| ------- | ------------------------- | ------: | -----: | ------: | -----: | -------: |
+| arith   | 300 万次 `while` 整数运算       |  **40** |    347 |     164 |  4.10× |    0.47× |
+| attr    | 200 万次 `p.x` / `p.y` 读写   |  **46** |    311 |     177 |  3.85× |    0.57× |
+| str     | 50 万次 `str(i)` + `len`     |  **48** |     92 |      62 |  1.29× |    0.67× |
+| call    | 200 万次 `s = add(s, i)`     |     109 |    260 |     116 |  1.06× |    0.45× |
+| strcat  | 20 万次 `str(i) + "-x"` 入列表  |      38 |     58 |      36 |  0.95× |    0.62× |
+| dict    | 50 万次写入 + 50 万次读取          |      79 |    164 |      71 |  0.90× |    0.43× |
+| closure | 20 万次闭包调用（`nonlocal` 写）   |      15 |     27 |      11 |  0.73× |    0.41× |
+| method  | 200 万次 `l.append(i)`       |     146 |    280 |      94 |  0.64× |    0.34× |
+| fib     | `fib(27)`，63.6 万次调用        |      35 |     73 |      20 |  0.57× |    0.27× |
+| foriter | 100 万次推导式 + `for` 遍历       |      94 |    163 |      47 |  0.50× |    0.29× |
+| exc     | 10 万次 `raise` + `except`   |     224 |    228 |      21 |  0.09× |    0.09× |
+
+- **几何平均：lax JIT 相当于 CPython 的 0.88×**（11 项），解释器路径 0.38×。
+  JIT 相对自己的解释器是 2.33×。
+- 总耗时（11 项相加）：lax JIT 874ms，CPython 819ms，lax 解释器 2003ms。
+
+### 6.1 单操作耗时（纳秒/次）
+
+| 基准      | 循环次数    | lax JIT | lax 解释器 | CPython |
+| ------- | ------- | ------: | -----: | ------: |
+| arith   | 300 万   |    13.3 |  115.7 |    54.7 |
+| attr    | 200 万   |    23.0 |  155.5 |    88.5 |
+| call    | 200 万   |    54.5 |  130.0 |    58.0 |
+| fib     | 63.6 万  |    55.1 |  114.8 |    31.5 |
+| method  | 200 万   |    73.0 |  140.0 |    47.0 |
+| closure | 20 万    |    75.0 |  135.0 |    55.0 |
+| dict    | 100 万   |    79.0 |  164.0 |    71.0 |
+| foriter | 100 万   |    94.0 |  163.0 |    47.0 |
+| str     | 50 万    |    96.0 |  184.0 |   124.0 |
+| strcat  | 20 万    |   190.0 |  290.0 |   180.0 |
+| exc     | 10 万    |  2240.0 | 2280.0 |   210.0 |
+
+### 6.2 读法
+
+**lax 赢在「JIT 内联掉的纯语言级操作」**：arith（4.1×）与 attr（3.85×）的循环体
+完全落在 JIT 生成的机器码里 —— 整数运算不装箱、属性读写走内联单态 IC，
+CPython 3.11 的特化解释器仍要每轮过一次字节码派发与对象装箱。str（1.29×）赢在
+全局内建读也被内联成 IC。
+
+**lax 输在「每轮必须回到 C++ 运行时」**：
+
+- `method`（0.64×）：采样里 45% 在 JIT 代码，12.8% 在 `lax_jit_call`，
+  8.1% + 7.4% 在 `vector::insert` / `_M_realloc_insert`（200 万次 append 的
+  扩容搬移）。CPython 的 `list.append` 是一步到位的 C 函数。
+- `foriter`（0.50×）：`iterNext` 12.6% + `lax_jit_for_iter` 3.2% + `opForIter` 2.1%，
+  迭代器协议每步都要跨回运行时。
+- `fib`（0.57×）：单次调用 55ns vs 31.5ns。CPython 3.11 的调用是「栈帧内联 +
+  一次 C 递归」，lax 的 `callFast` 还要维护 `callStack`（采样里
+  `__tls_get_addr` / `callStack` 合计约 6%）。
+- `closure`（0.73×）：同上，cell 读写也要跨运行时。
+- `dict`（0.90×）：两边接近，但 lax 在 79–174ms 之间波动（50 万条目对页状态与
+  分配器敏感），CPython 稳定在 71–73ms。
+
+**`exc` 差 11 倍，且与 JIT 无关**（JIT 224ms / 解释器 228ms）：lax 的 `raise`
+走 C++ 异常（`throw RaisedException`，见 `src/obj.h:552`、`VM::throwException`），
+采样里 `__gxx_personality_v0` 13.3% + `_Unwind_Find_FDE` 6.7% + 
+`_Unwind_RaiseException` / `__cxa_allocate_exception` 都在栈展开上。
+把 `raise` 换成不抛的 `try` 体后两边立刻拉平（lax 11–17ms，CPython 13–19ms），
+可见开销几乎全在 `throw`/`catch`，不在 `try` 块的建立。这条要追平得把
+`RaisedException` 换成跨帧的状态位 + 显式回退，属于独立的一轮改造。
+
+### 6.3 复现
+
+```bash
+bench/compare_py.sh                        # 11 项，三方交替 5 轮
+ROUNDS=9 bench/compare_py.sh               # 更多轮次
+PY=/path/to/python3.12 bench/compare_py.sh # 换 Python 版本
+```
+
+新增基准：`bench/fib.x`、`foriter.x`、`strcat.x`、`closure.x`、`exc.x`
+（前 6 项沿用 §1 的 `arith`/`attr`/`call`/`dict`/`method`/`str`）。
