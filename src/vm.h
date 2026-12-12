@@ -88,6 +88,22 @@ struct Frame {
 inline Value yieldMark() { Value v; v.tag = 0xDEAD; return v; }
 inline bool isYieldMark(const Value& v) { return v.tag == 0xDEAD; }
 
+// 「待传播异常」返回标记。
+//
+// x-lang 的 raise 早先一律走 C++ 异常（throw RaisedException）：一次 throw 的
+// 代价是 __cxa_allocate_exception + 两阶段栈展开（__gxx_personality_v0 /
+// _Unwind_Find_FDE），实测 10 万次 raise+except 要 224ms（CPython 21ms）。
+//
+// 现在改成：本帧没有可用 handler 时**不抛**，而是把异常对象存进 thread_local
+// 的待传播槽（VM::pendingExc），并返回这个标记。调用方（execute 的 OP_CALL /
+// callValue / generatorNext / loadModule / execFrame …）看到标记就继续向上传播，
+// 直到某一层把它转回 C++ 异常（callValue 这类 C++ 助手边界）或在最外层变成
+// UncaughtException。于是「解释器帧 → 解释器帧」这条最热的路径上不再有 C++
+// 栈展开；只有穿过 C++ 助手（loadAttr / binaryOpValues / 原生函数…）时才退回
+// throw —— 那些路径本来就少，且不改它们就能保持既有语义。
+inline Value excMark() { Value v; v.tag = 0xDEAE; return v; }
+inline bool isExcMark(const Value& v) { return v.tag == 0xDEAE; }
+
 class VM {
 public:
     VM();
@@ -96,12 +112,33 @@ public:
     // ---- 执行入口 ----
     void run(const IRProgram& prog);                     // 执行主程序
     Value callValue(const Value& callable, CallArgs& args);
+    // callValue 的不抛版本：x-lang 异常以「待传播槽 + excMark()」返回，
+    // 只有解释器帧链（execute / callFast / callFunction）用它；C++ 助手
+    // （loadAttr / binaryOpValues / 原生函数…）继续用会抛的 callValue。
+    Value callValueImpl(const Value& callable, CallArgs& args);
     Value callFunction(FuncObj* fn, CallArgs& args);
     // 快速调用：实参为父帧值栈上的连续切片，跳过 CallArgs 直接绑定（见 vm.cpp）
     Value callFast(FuncObj* fn, const Value* argv, size_t npos);
     // 参数已绑定后的执行（JIT 命中 / 解释执行），两条调用路径共用
     Value execFrame(FuncObj* fn, Frame& frame);
     Value execute(Frame& frame);                         // 执行帧直到 RETURN
+
+    // ---- 待传播异常槽 ----
+    // execute 在本帧找不到 handler 时不再抛 C++ 异常，而是把异常对象放进这里
+    // 并返回 excMark()；上一层看到标记就接着找自己的 handler。thread_local：
+    // goroutine 是真线程，各自有独立的一条帧链。
+    static thread_local Value pendingExc;
+    static thread_local bool hasPendingExc;
+    static void setPendingExc(Value e) {
+        pendingExc = std::move(e);
+        hasPendingExc = true;
+    }
+    static Value takePendingExc() {
+        Value e = std::move(pendingExc);
+        pendingExc = Value();
+        hasPendingExc = false;
+        return e;
+    }
 
     // ---- 扩展（ABI）----
     void loadExtension(const std::string& path);   // dlopen .so

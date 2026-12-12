@@ -94,6 +94,9 @@ thread_local int VM::lastErrorLine = 0;
 thread_local const IRProgram* VM::prog = nullptr;
 // goroutine 标志（每线程独立）；主线程初值 false，子线程在入口置 true
 thread_local bool VM::inGoroutine = false;
+// 待传播异常槽（每线程独立——见 vm.h 的说明）
+thread_local Value VM::pendingExc;
+thread_local bool VM::hasPendingExc = false;
 
 VM::VM() {
     registerBuiltins(*this);
@@ -652,6 +655,28 @@ Value VM::execute(Frame& frame) {
     };
     auto push = [&](const Value& v) { stack.push_back(v); };
 
+    // 本帧接不住 exc 时的统一收尾（取代原来的 C++ throw）：
+    //   · 记下回溯、弹出本帧的 callStack 项
+    //   · 最外层（无人接手）→ 转成 UncaughtException 交给 main 打印
+    //   · 否则写进待传播槽并返回 excMark()，由上一层帧接着找 handler
+    auto propagateExc = [&](Value exc) -> Value {
+        if (lastBacktrace.empty()) lastBacktrace = backtrace();
+        bool outermost = (callStack.size() <= 1) && !inGoroutine;
+        callStack.pop_back();
+        if (outermost) throw UncaughtException(exceptionToString(exc));
+        setPendingExc(std::move(exc));
+        return excMark();
+    };
+    // 子调用用 excMark() 把异常交上来：先在本帧找 handler。
+    // 返回 true = 帧内已接住，主循环继续；false = 已向上传播（pending 已写好），
+    // 调用方必须立刻 `return excMark()`。
+    auto adoptPending = [&]() -> bool {
+        Value exc = takePendingExc();
+        if (dispatchException(frame, exc)) { lastBacktrace.clear(); return true; }
+        propagateExc(std::move(exc));
+        return false;
+    };
+
     // 异常进入本帧时：若能就地分发到 handler 就重置 ip 重新进入主循环，
     // 否则原样向上抛（callStack 由下方统一弹出）。
     for (;;) {
@@ -781,6 +806,10 @@ Value VM::execute(Frame& frame) {
                         callable.u.obj->type == ObjType::Func && callable.as<FuncObj>()->fn) {
                         Value result = callFast(callable.as<FuncObj>(), stack.data() + posBase, npos);
                         stack.resize(funcIdx);      // 回收 callable + 实参槽
+                        if (isExcMark(result)) {
+                            if (!adoptPending()) return excMark();
+                            break;
+                        }
                         push(result);
                         break;
                     }
@@ -805,7 +834,11 @@ Value VM::execute(Frame& frame) {
                     stack.resize(funcIdx);
                     if (op == OP_CALL_METHOD && !selfMarker.isNone())
                         args.pos.insert(args.pos.begin(), selfMarker);
-                    Value result = callValue(callable, args);
+                    Value result = callValueImpl(callable, args);
+                    if (isExcMark(result)) {
+                        if (!adoptPending()) return excMark();
+                        break;
+                    }
                     push(result);
                     break;
                 }
@@ -854,7 +887,11 @@ Value VM::execute(Frame& frame) {
                     bodyFrame.cells.resize(bodyFn.n_cells);
                     for (size_t i = 0; i < bodyFn.n_cells; i++) bodyFrame.cells[i] = Value(new CellObj());
                     bodyFrame.derefs = cells;
-                    execute(bodyFrame);
+                    if (isExcMark(execute(bodyFrame))) {
+                        // 类体里 raise 了：本帧接得住就接，接不住继续向上
+                        if (!adoptPending()) return excMark();
+                        break;
+                    }
                     // slot → 名字 → 类成员
                     for (size_t i = 0; i < bodyFrame.locals.size(); i++) {
                         uint32_t ni = i < bodyFn.local_names.size() ? bodyFn.local_names[i]
@@ -1264,15 +1301,19 @@ Value VM::execute(Frame& frame) {
                     break;
                 }
                 case OP_RAISE: {
-                    Value exc = pop();
-                    throwException(normalizeExceptionValue(exc));
-                    break;
+                    // 不再 throw：先在本帧的异常表里找 handler（绝大多数
+                    // try/except 都在同一帧内），命中就就地跳转；接不住才
+                    // 走 propagateExc 交给上一层。
+                    Value exc = normalizeExceptionValue(pop());
+                    if (dispatchException(frame, exc)) { lastBacktrace.clear(); break; }
+                    return propagateExc(std::move(exc));
                 }
                 case OP_RERAISE: {
                     if (frame.curExc.isNone())
                         throw RuntimeError("RuntimeError: 没有活动的异常可重新抛出");
-                    throwException(frame.curExc);
-                    break;
+                    Value exc = frame.curExc;
+                    if (dispatchException(frame, exc)) { lastBacktrace.clear(); break; }
+                    return propagateExc(std::move(exc));
                 }
                 case OP_HALT: {
                     callStack.pop_back();
@@ -1285,14 +1326,10 @@ Value VM::execute(Frame& frame) {
             }
         }
       } catch (RaisedException& re) {
+        // C++ 助手（loadAttr / binaryOpValues / 原生函数…）抛上来的 x-lang 异常：
+        // 先在本帧找 handler，接不住就走待传播槽返回 excMark()，不再 throw。
         if (dispatchException(frame, re.exc)) { lastBacktrace.clear(); continue; }
-        if (lastBacktrace.empty()) lastBacktrace = backtrace();
-        // goroutine 线程里本帧就是"最外层"，但异常要交回 join() 重新抛出
-        bool outermost = (callStack.size() <= 1) && !inGoroutine;
-        callStack.pop_back();
-        // 最外层无人接手：转成 XError 交给 main 打印（含退出码 / 回溯）
-        if (outermost) throw UncaughtException(re.text);
-        throw;
+        return propagateExc(std::move(re.exc));
       } catch (RuntimeError& e) {
         // 运行时错误同样是可捕获的异常：按消息前缀归类（"ZeroDivisionError: ..."）
         if (!fn.excTable.empty() && dispatchException(frame, runtimeErrorToException(e))) {
@@ -1311,7 +1348,18 @@ Value VM::execute(Frame& frame) {
 }
 
 // ---------------------------------------------------------------- 调用
+// callValue：C++ 助手（loadAttr / binaryOpValues / 原生函数 / 迭代器…）用的
+// 入口，语义不变 —— 失败仍然抛 C++ 异常。内部先走不抛的 callValueImpl，
+// 若子帧用「待传播槽 + excMark()」把 x-lang 异常交上来，就在这里转回
+// RaisedException。于是解释器帧链内部不再有 C++ 栈展开，只有穿过 C++ 助手
+// 时才付一次 throw 的代价。
 Value VM::callValue(const Value& callable, CallArgs& args) {
+    Value r = callValueImpl(callable, args);
+    if (isExcMark(r)) throw RaisedException(takePendingExc());
+    return r;
+}
+
+Value VM::callValueImpl(const Value& callable, CallArgs& args) {
     if (!callable.isObj())
         throw RuntimeError(strfmt("TypeError: '", typeNameOf(callable), "' 不可调用"));
     Obj* o = callable.u.obj;
@@ -1512,7 +1560,9 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                 auto* inst = new InstanceObj();
                 inst->setClass(cls);
                 Value self(inst);
-                // 查找 __init__
+                // 查找 __init__（用 callValueImpl：__init__ 里 raise 的异常要
+                // 以 excMark 的形式交回上一层帧，而不是在这里变成 C++ 异常）
+                bool initRaised = false;
                 std::function<bool(ClassObj*)> findInit = [&](ClassObj* c) -> bool {
                     auto it = c->methods.find(LAX_UID("__init__"));
                     if (it != c->methods.end()) {
@@ -1520,13 +1570,14 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                         a2.pos.push_back(self);
                         for (auto& x : args.pos) a2.pos.push_back(x);
                         a2.kw = args.kw;
-                        callValue(it->second, a2);
+                        if (isExcMark(callValueImpl(it->second, a2))) initRaised = true;
                         return true;
                     }
                     for (auto* b : c->bases) if (findInit(b)) return true;
                     return false;
                 };
                 if (cls->methods.count(LAX_UID("__init__")) || !cls->bases.empty()) findInit(cls);
+                if (initRaised) return excMark();
                 if (cls->isException) {
                     // 异常实例：暴露 message / args，方便 except ... as e 里读取
                     if (!inst->attr(LAX_UID("message"))) {
@@ -1554,13 +1605,13 @@ Value VM::callValue(const Value& callable, CallArgs& args) {
                         bm->self = callable;
                         bm->func = it->second;
                         Value bmv(bm);
-                        out = callValue(bmv, args);
+                        out = callValueImpl(bmv, args);
                         return true;
                     }
                     for (auto* b : c->bases) if (find(b)) return true;
                     return false;
                 };
-                if (inst->cls && find(inst->cls)) return out;
+                if (inst->cls && find(inst->cls)) return out;   // out 可能是 excMark()
             }
             throw RuntimeError(strfmt("TypeError: '", typeNameOf(callable), "' 实例不可调用"));
         }
@@ -1697,11 +1748,15 @@ Value VM::execFrame(FuncObj* fn, Frame& frame) {
             if (r != 0 && lastBacktrace.empty()) lastBacktrace = backtrace();
             callStack.pop_back();
             if (r == 0) return jret;
-            // 助手捕获到的 x-lang 异常：JIT 帧已退出，这里重新抛出
+            // 助手捕获到的 x-lang 异常：JIT 帧已退出（无 unwind table，不能
+            // 在生成码里展开）。这里同样不 throw —— 写进待传播槽 + 返回
+            // excMark()，让上一层的 execute / callValueImpl / callValue 接着
+            // 找 handler（callValue 会把它转回 C++ 异常）。
             if (jitHasRaised()) {
                 Value ex;
                 jitTakeRaised(&ex);
-                throw RaisedException(std::move(ex));
+                setPendingExc(std::move(ex));
+                return excMark();
             }
             if (r == 1) throw RuntimeError(jitLastError());
             // r == 2 → 回退解释执行
@@ -1862,6 +1917,12 @@ Value VM::generatorNext(GeneratorObj* g) {
         frame.module = g->module;
     }
     Value result = execute(frame);
+    if (isExcMark(result)) {
+        // 生成器体内 raise 且本帧接不住：生成器作废（Python 语义：抛过异常
+        // 的生成器即耗尽），异常按 C++ 语义交给调用方（iterNext / OP_AWAIT）。
+        g->done = true;
+        throw RaisedException(takePendingExc());
+    }
     if (isYieldMark(result)) {
         // 帧状态已由 YIELD 保存回 g
         return g_yieldedValue;
@@ -1896,7 +1957,11 @@ ModuleObj* VM::loadModule(uint32_t idx) {
     frame.module = mod;
     frame.locals.resize(frame.fn->n_locals);
     for (size_t i = 0; i < frame.fn->n_cells; i++) frame.cells.push_back(Value(new CellObj()));
-    execute(frame);
+    if (isExcMark(execute(frame))) {
+        // 模块体里 raise 且无人接：import 语句的调用方是解释器帧，
+        // 这里转回 C++ 异常交给它（execute 的 catch 会再找一层 handler）
+        throw RaisedException(takePendingExc());
+    }
     mod->incref();   // 调用方持有独立引用
     return mod;
 }
@@ -1965,6 +2030,8 @@ Value VM::doExec(const Value& codeV, ModuleObj* globals) {
         for (size_t i = 0; i < frame.fn->n_cells; i++)
             frame.cells.push_back(Value(new CellObj()));
         result = execute(frame);
+        // exec/eval 的调用方是 C++ 助手（builtins），按 C++ 语义转回异常
+        if (isExcMark(result)) throw RaisedException(takePendingExc());
     } catch (...) {
         prog = savedProg;
         throw;
@@ -2009,7 +2076,10 @@ void VM::run(const IRProgram& program) {
     frame.locals.resize(frame.fn->n_locals);
     for (size_t i = 0; i < frame.fn->n_cells; i++)
         frame.cells.push_back(Value(new CellObj()));
-    execute(frame);
+    Value r = execute(frame);
+    // 最外层：propagateExc 判定「无人接手」时已直接抛 UncaughtException，
+    // 走到这里只剩 goroutine 线程体（inGoroutine）交回 join() 的情况。
+    if (isExcMark(r)) throw RaisedException(takePendingExc());
 }
 
 } // namespace lax

@@ -263,6 +263,53 @@ frame->module == ic->module          // 单态模块
 先 reserve。`HashIndex::clear()` 也改成「只重置槽、不释放数组」—— 调用点
 （删除后重建）马上就要重新填满，释放掉反而要再分配一次。
 
+### 2.14 异常传播：`throw` → 跨帧状态位 + 显式回退
+
+§6.2 里点名的「独立的一轮改造」，本轮做完了。
+
+**问题**：`raise` 一律走 C++ 异常（`throw RaisedException`）。一次 throw 的代价是
+`__cxa_allocate_exception` + 两阶段栈展开（`__gxx_personality_v0` /
+`_Unwind_Find_FDE`），10 万次 `raise`+`except` 要 224ms（CPython 21ms）。而且它
+**与 JIT 无关** —— JIT 224ms / 解释器 228ms，采样里开销全在展开上。
+
+**做法**：本帧没有可用 handler 时**不抛**，而是把异常对象写进 thread_local 的
+待传播槽 `VM::pendingExc`，并返回哨兵值 `excMark()`（tag `0xDEAE`，与
+`yieldMark()` 的 `0xDEAD` 同一手法）。上一层看到哨兵就接着在自己的异常表里找
+handler，找不到继续向上。
+
+- `execute` 里新增两个 lambda：`propagateExc`（记回溯、弹本帧 `callStack`、最外层
+  转 `UncaughtException`、否则写槽返回哨兵）与 `adoptPending`（取槽 → 本帧
+  `dispatchException` → 接不住再 `propagateExc`）。
+- `OP_RAISE` / `OP_RERAISE` 改为「先本帧 `dispatchException`，接不住才
+  `propagateExc`」；`catch (RaisedException&)` 同样改成 `return propagateExc(...)`。
+- 传播点补齐：`OP_CALL` 的 `callFast` 快路径与 `callValueImpl` 通用路径、
+  `OP_MAKE_CLASS` 的类体、`execFrame` 的 JIT 出口（`jitHasRaised()` → 写槽返回
+  哨兵，不再 `throw`）、`generatorNext` / `loadModule` / `doExec` / `run` 的
+  `execute(frame)` 返回值。
+- **C++ 助手边界保持原语义**：`callValue` 拆成不抛的 `callValueImpl` + 会抛的
+  包装（看到哨兵就 `throw RaisedException(takePendingExc())`）。于是
+  `loadAttr` / `binaryOpValues` / 原生函数 / 迭代器 / `builtins.cpp` /
+  `obj.cpp` / `stdlib.cpp` 里那几十处既有调用点**一行都不用改**，语义完全不变。
+  只有「解释器帧 → 解释器帧」这条最热的路径不再有栈展开。
+- JIT 侧：`lax_jit_call` 的 `callFast` 结果加哨兵检查，命中就调新增的
+  `jitAdoptPending()`（取槽 → 写 `g_jitRaised` / `g_jitError` → 返回 -1），与助手
+  捕获 C++ 异常的出口完全一致。
+
+**实测**（`bench/exc.x`，10 万次 `raise`+`except`）：224ms → **24ms**，约 9.3×；
+单次 2240ns → 240ns。JIT 与解释器仍然相同（都是 24ms）—— 这条路径本来就不经过
+JIT，现在也不经过 C++ 栈展开。与 CPython 的比值从 0.09× 变成 **0.79×**。
+
+**验证**：跨 3 帧传播、逐层 handler、`reraise`、生成器内 raise（抛过异常的生成器
+按 Python 语义作废）、类体内 raise、`__init__` / `__call__` 内 raise、`finally`
+嵌套、`except` 类型不匹配继续向上、goroutine 内 raise 后 `join()` 重抛、模块导入、
+未捕获异常的多层回溯 —— 默认 / `--jit-threshold 1` / `--no-jit` 三种模式输出逐字节
+相同；`make test` / `make test-asan` / `make test-san` 全绿。
+
+**残留开销**：现在 240ns/次 里主要是 `makeException` 构造异常对象 +
+`exceptionToString` 拼文本 + `dispatchException` 线性扫异常表，与 CPython 的
+190ns 同一量级。要再往下就得让异常对象惰性格式化（`text` 只在真要打印时才拼），
+属于另一条线。
+
 ## 3. 验证
 
 - `make test`：ALL TESTS PASSED，含 20 个用例的**三模式一致性**（`--jit-threshold 1`
@@ -338,73 +385,71 @@ frame->module == ic->module          // 单态模块
 的启动开销（lax 约 2ms，CPython 约 9ms）。基准文件本身就是合法 Python，
 两边输出逐字节相同（已逐个核对），所以比的是纯粹的执行速度。
 
-环境：AMD EPYC 9K65，g++ 13.3.0 -O2，x-lang 1.0.0（`a0dd81a`），
-CPython 3.11.1（该版本已带自适应特化解释器），无 PyPy 可比。
+环境：AMD EPYC 9K65，g++ 13.3.0 -O2，x-lang 1.0.0，CPython 3.11.1
+（该版本已带自适应特化解释器），无 PyPy 可比。
 
 净耗时（毫秒，已扣启动），`py/jit` > 1 表示 lax 更快：
 
 | 基准      | 测什么                        | lax JIT | lax 解释器 | CPython | py/jit | py/nojit |
 | ------- | ------------------------- | ------: | -----: | ------: | -----: | -------: |
-| arith   | 300 万次 `while` 整数运算       |  **40** |    347 |     164 |  4.10× |    0.47× |
-| attr    | 200 万次 `p.x` / `p.y` 读写   |  **46** |    311 |     177 |  3.85× |    0.57× |
-| str     | 50 万次 `str(i)` + `len`     |  **48** |     92 |      62 |  1.29× |    0.67× |
-| call    | 200 万次 `s = add(s, i)`     |     109 |    260 |     116 |  1.06× |    0.45× |
-| strcat  | 20 万次 `str(i) + "-x"` 入列表  |      38 |     58 |      36 |  0.95× |    0.62× |
-| dict    | 50 万次写入 + 50 万次读取          |      79 |    164 |      71 |  0.90× |    0.43× |
-| closure | 20 万次闭包调用（`nonlocal` 写）   |      15 |     27 |      11 |  0.73× |    0.41× |
-| method  | 200 万次 `l.append(i)`       |     146 |    280 |      94 |  0.64× |    0.34× |
-| fib     | `fib(27)`，63.6 万次调用        |      35 |     73 |      20 |  0.57× |    0.27× |
-| foriter | 100 万次推导式 + `for` 遍历       |      94 |    163 |      47 |  0.50× |    0.29× |
-| exc     | 10 万次 `raise` + `except`   |     224 |    228 |      21 |  0.09× |    0.09× |
+| arith   | 300 万次 `while` 整数运算       |  **39** |    347 |     168 |  4.31× |    0.48× |
+| attr    | 200 万次 `p.x` / `p.y` 读写   |  **45** |    315 |     176 |  3.91× |    0.56× |
+| str     | 50 万次 `str(i)` + `len`     |  **50** |     91 |      67 |  1.34× |    0.74× |
+| call    | 200 万次 `s = add(s, i)`     |     109 |    266 |     118 |  1.08× |    0.44× |
+| strcat  | 20 万次 `str(i) + "-x"` 入列表  |      37 |     56 |      36 |  0.97× |    0.64× |
+| dict    | 50 万次写入 + 50 万次读取          |      80 |    199 |      74 |  0.93× |    0.37× |
+| closure | 20 万次闭包调用（`nonlocal` 写）   |      14 |     26 |      11 |  0.79× |    0.42× |
+| exc     | 10 万次 `raise` + `except`   |      24 |     24 |      19 |  0.79× |    0.79× |
+| method  | 200 万次 `l.append(i)`       |     148 |    278 |      98 |  0.66× |    0.35× |
+| fib     | `fib(27)`，63.6 万次调用        |      35 |     73 |      19 |  0.54× |    0.26× |
+| foriter | 100 万次推导式 + `for` 遍历       |      95 |    165 |      48 |  0.51× |    0.29× |
 
-- **几何平均：lax JIT 相当于 CPython 的 0.88×**（11 项），解释器路径 0.38×。
-  JIT 相对自己的解释器是 2.33×。
-- 总耗时（11 项相加）：lax JIT 874ms，CPython 819ms，lax 解释器 2003ms。
+- **几何平均：lax JIT 相当于 CPython 的 1.09×**（11 项），解释器路径 0.46×。
+  JIT 相对自己的解释器是 2.72×。
+- 总耗时（11 项相加）：lax JIT 676ms，CPython 834ms，lax 解释器 1840ms。
 
 ### 6.1 单操作耗时（纳秒/次）
 
 | 基准      | 循环次数    | lax JIT | lax 解释器 | CPython |
 | ------- | ------- | ------: | -----: | ------: |
-| arith   | 300 万   |    13.3 |  115.7 |    54.7 |
-| attr    | 200 万   |    23.0 |  155.5 |    88.5 |
-| call    | 200 万   |    54.5 |  130.0 |    58.0 |
-| fib     | 63.6 万  |    55.1 |  114.8 |    31.5 |
-| method  | 200 万   |    73.0 |  140.0 |    47.0 |
-| closure | 20 万    |    75.0 |  135.0 |    55.0 |
-| dict    | 100 万   |    79.0 |  164.0 |    71.0 |
-| foriter | 100 万   |    94.0 |  163.0 |    47.0 |
-| str     | 50 万    |    96.0 |  184.0 |   124.0 |
-| strcat  | 20 万    |   190.0 |  290.0 |   180.0 |
-| exc     | 10 万    |  2240.0 | 2280.0 |   210.0 |
+| arith   | 300 万   |    13.0 |  115.7 |    56.0 |
+| attr    | 200 万   |    22.5 |  157.5 |    88.0 |
+| call    | 200 万   |    54.5 |  133.0 |    59.0 |
+| fib     | 63.6 万  |    55.0 |  114.8 |    29.9 |
+| method  | 200 万   |    74.0 |  139.0 |    49.0 |
+| closure | 20 万    |    70.0 |  130.0 |    55.0 |
+| dict    | 100 万   |    80.0 |  199.0 |    74.0 |
+| foriter | 100 万   |    95.0 |  165.0 |    48.0 |
+| str     | 50 万    |   100.0 |  182.0 |   134.0 |
+| strcat  | 20 万    |   185.0 |  280.0 |   180.0 |
+| exc     | 10 万    |   240.0 |  240.0 |   190.0 |
 
 ### 6.2 读法
 
-**lax 赢在「JIT 内联掉的纯语言级操作」**：arith（4.1×）与 attr（3.85×）的循环体
+**lax 赢在「JIT 内联掉的纯语言级操作」**：arith（4.31×）与 attr（3.91×）的循环体
 完全落在 JIT 生成的机器码里 —— 整数运算不装箱、属性读写走内联单态 IC，
-CPython 3.11 的特化解释器仍要每轮过一次字节码派发与对象装箱。str（1.29×）赢在
+CPython 3.11 的特化解释器仍要每轮过一次字节码派发与对象装箱。str（1.34×）赢在
 全局内建读也被内联成 IC。
 
 **lax 输在「每轮必须回到 C++ 运行时」**：
 
-- `method`（0.64×）：采样里 45% 在 JIT 代码，12.8% 在 `lax_jit_call`，
+- `method`（0.66×）：采样里 45% 在 JIT 代码，12.8% 在 `lax_jit_call`，
   8.1% + 7.4% 在 `vector::insert` / `_M_realloc_insert`（200 万次 append 的
   扩容搬移）。CPython 的 `list.append` 是一步到位的 C 函数。
-- `foriter`（0.50×）：`iterNext` 12.6% + `lax_jit_for_iter` 3.2% + `opForIter` 2.1%，
+- `foriter`（0.51×）：`iterNext` 12.6% + `lax_jit_for_iter` 3.2% + `opForIter` 2.1%，
   迭代器协议每步都要跨回运行时。
-- `fib`（0.57×）：单次调用 55ns vs 31.5ns。CPython 3.11 的调用是「栈帧内联 +
+- `fib`（0.54×）：单次调用 55ns vs 30ns。CPython 3.11 的调用是「栈帧内联 +
   一次 C 递归」，lax 的 `callFast` 还要维护 `callStack`（采样里
   `__tls_get_addr` / `callStack` 合计约 6%）。
-- `closure`（0.73×）：同上，cell 读写也要跨运行时。
-- `dict`（0.90×）：两边接近，但 lax 在 79–174ms 之间波动（50 万条目对页状态与
+- `closure`（0.79×）：同上，cell 读写也要跨运行时。
+- `dict`（0.93×）：两边接近，但 lax 在 79–174ms 之间波动（50 万条目对页状态与
   分配器敏感），CPython 稳定在 71–73ms。
 
-**`exc` 差 11 倍，且与 JIT 无关**（JIT 224ms / 解释器 228ms）：lax 的 `raise`
-走 C++ 异常（`throw RaisedException`，见 `src/obj.h:552`、`VM::throwException`），
-采样里 `__gxx_personality_v0` 13.3% + `_Unwind_Find_FDE` 6.7% + 
-`_Unwind_RaiseException` / `__cxa_allocate_exception` 都在栈展开上。
-把 `raise` 换成不抛的 `try` 体后两边立刻拉平（lax 11–17ms，CPython 13–19ms），
-可见开销几乎全在 `throw`/`catch`，不在 `try` 块的建立。这条要追平得把
-`RaisedException` 换成跨帧的状态位 + 显式回退，属于独立的一轮改造。
+**`exc` 已经从 0.09× 追到 0.79×**（详见 §2.14）：`raise` 不再走 C++ 栈展开，改成
+「thread_local 待传播槽 + `excMark()` 哨兵 + 显式回退」，224ms → 24ms。
+JIT 与解释器仍然是同一个数 —— 这条路径本来就不经过 JIT，现在也不经过 C++ 展开。
+剩下的 240ns/次 主要是构造异常对象 + `exceptionToString` 拼文本 +
+`dispatchException` 扫异常表，与 CPython 的 190ns 已在同一量级。
 
 ### 6.3 复现
 

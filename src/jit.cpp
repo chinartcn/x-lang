@@ -14,6 +14,15 @@ static void jitCatchRaised(const RaisedException& e) {
     g_jitRaised = e.exc;
     g_jitError = e.text;
 }
+// 子帧用「待传播槽 + excMark()」把异常交上来（VM 不再 throw）时的出口：
+// 从 VM 的 thread_local 槽里取出来，转成与 jitCatchRaised 相同的状态。
+// 返回 -1，调用方直接 `return jitAdoptPending();`。
+static int64_t jitAdoptPending() {
+    Value ex = VM::takePendingExc();
+    g_jitRaised = ex;
+    g_jitError = exceptionToString(ex);
+    return -1;
+}
 
 
 // ---------------------------------------------------------------------------
@@ -185,6 +194,10 @@ extern "C" int64_t lax_jit_call(VM* vm, Frame* frame, int64_t spBytes, int64_t p
             if (f->fn) {
                 Value result = vm->callFast(f, st.data() + posBase, npos);
                 for (uint16_t i = 0; i < npos; i++) st[posBase + i] = Value();  // 归还实参槽
+                // 子帧接不住异常时会返回 excMark()（不再 throw）：JIT 帧没有
+                // unwind table，这里就地转成 g_jitRaised + -1，与助手捕获
+                // C++ 异常的出口完全一致。
+                if (isExcMark(result)) return jitAdoptPending();
                 st[funcIdx] = std::move(result);
                 return (int64_t)((funcIdx + 1) * 16);
             }
