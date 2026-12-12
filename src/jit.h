@@ -28,6 +28,32 @@ struct JitAttrIC {
     uint32_t pad = 0;
 };
 
+// 全局变量读的单态 IC（对应 C2）。
+//
+// 模块全局表是「按 uid 分页的稠密数组」（见 obj.h 的 GlobalTable）：一次
+// LOAD_GLOBAL 只需要 pages[uid>>6] 取页 + 页内下标，本来就没有哈希与比较。
+// 但只要还走助手，就还有一次 icall（参数搬运 + 保存/恢复 scratch 寄存器）
+// 和一张异常处理表。IC 把这几步也去掉：
+//
+//   命中条件（全部在生成码里判定，任一条不满足 → 跳慢路径）：
+//     frame->module == ic->module          （同一模块，模块指针稳定）
+//     ∧ page 下标在 pages 范围内
+//     ∧ pages[uid>>6] == ic->page          （页一旦分配就不移动/不释放）
+//     ∧ 该页位图第 off 位已置              （uid 已定义，且没有 del 过）
+//
+// 页指针可以直接比较，是因为 GlobalTable 的页是 `new GlobalPage()` 单独分配
+// 的、pages 数组只存指针：数组扩容不影响页地址，只有模块销毁才释放页。
+struct JitGlobalIC {
+    void* module = nullptr;   // ModuleObj*
+    void* page = nullptr;     // GlobalPage*；命中要求 pages[uid>>6] 仍是它
+    Value* slot = nullptr;    // 回填后 = &page->v[uid & 63]
+    uint32_t nameIdx = 0;
+    // 页下标；未回填时是 (uint32_t)-1，让生成码里的「下标 × 8 < pages 字节长度」
+    // 一定失败（页数不可能有 40 亿），于是天然落到慢路径去回填。
+    uint32_t pageIdx = (uint32_t)-1;
+    uint64_t mask = 0;        // 1 << (uid & 63)，页内位图的存在性检查
+};
+
 // JIT 调用的 extern "C" 帮助函数（定义在 jit.cpp）
 //
 // 参数数量约束：SLJIT 最多支持 4 个调用参数，因此所有帮助函数都设计成
@@ -44,9 +70,13 @@ int lax_jit_unary(VM* vm, int op, Value* a);
 int64_t lax_jit_truthy(VM* vm, Value* v);
 // 真值判断并消费该槽：若为对象则释放引用，并清空槽（tag=NONE）。返回 0/1
 int64_t lax_jit_truthy_pop(VM* vm, Value* v);
-// 引用计数（原子）：JIT 内联增减引用计数在多线程下不安全，统一走助手
+// 引用计数。生成码里已内联「读 g_sharedRefs → 非原子 inc/dec」的快路径
+// （见 jit_sljit.cpp 的 emitIncrefInline / emitReleaseInline），这两个助手
+// 只在 g_sharedRefs 置位（多线程）时才会被调到。
 void lax_jit_incref(Obj* o);
 void lax_jit_release(Obj* o);
+// 只析构、不再减计数：内联的 release 快路径已经把计数减到 0 才调这里
+void lax_jit_destroy(Obj* o);
 // 一次性释放两个对象（任一可为 null）。属性 STORE 的快路径要同时释放
 // 「被覆盖的旧字段值」与「被消耗的对象操作数」，合成一次调用以省掉
 // 第二次 icall 的寄存器重排。
@@ -68,6 +98,8 @@ int64_t lax_jit_op(VM* vm, Frame* frame, int64_t spBytes, int64_t packed);
 // 命中实例槽时**顺便回填 IC**（shape + slot），使下一次走生成码里的内联快路径。
 int64_t lax_jit_load_attr_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
 int64_t lax_jit_store_attr_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
+// 全局变量读的 IC 缺失路径：命中模块全局时回填 ic->module / ic->page。
+int64_t lax_jit_load_global_ic(VM* vm, Frame* frame, int64_t spBytes, int64_t icPtr);
 // for 循环迭代：返回 (newsp << 1) | hasMore；出错返回 -1。
 int64_t lax_jit_for_iter(VM* vm, Frame* frame, int64_t spBytes);
 // 丢弃一个栈槽（释放引用并清空），用于 `and`/`or` 未命中分支
@@ -168,6 +200,10 @@ public:
     // STORE 释放旧值并把栈顶值搬进槽、sp -= 16）。
     virtual void loadAttrIC(uint32_t nameIdx, JitAttrIC* ic, size_t missL, size_t doneL) = 0;
     virtual void storeAttrIC(uint32_t nameIdx, JitAttrIC* ic, size_t missL, size_t doneL) = 0;
+    // 全局变量读的内联快路径（单态模块 + 单态页 IC）。
+    // 命中时把 pages[uid>>6] 的第 off 槽搬到新栈顶并补一次 incref；
+    // 未命中（模块变了 / 页未分配 / 已 del）跳 missL 走通用助手。
+    virtual void loadGlobalIC(uint32_t nameIdx, JitGlobalIC* ic, size_t missL, size_t doneL) = 0;
     // for 循环：lax_jit_for_iter 返回 (newsp<<1)|hasMore，-1 出错；
     // hasMore==0 时跳 exitL（迭代器已被助手弹出）。
     virtual void forIter(uint32_t ipOff, size_t exitL, size_t helperL) = 0;
@@ -221,7 +257,8 @@ private:
     std::unordered_map<const IRFunc*, JitFn> cache;
     std::unordered_map<const IRFunc*, size_t> slotCache;   // 每个已编译函数的栈槽需求
     std::vector<void*> regions;   // 已分配的可执行内存
-    std::vector<JitAttrIC*> icBlocks;   // 每个已编译函数的属性 IC 块（随引擎释放）
+    std::vector<JitAttrIC*> icBlocks;     // 每个已编译函数的属性 IC 块（随引擎释放）
+    std::vector<JitGlobalIC*> gicBlocks;  // 全局读 IC 块（同上）
 };
 
 // 判断函数是否在 JIT 支持的指令子集内

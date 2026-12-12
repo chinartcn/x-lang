@@ -126,6 +126,8 @@ public:
 
     // ---- 属性 / 迭代（obj.cpp 实现的辅助需要）----
     Value getGlobal(const std::string& name, Frame* frame);
+    // 按名字 uid 查内建（热路径用；name 版内部先 internUid，只给慢路径）
+    bool findBuiltinUid(uint32_t uid, Value& out);
     void setGlobal(const std::string& name, const Value& v, Frame* frame);
 
     // ---- 单条指令语义（解释器主循环与 JIT 助手共用同一份实现）----
@@ -238,7 +240,11 @@ public:
     void joinAllTasks();
     // 概念注册表（名 → 逗号分隔方法名）——ConceptDef 编译期注册
     std::unordered_map<std::string, std::string> conceptMethods;
-    std::unordered_map<std::string, Value> builtins;
+    // 内建名表（键是名字的 uid，不是字符串）。
+    // 早先是 unordered_map<string, Value>：每次 LOAD_GLOBAL 未命中模块全局
+    // 就要算一遍字符串哈希。而 uid 在编译期已经算好（IR 名字表），运行期
+    // 直接用整数下标 —— 与模块全局表同一套结构（GlobalTable）。
+    GlobalTable builtins;
     std::unordered_map<std::string, Value> builtinModules;   // 已创建的内置模块
     std::vector<Value> loadedModules;                  // 文件模块缓存（按 IR idx，Value 持有引用）
     std::vector<char*> jitRegions;          // JIT 分配的可执行内存

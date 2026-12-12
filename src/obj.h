@@ -111,7 +111,12 @@ struct HashIndex {
         return (uint32_t)x;
     }
     void clear() {
-        slots.clear();
+        // 只把槽重置为空，不释放数组：调用点（dict 删除后重建索引）马上就要
+        // 重新填满，释放掉反而要再分配一次。
+        for (auto& s : slots) {
+            s.fp = 0;
+            s.idx = kEmptyIdx;
+        }
         used = 0;
         tombs = 0;
     }
@@ -172,6 +177,20 @@ struct HashIndex {
     void grow(bool sameSize = false) {
         size_t want = slots.empty() ? 16 : (sameSize ? slots.size() : slots.size() * 2);
         while (used * 4 >= want * 3) want *= 2;
+        rehashTo(want);
+    }
+    // 预增长：保证还能再装 n 条而不用 rehash（装载因子 3/4）。
+    // 只增不减；容量已经是 2 的幂，这里也按 2 的幂取整。
+    void reserve(size_t n) {
+        if (n == 0) return;
+        size_t want = slots.empty() ? 16 : slots.size();
+        while (want * 3 < (n + 1) * 4) want *= 2;
+        if (want <= slots.size()) return;
+        rehashTo(want);
+    }
+
+private:
+    void rehashTo(size_t want) {
         std::vector<Slot> old;
         old.swap(slots);
         slots.assign(want, Slot{0, kEmptyIdx});
@@ -221,42 +240,100 @@ struct SliceObj : Obj {
     SliceObj() : Obj(ObjType::Slice) {}
 };
 
+// ---------------------------------------------------------------- 模块全局表
+// 模块全局名 → 值。键是名字的进程内唯一 id（internUid），不是字符串。
+//
+// 早先是 std::unordered_map<uint32_t, Value>：键虽然已经是整数，但每个条目
+// 仍是独立堆节点，一次 LOAD_GLOBAL 要走「桶数组 → 节点指针 → 比键」，
+// 至少三次可能 miss 的访存；而模块全局读是解释器与 JIT 里最高频的操作
+// （每个模块级函数名/常量引用各一次）。
+//
+// 现在改成按 uid 分页的稠密数组：
+//   · 命中路径 = pages[uid>>6] 取页 + 页内一次下标，两次访存、零比较、
+//     零哈希，且 JIT 可以直接内联成几条机器码（见 JitGlobalIC）
+//   · 页按需分配（64 项/页，1KB）：模块只会用到自己名字所跨的那几页
+//   · 存在性用页内位图而不是值的 tag —— 全局值允许是 None，tag 说明不了
+//     「未定义」与「值为 None」
+struct GlobalPage {
+    static constexpr uint32_t kShift = 6;
+    static constexpr uint32_t kSize = 1u << kShift;   // 64
+    static constexpr uint32_t kMask = kSize - 1;
+    Value v[kSize];
+    uint64_t present = 0;   // bit i → 第 i 槽已定义
+    bool has(uint32_t off) const { return (present >> off) & 1; }
+};
+
+struct GlobalTable {
+    std::vector<GlobalPage*> pages;   // pages[uid >> kShift]，空页 = nullptr
+    std::vector<uint32_t> keys;       // 已定义键，保持插入序
+    GlobalTable() = default;
+    GlobalTable(const GlobalTable&) = delete;
+    GlobalTable& operator=(const GlobalTable&) = delete;
+    ~GlobalTable() {
+        for (auto* p : pages) delete p;
+    }
+
+    GlobalPage* pageOf(uint32_t uid) const {
+        const size_t i = (size_t)uid >> GlobalPage::kShift;
+        return i < pages.size() ? pages[i] : nullptr;
+    }
+    bool get(uint32_t uid, Value& out) const {
+        GlobalPage* p = pageOf(uid);
+        if (!p) return false;
+        const uint32_t off = uid & GlobalPage::kMask;
+        if (!p->has(off)) return false;
+        out = p->v[off];
+        return true;
+    }
+    // 只取指针、不做 incref：给「读一下再决定」的内部路径用
+    const Value* slotOf(uint32_t uid) const {
+        GlobalPage* p = pageOf(uid);
+        if (!p) return nullptr;
+        const uint32_t off = uid & GlobalPage::kMask;
+        return p->has(off) ? &p->v[off] : nullptr;
+    }
+    void set(uint32_t uid, const Value& v);
+    bool erase(uint32_t uid);
+    size_t size() const { return keys.size(); }
+    // 遍历已定义项：f(uid, value)
+    template <class F>
+    void forEach(F f) const {
+        for (uint32_t uid : keys) {
+            GlobalPage* p = pageOf(uid);
+            if (!p) continue;
+            const uint32_t off = uid & GlobalPage::kMask;
+            if (p->has(off)) f(uid, p->v[off]);
+        }
+    }
+};
+
 struct ModuleObj : Obj {
     static const ObjType TYPE = ObjType::Module;
     std::string name;
     // 源码路径（文件模块 / 主脚本），供回溯显示"错在哪个文件"。
     // 内置模块为空（它们没有帧，不会出现在回溯里）。
     std::string path;
-    // 键是全局名字 id（internUid），不是字符串：模块级名字的读写是整个
-    // 解释/JIT 热路径上最高频的操作之一（OP_LOAD_GLOBAL 每次访问一个全局）。
-    std::unordered_map<uint32_t, Value> attrs;
+    // 全局命名空间。键是全局名字 id（internUid），见上方 GlobalTable 的说明。
+    GlobalTable globals;
     // 全局命名空间可被 goroutine 并发读写（OP_LOAD_GLOBAL / OP_STORE_GLOBAL），
-    // 用锁保护 attrs，避免 map rehash 与 find 的数据竞争。
+    // 用锁保护页表，避免页分配与赋值的数据竞争。
     mutable std::mutex mu;
     ModuleObj(std::string n) : Obj(ObjType::Module), name(std::move(n)) {}
     // 线程安全的全局读写。单线程程序（g_sharedRefs 未置位）不加锁：
     // 全局名在热路径上被反复读（每个模块级常量/函数引用），一次
     // uncontended mutex 也要两趟原子操作，实测占比可观。
     bool getGlobalUid(uint32_t uid, Value& out) const {
-        if (!g_sharedRefs.load(std::memory_order_relaxed)) {
-            auto it = attrs.find(uid);
-            if (it == attrs.end()) return false;
-            out = it->second;
-            return true;
-        }
+        if (!g_sharedRefs.load(std::memory_order_relaxed)) return globals.get(uid, out);
         std::lock_guard<std::mutex> lk(mu);
-        auto it = attrs.find(uid);
-        if (it == attrs.end()) return false;
-        out = it->second;   // 拷贝（incref）在锁内完成
-        return true;
+        return globals.get(uid, out);   // 拷贝（incref）在锁内完成
     }
     void setGlobalUid(uint32_t uid, const Value& v) {
         if (!g_sharedRefs.load(std::memory_order_relaxed)) {
-            attrs[uid] = v;
+            globals.set(uid, v);
             return;
         }
         std::lock_guard<std::mutex> lk(mu);
-        attrs[uid] = v;     // 赋值（decref/incref）在锁内完成
+        globals.set(uid, v);     // 赋值（decref/incref）在锁内完成
     }
     // 便捷重载：调用方只有字符串（内建模块注册、反射等慢路径）
     bool getGlobal(const std::string& k, Value& out) const {
@@ -265,10 +342,11 @@ struct ModuleObj : Obj {
     void setGlobal(const std::string& k, const Value& v) {
         setGlobalUid(internUid(k), v);
     }
-    // 删除全局绑定（del 语句），返回删除的条目数
-    size_t delGlobal(const std::string& k) {
+    // 删除全局绑定（del 语句），返回是否真的删掉了
+    bool delGlobal(const std::string& k) {
+        const uint32_t uid = internUid(k);
         std::lock_guard<std::mutex> lk(mu);
-        return attrs.erase(internUid(k));
+        return globals.erase(uid);
     }
 };
 

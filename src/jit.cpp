@@ -134,9 +134,12 @@ extern "C" int64_t lax_jit_truthy_pop(VM* vm, Value* v) {
     return r;
 }
 
-// 引用计数（原子；JIT 不内联非原子的增减）
+// 引用计数。生成码已内联非原子快路径（emitIncrefInline / emitReleaseInline），
+// 这两个助手只在 g_sharedRefs 置位（多线程）时才会被调到。
 extern "C" void lax_jit_incref(Obj* o) { if (o) o->incref(); }
 extern "C" void lax_jit_release(Obj* o) { if (o) o->decref(); }
+// 计数已由内联代码减到 0，这里只负责析构（不要再减一次）
+extern "C" void lax_jit_destroy(Obj* o) { if (o) delete o; }
 extern "C" void lax_jit_release2(Obj* a, Obj* b) {
     if (a) a->decref();
     if (b) b->decref();
@@ -237,7 +240,7 @@ extern "C" int64_t lax_jit_load_global(VM* vm, Frame* frame, int64_t spBytes, in
             st[n] = std::move(out);
             return (int64_t)((n + 1) * 16);
         }
-        if (vm->findBuiltin(name, out)) {
+        if (vm->findBuiltinUid(vm->nameIdOf((uint32_t)nameIdx), out)) {
             st[n] = std::move(out);
             return (int64_t)((n + 1) * 16);
         }
@@ -438,6 +441,49 @@ extern "C" int64_t lax_jit_store_attr_ic(VM* vm, Frame* f, int64_t sp, int64_t i
         return -1;
     }
     return jitAux<OP_STORE_ATTR>(vm, f, sp, ic->nameIdx);
+}
+
+// ---------------------------------------------------------------- 全局读 IC
+// 生成码里的快路径只处理「同一模块 + 页已分配 + uid 未 del」这一种情形；
+// 其余（首次执行 / 换了模块 / 名字是内建 / 已删除 / 多线程）落到这里。
+// 命中模块全局时**顺手回填 IC 的四个字段**，之后同一处的读变成生成码里的
+// 「比较模块 + 比较页 + 测位图 + 搬 16 字节」。
+extern "C" int64_t lax_jit_load_global_ic(VM* vm, Frame* f, int64_t sp, int64_t icPtr) {
+    auto* ic = (JitGlobalIC*)(uintptr_t)icPtr;
+    try {
+        const size_t n = (size_t)(sp / 16);
+        if (n > f->stack.size()) {
+            g_jitError = "内部错误：值栈未预分配";
+            return -1;
+        }
+        const uint32_t uid = vm->nameIdOf(ic->nameIdx);
+        if (f->module) {
+            Value out;
+            if (f->module->getGlobalUid(uid, out)) {
+                // 只有单线程才回填：多线程下页表会被并发扩容，无锁读不安全
+                if (!g_sharedRefs.load(std::memory_order_relaxed)) {
+                    if (GlobalPage* p = f->module->globals.pageOf(uid)) {
+                        const uint32_t off = uid & GlobalPage::kMask;
+                        ic->module = f->module;
+                        ic->page = p;
+                        ic->slot = &p->v[off];
+                        ic->pageIdx = uid >> GlobalPage::kShift;
+                        ic->mask = (uint64_t)1 << off;
+                    }
+                }
+                f->stack[n] = std::move(out);
+                return (int64_t)((n + 1) * 16);
+            }
+        }
+    } catch (RaisedException& e) {
+        jitCatchRaised(e);
+        return -1;
+    } catch (XError& e) {
+        g_jitError = e.what();
+        return -1;
+    }
+    // 慢路径：内建名查找 / NameError 的完整语义
+    return lax_jit_load_global(vm, f, sp, (int64_t)ic->nameIdx);
 }
 
 extern "C" int64_t lax_jit_op(VM* vm, Frame* f, int64_t sp, int64_t opAndOperand) {
@@ -725,12 +771,12 @@ namespace {
 // 把 IR 函数翻译成机器码。返回可执行代码指针（失败 nullptr）。
 // 返回的指针由调用方（JitEngine）登记并最终释放。
 JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* stackNeed,
-                JitAttrIC** icOut) {
+                JitAttrIC** icOut, JitGlobalIC** gicOut) {
     if (!jitSupports(fn)) return nullptr;
     // 属性 inline cache：一条属性指令一份，必须**先**全部分配好 —— 它们的地
     // 址会被编进机器码（作为立即数常量），之后不能再移动或重新分配。
     // 用 unique_ptr 持有，翻译失败时自动回收；成功时转交引擎。
-    size_t nAttrIC = 0;
+    size_t nAttrIC = 0, nGlobalIC = 0;
     {
         const auto& code = fn.code;
         size_t ip = 0;
@@ -738,11 +784,14 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
             DecodedInsn d = decodeInsn(code.data(), code.size(), ip);
             if (d.op == OP__COUNT) break;
             if (d.op == OP_LOAD_ATTR || d.op == OP_STORE_ATTR) nAttrIC++;
+            else if (d.op == OP_LOAD_GLOBAL) nGlobalIC++;
             ip += d.length;
         }
     }
     std::unique_ptr<JitAttrIC[]> ics(nAttrIC ? new JitAttrIC[nAttrIC]() : nullptr);
     size_t icNext = 0;
+    std::unique_ptr<JitGlobalIC[]> gics(nGlobalIC ? new JitGlobalIC[nGlobalIC]() : nullptr);
+    size_t gicNext = 0;
     if (consts) {
         // 只校验常量下标合法。字符串常量也走 JIT（由 lax_jit_op 建对象）：
         // 之前"含字符串常量就整函数放弃"这一条，等于把几乎所有真实代码
@@ -807,11 +856,30 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
                 break;
             }
             case OP_LOAD_LOCAL: a->pushLocal(d.u16a); break;
-            case OP_LOAD_GLOBAL: case OP_STORE_GLOBAL: {
+            case OP_LOAD_GLOBAL: {
+                // 快路径：生成码内联「模块 + 页 + 位图」三连判定后直接取值
+                JitGlobalIC* gic = nGlobalIC ? &gics[gicNext++] : nullptr;
+                size_t errL = a->newLabel(), doneL = a->newLabel();
+                if (gic) {
+                    gic->nameIdx = d.u32a;
+                    size_t missL = a->newLabel();
+                    a->loadGlobalIC(d.u32a, gic, missL, doneL);
+                    a->bind(missL);
+                    a->auxCall((void*)&lax_jit_load_global_ic, (uint64_t)(uintptr_t)gic,
+                               (uint32_t)(ip + 1), errL);
+                } else {
+                    a->setIp((uint32_t)(ip + 1));
+                    a->loadGlobal(d.u32a, errL);
+                }
+                a->jump(doneL);
+                a->bind(errL); a->errorExit();
+                a->bind(doneL);
+                break;
+            }
+            case OP_STORE_GLOBAL: {
                 size_t errL = a->newLabel(), doneL = a->newLabel();
                 a->setIp((uint32_t)(ip + 1));
-                if (d.op == OP_LOAD_GLOBAL) a->loadGlobal(d.u32a, errL);
-                else                        a->storeGlobal(d.u32a, errL);
+                a->storeGlobal(d.u32a, errL);
                 a->jump(doneL);
                 a->bind(errL); a->errorExit();
                 a->bind(doneL);
@@ -1030,7 +1098,8 @@ JitFn translate(const IRFunc& fn, const std::vector<IRConst>* consts, size_t* st
     void* mem = a->finalize();
     if (!mem) return nullptr;
     if (stackNeed) *stackNeed = (size_t)(maxStack + 4);
-    if (icOut) *icOut = ics.release();   // 转交引擎（随代码一起释放）
+    if (icOut) *icOut = ics.release();     // 转交引擎（随代码一起释放）
+    if (gicOut) *gicOut = gics.release();
     return (JitFn)mem;
 }
 
@@ -1040,11 +1109,13 @@ JitFn JitEngine::compile(const IRFunc& fn) {
     attempted++;
     size_t need = 0;
     JitAttrIC* ics = nullptr;
-    JitFn f = translate(fn, nullptr, &need, &ics);
+    JitGlobalIC* gics = nullptr;
+    JitFn f = translate(fn, nullptr, &need, &ics, &gics);
     if (!f) return nullptr;
     std::lock_guard<std::mutex> lk(mu);
     regions.push_back((void*)f);
     if (ics) icBlocks.push_back(ics);
+    if (gics) gicBlocks.push_back(gics);
     slotCache[&fn] = need;          // 必须登记：VM 依赖 stackSlots() 来 resize frame.stack
     compiledCount++;
     return f;
@@ -1054,10 +1125,12 @@ JitFn JitEngine::compileWithConsts(const IRFunc& fn, const std::vector<IRConst>&
     attempted++;
     size_t need = 0;
     JitAttrIC* ics = nullptr;
-    JitFn f = translate(fn, &consts, &need, &ics);
+    JitGlobalIC* gics = nullptr;
+    JitFn f = translate(fn, &consts, &need, &ics, &gics);
     if (!f) return nullptr;
     std::lock_guard<std::mutex> lk(mu);
     if (ics) icBlocks.push_back(ics);
+    if (gics) gicBlocks.push_back(gics);
     regions.push_back((void*)f);
     slotCache[&fn] = need;
     compiledCount++;
@@ -1185,12 +1258,14 @@ void JitEngine::recordCall(const IRFunc* fn) {
     if (!cp) return;
     size_t need = 0;
     JitAttrIC* ics = nullptr;
-    JitFn f = translate(*fn, cp, &need, &ics);
+    JitGlobalIC* gics = nullptr;
+    JitFn f = translate(*fn, cp, &need, &ics, &gics);
     std::lock_guard<std::mutex> lk(mu);
     if (f) {
         cache[fn] = f;
         slotCache[fn] = need;
         if (ics) icBlocks.push_back(ics);
+        if (gics) gicBlocks.push_back(gics);
         regions.push_back((void*)f);
         compiledCount++;
         if (getenv("LAX_JIT_STATS"))
@@ -1212,6 +1287,8 @@ JitEngine::~JitEngine() {
         slotCache.clear();
         for (auto* b : icBlocks) delete[] b;   // 属性 IC 块随代码一起释放
         icBlocks.clear();
+        for (auto* b : gicBlocks) delete[] b;  // 全局读 IC 块同上
+        gicBlocks.clear();
     }
     // 让所有线程的 thread_local 命中缓存失效：代码已经还给系统了
     g_jitGen.fetch_add(1, std::memory_order_relaxed);

@@ -125,7 +125,7 @@ void VM::registerBuiltin(const std::string& name, NativeFunction fn) {
     auto* f = new FuncObj();
     f->name = name;
     f->native = std::move(fn);
-    builtins[name] = Value(f);
+    builtins.set(internUid(name), Value(f));
 }
 Value VM::makeNative(const std::string& name, NativeFunction fn) {
     auto* f = new FuncObj();
@@ -134,13 +134,13 @@ Value VM::makeNative(const std::string& name, NativeFunction fn) {
     return Value(f);
 }
 void VM::registerBuiltinInModule(ModuleObj* m, const std::string& name, NativeFunction fn) {
-    m->attrs[internUid(name)] = makeNative(name, std::move(fn));
+    m->setGlobal(name, makeNative(name, std::move(fn)));
+}
+bool VM::findBuiltinUid(uint32_t uid, Value& out) {
+    return builtins.get(uid, out);
 }
 bool VM::findBuiltin(const std::string& name, Value& out) {
-    auto it = builtins.find(name);
-    if (it == builtins.end()) return false;
-    out = it->second;
-    return true;
+    return findBuiltinUid(internUid(name), out);
 }
 
 // ---------------------------------------------------------------- 错误
@@ -575,6 +575,7 @@ void VM::opBuildContainer(Frame& f, uint8_t op, uint16_t n) {
         }
         case OP_BUILD_SET: {
             auto* st = new SetObj();
+            st->index.reserve(n);       // 元素个数编译期已知，一次分配到位
             std::vector<Value> tmp(n);
             for (int i = n - 1; i >= 0; i--) tmp[i] = opPop(f);
             for (auto& v : tmp) st->add(v);
@@ -583,6 +584,8 @@ void VM::opBuildContainer(Frame& f, uint8_t op, uint16_t n) {
         }
         case OP_BUILD_DICT: {
             auto* d = new DictObj();
+            d->index.reserve(n);        // 同上：字面量的键值对个数编译期已知
+            d->entries.reserve(n);
             std::vector<Value> tmp((size_t)n * 2);
             for (int i = (int)n * 2 - 1; i >= 0; i--) tmp[(size_t)i] = opPop(f);
             for (uint16_t i = 0; i < n; i++) d->set(tmp[i * 2], tmp[i * 2 + 1]);
@@ -717,7 +720,7 @@ Value VM::execute(Frame& frame) {
                         push(out);
                         break;
                     }
-                    if (findBuiltin(name, out)) { push(out); break; }
+                    if (findBuiltinUid(nameIdOf(ni), out)) { push(out); break; }
                     throw RuntimeError(strfmt("NameError: 名 '", name, "' 未定义"));
                 }
                 case OP_STORE_GLOBAL: {
@@ -1040,7 +1043,9 @@ Value VM::execute(Frame& frame) {
                 case OP_LOAD_LOCALS: {
                     if (frame.module && (frame.fn->flags & FF_MODULE)) {
                         auto* d = new DictObj();
-                        for (auto& [k, v] : frame.module->attrs) d->set(Value(new StrObj(uidName(k))), v);
+                        frame.module->globals.forEach([&](uint32_t k, const Value& v) {
+                            d->set(Value(new StrObj(uidName(k))), v);
+                        });
                         push(Value(d));
                     } else {
                         auto* d = new DictObj();

@@ -37,7 +37,7 @@ static ModuleObj* globalsFromValue(const Value& v) {
         auto* d = v.as<DictObj>();
         for (auto& [k, val] : d->entries)
             if (k.isObj() && k.u.obj->type == ObjType::Str)
-                m->attrs[internUid(strValue(k))] = val;
+                m->setGlobal(strValue(k), val);
         return m;
     }
     return nullptr;
@@ -48,8 +48,9 @@ static void syncGlobalsToValue(ModuleObj* m, const Value& v) {
     if (!m || !v.isObj() || v.u.obj->type != ObjType::Dict) return;
     auto* d = v.as<DictObj>();
     std::lock_guard<std::mutex> lk(m->mu);
-    for (auto& [k, val] : m->attrs)
+    m->globals.forEach([&](uint32_t k, const Value& val) {
         d->set(Value(new StrObj(uidName(k))), val);
+    });
 }
 
 static double toD(const Value& v) {
@@ -88,7 +89,7 @@ void registerBuiltins(VM& vm) {
                 case ObjType::Dict: return Value((int64_t)v.as<DictObj>()->entries.size());
                 case ObjType::Set: return Value((int64_t)v.as<SetObj>()->items.size());
                 case ObjType::ByteArray: return Value((int64_t)v.as<ByteArrayObj>()->d.size());
-                case ObjType::Module: return Value((int64_t)v.as<ModuleObj>()->attrs.size());
+                case ObjType::Module: return Value((int64_t)v.as<ModuleObj>()->globals.size());
                 case ObjType::Instance: {
                     Value m;
                     if (loadAttr(vm2, v, "__len__", m)) {
@@ -112,8 +113,8 @@ void registerBuiltins(VM& vm) {
         if (v.isObj()) {
             // 内建异常对象：type(e) 返回对应异常类（ValueError / KeyError ...）
             if (v.u.obj->type == ObjType::ExceptionObj) {
-                auto it = vm2.builtins.find(v.as<ExceptionObj>()->type);
-                if (it != vm2.builtins.end()) return it->second;
+                Value cls;
+                if (vm2.findBuiltin(v.as<ExceptionObj>()->type, cls)) return cls;
             }
             if (v.u.obj->type == ObjType::Instance) {
                 ClassObj* c = v.as<InstanceObj>()->cls;
@@ -126,8 +127,8 @@ void registerBuiltins(VM& vm) {
             if (v.u.obj->type == ObjType::ByteArray) {
                 // bytes / bytearray 共用同一 ObjType，按 frozen 区分报哪个类名
                 const char* n = v.as<ByteArrayObj>()->frozen ? "bytes" : "bytearray";
-                auto it = vm2.builtins.find(n);
-                if (it != vm2.builtins.end()) return it->second;
+                Value cls;
+                if (vm2.findBuiltin(n, cls)) return cls;
             }
             return builtinTypeClass(v.u.obj->type);
         }
@@ -143,7 +144,9 @@ void registerBuiltins(VM& vm) {
                 CallArgs ca;
                 ca.pos.push_back(obj);
                 ca.pos.push_back(c);
-                Value r = vm2.callValue(vm2.builtins["isinstance"], ca);
+                Value isinst;
+                if (!vm2.builtins.get(LAX_UID("isinstance"), isinst)) return Value(false);
+                Value r = vm2.callValue(isinst, ca);
                 if (truthy(r)) return Value(true);
             }
             return Value(false);
@@ -640,8 +643,9 @@ void registerBuiltins(VM& vm) {
         ModuleObj* m = st.back()->module;
         if (!m) return Value(d);
         std::lock_guard<std::mutex> lk(m->mu);
-        for (auto& kv : m->attrs)
-            d->set(Value(new StrObj(uidName(kv.first))), kv.second);
+        m->globals.forEach([&](uint32_t k, const Value& val) {
+            d->set(Value(new StrObj(uidName(k))), val);
+        });
         return Value(d);
     });
     vm.registerBuiltin("compile", [](VM& vm2, CallArgs& a) -> Value {
@@ -729,7 +733,7 @@ void registerBuiltins(VM& vm) {
             return Value();
         };
         c->methods[LAX_UID("__init__")] = Value(initFn);
-        vm.builtins[name] = Value(c);
+        vm.builtins.set(internUid(name), Value(c));
     };
     makeBoxClass("Integer", ObjType::Int);
     makeBoxClass("Double", ObjType::Float);
@@ -737,15 +741,15 @@ void registerBuiltins(VM& vm) {
     makeBoxClass("String", ObjType::Str);
 
     // 内建类型名 → 类型对象（可调用转换 + isinstance 识别）
-    vm.builtins["str"] = builtinTypeClass(ObjType::Str);
-    vm.builtins["int"] = builtinTypeClass(ObjType::Int);
-    vm.builtins["float"] = builtinTypeClass(ObjType::Float);
-    vm.builtins["bool"] = builtinTypeClass(ObjType::Bool);
-    vm.builtins["list"] = builtinTypeClass(ObjType::List);
-    vm.builtins["tuple"] = builtinTypeClass(ObjType::Tuple);
-    vm.builtins["set"] = builtinTypeClass(ObjType::Set);
-    vm.builtins["dict"] = builtinTypeClass(ObjType::Dict);
-    vm.builtins["range"] = builtinTypeClass(ObjType::Range);
+    vm.builtins.set(LAX_UID("str"), builtinTypeClass(ObjType::Str));
+    vm.builtins.set(LAX_UID("int"), builtinTypeClass(ObjType::Int));
+    vm.builtins.set(LAX_UID("float"), builtinTypeClass(ObjType::Float));
+    vm.builtins.set(LAX_UID("bool"), builtinTypeClass(ObjType::Bool));
+    vm.builtins.set(LAX_UID("list"), builtinTypeClass(ObjType::List));
+    vm.builtins.set(LAX_UID("tuple"), builtinTypeClass(ObjType::Tuple));
+    vm.builtins.set(LAX_UID("set"), builtinTypeClass(ObjType::Set));
+    vm.builtins.set(LAX_UID("dict"), builtinTypeClass(ObjType::Dict));
+    vm.builtins.set(LAX_UID("range"), builtinTypeClass(ObjType::Range));
 
     // bytearray（可变）/ bytes（不可变）：共用 ByteArrayObj，靠 frozen 区分。
     // 两者各有一个类型对象，`type(x)` / `isinstance(x, bytes)` 才能分清。
@@ -754,7 +758,7 @@ void registerBuiltins(VM& vm) {
         c->name = name;
         c->isBuiltin = true;
         c->builtinType = (int)ObjType::ByteArray;
-        vm.builtins[name] = Value(c);
+        vm.builtins.set(internUid(name), Value(c));
     };
     makeBytesClass("bytearray");
     makeBytesClass("bytes");
@@ -770,7 +774,7 @@ void registerBuiltins(VM& vm) {
 }
 
 // ---------------------------------------------------------------- 内置模块创建
-static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->attrs[internUid(k)] = v; }
+static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->setGlobal(k, v); }
 
 // 满血标准库扩展（stdlib.cpp）：优先接管升级/新增的模块；返回 nullptr 走下方原有实现
 ModuleObj* createExtendedModule(VM& vm, const std::string& name);

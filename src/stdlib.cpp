@@ -39,7 +39,7 @@ using ojson = nlohmann::ordered_json;
 // ===========================================================================
 // 通用辅助
 // ===========================================================================
-static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->attrs[internUid(k)] = v; }
+static void setMod(ModuleObj* m, const std::string& k, const Value& v) { m->setGlobal(k, v); }
 
 static double num(const Value& v) {
     if (v.isInt()) return (double)v.u.i;

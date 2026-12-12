@@ -497,4 +497,35 @@ del _d
 del _m
 del _s
 
+# ---------- 全局表（分页稠密数组 + 位图）与全局读 IC ----------
+# 位图存在性：全局值可以是 None，不能靠 tag 区分「未定义」与「已定义为 None」
+_g_none = None
+assert _g_none == None
+assert type(_g_none) == type(None)
+
+# del 之后位图清除；重新赋值必须又能读到（IC 会因位图位被清而 miss）
+_gv = 1
+assert _gv == 1
+del _gv
+_gv = 2
+assert _gv == 2
+
+# 同一个名字在两个模块里各有一份：IC 的 module 判定不能串
+import json as _js
+assert _js.dumps([1, 2]) == "[1,2]"
+assert _js.dumps({"a": 1}) == "{\"a\":1}"
+
+# 内建名与模块全局同名时，模块全局优先（findBuiltinUid 只在全局未命中时兜底）
+len = 3
+assert len == 3
+del len
+assert len([1, 2, 3]) == 3
+
+# 跨 uid 段：内建模块注册的名字 uid 很大，页表要能长到那一段
+assert type(1) != None
+assert str(1) == "1"
+
+del _g_none
+del _gv
+
 print("PERF-REGRESSION PASSED")

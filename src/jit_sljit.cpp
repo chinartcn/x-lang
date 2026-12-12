@@ -95,6 +95,45 @@ const InstLayout& instLayout() {
     }();
     return L;
 }
+
+// 全局读 IC 需要的几个偏移。同样用真实对象的成员地址差算，
+// 不写死数字：ModuleObj 有虚函数与 std::string，布局随实现变化。
+struct GlobalLayout {
+    sljit_sw frameModule;   // Frame::module
+    sljit_sw pagesBegin;    // ModuleObj::globals.pages 的首指针
+    sljit_sw pagesFinish;   // pages 的尾后指针（相减得字节长度）
+    sljit_sw pagePresent;   // GlobalPage::present（位图）
+    sljit_sw icModule;      // JitGlobalIC::module
+    sljit_sw icPage;        // JitGlobalIC::page
+    sljit_sw icSlot;        // JitGlobalIC::slot
+    sljit_sw icPageIdx;     // JitGlobalIC::pageIdx
+    sljit_sw icMask;        // JitGlobalIC::mask
+    sljit_sw sharedRefs;    // &g_sharedRefs
+    sljit_sw objRefcount;   // Obj::refcount（uint32_t）
+};
+const GlobalLayout& globalLayout() {
+    static GlobalLayout L = [] {
+        Frame frame;
+        ModuleObj mod("");
+        GlobalPage page;
+        JitGlobalIC ic;
+        GlobalLayout r;
+        r.frameModule = (sljit_sw)((const char*)&frame.module - (const char*)&frame);
+        r.pagesBegin = (sljit_sw)((const char*)&mod.globals.pages - (const char*)&mod);
+        r.pagesFinish = r.pagesBegin + (sljit_sw)sizeof(void*);
+        r.pagePresent = (sljit_sw)((const char*)&page.present - (const char*)&page);
+        r.icModule = (sljit_sw)((const char*)&ic.module - (const char*)&ic);
+        r.icPage = (sljit_sw)((const char*)&ic.page - (const char*)&ic);
+        r.icSlot = (sljit_sw)((const char*)&ic.slot - (const char*)&ic);
+        r.icPageIdx = (sljit_sw)((const char*)&ic.pageIdx - (const char*)&ic);
+        r.icMask = (sljit_sw)((const char*)&ic.mask - (const char*)&ic);
+        r.sharedRefs = (sljit_sw)(uintptr_t)&g_sharedRefs;
+        Obj probe(ObjType::Str);
+        r.objRefcount = (sljit_sw)((const char*)&probe.refcount - (const char*)&probe);
+        return r;
+    }();
+    return L;
+}
 }   // namespace
 
 // Value 的 tag 取值（与 value.h 的 TAG_* 一致）
@@ -273,6 +312,48 @@ public:
     void pushSlot() { op2(SLJIT_ADD, R_SP, 0, R_SP, 0, SLJIT_IMM, 16); }
     void popSlot()  { op2(SLJIT_SUB, R_SP, 0, R_SP, 0, SLJIT_IMM, 16); }
 
+    // ---------------------------------------------------------------- refcount
+    // 内联引用计数增减（对应 E6）。
+    //
+    // g_sharedRefs 是运行期切换的（第一次 `go` 之前为 false），所以生成码里
+    // 每次都读一次这个字节：
+    //   · false（单线程，绝大多数脚本）→ 直接 inc/dec 内存里的 uint32
+    //   · true（有 goroutine）→ 跳回原来的助手，走原子路径
+    // 切换点只会从 false 变 true，且置位发生在线程创建之前，因此已经编译好
+    // 的代码在切换后同样会走原子路径 —— 不需要让旧代码失效。
+    //
+    // 对象指针通过 SLJIT_R0 传入（与原来的 callC 约定一致），内部只用 R0/R1：
+    // 调用点的 T0..T6 可能正存着活值，不能被这里破坏。
+    void emitIncrefInline() {
+        const GlobalLayout& G = globalLayout();
+        size_t doneL = newLabel(), atomicL = newLabel();
+        jumpIfImm(SLJIT_EQUAL, SLJIT_R0, 0, 0, doneL);        // null 直接跳过
+        op1(SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM0(), G.sharedRefs);
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R1, 0, 0, atomicL);
+        op2(SLJIT_ADD | SLJIT_32, SLJIT_MEM1(SLJIT_R0), G.objRefcount,
+            SLJIT_MEM1(SLJIT_R0), G.objRefcount, SLJIT_IMM, 1);
+        jump(doneL);
+        bind(atomicL);
+        callC((const void*)&lax_jit_incref, SLJIT_ARGS1(W, W));
+        bind(doneL);
+    }
+    void emitReleaseInline() {
+        const GlobalLayout& G = globalLayout();
+        size_t doneL = newLabel(), atomicL = newLabel();
+        jumpIfImm(SLJIT_EQUAL, SLJIT_R0, 0, 0, doneL);
+        op1(SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM0(), G.sharedRefs);
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R1, 0, 0, atomicL);
+        op2(SLJIT_SUB | SLJIT_32, SLJIT_MEM1(SLJIT_R0), G.objRefcount,
+            SLJIT_MEM1(SLJIT_R0), G.objRefcount, SLJIT_IMM, 1);
+        op1(SLJIT_MOV_U32, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), G.objRefcount);
+        jumpIfImm(SLJIT_NOT_EQUAL, SLJIT_R1, 0, 0, doneL);
+        callC((const void*)&lax_jit_destroy, SLJIT_ARGS1(W, W));   // 计数已到 0，只析构
+        jump(doneL);
+        bind(atomicL);
+        callC((const void*)&lax_jit_release, SLJIT_ARGS1(W, W));
+        bind(doneL);
+    }
+
     // 全局变量读写：lax_jit_load_global / lax_jit_store_global
     // 两者都把「当前 sp」传入并返回新的 sp（可能 ±1 槽）。
     void globalIo(const void* fn, int64_t nameIdx, size_t helperL) {
@@ -291,6 +372,59 @@ public:
     void storeGlobal(uint32_t nameIdx, size_t helperL) override {
         if (!c) return;
         globalIo((const void*)&lax_jit_store_global, (int64_t)nameIdx, helperL);
+    }
+
+    // ---------------------------------------------------------------- 全局读 IC
+    // 内联的单态快路径（对应 jit.cpp 的 lax_jit_load_global_ic）。
+    //
+    // 命中条件（全部在生成码里判定，任一条不满足 → missL 走慢路径）：
+    //   !g_sharedRefs（多线程下页表会被并发扩容，无锁读不安全）
+    //   ∧ frame->module == ic->module
+    //   ∧ ic->pageIdx*8 < pages 字节长度            （未回填时 pageIdx=-1 必失败）
+    //   ∧ pages[pageIdx] == ic->page                （页一旦分配就不移动）
+    //   ∧ page->present & ic->mask                  （uid 已定义且没被 del）
+    // 命中后直接把 ic->slot 搬成新栈顶槽，对象则补一次 incref。
+    void loadGlobalIC(uint32_t nameIdx, JitGlobalIC* ic, size_t missL, size_t doneL) override {
+        (void)nameIdx;
+        if (!c) return;
+        if (!native64 || !ic) { jump(missL); return; }
+        const GlobalLayout& G = globalLayout();
+        op1(SLJIT_MOV, T0, 0, R_FRAME, 0);
+        load64(T0, T0, G.frameModule);                // frame->module
+        op1(SLJIT_MOV, T1, 0, SLJIT_IMM, (sljit_sw)(uintptr_t)ic);
+        load64(T2, T1, G.icModule);
+        jumpIf(SLJIT_NOT_EQUAL, T0, 0, T2, 0, missL);
+        // 多线程时不走快路径（一张字节读，命中时预测良好）
+        op1(SLJIT_MOV_U8, T2, 0, SLJIT_MEM0(), G.sharedRefs);
+        jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, 0, missL);
+        // pages 字节长度
+        load64(T3, T0, G.pagesBegin);
+        load64(T4, T0, G.pagesFinish);
+        op2(SLJIT_SUB, T4, 0, T4, 0, T3, 0);
+        op1(SLJIT_MOV_U32, T5, 0, SLJIT_MEM1(T1), G.icPageIdx);
+        op2(SLJIT_SHL, T5, 0, T5, 0, SLJIT_IMM, 3);   // 下标 × sizeof(ptr)
+        jumpIf(SLJIT_GREATER_EQUAL, T5, 0, T4, 0, missL);
+        op2(SLJIT_ADD, T3, 0, T3, 0, T5, 0);
+        load64(T3, T3, 0);                            // pages[pageIdx]
+        load64(T2, T1, G.icPage);
+        jumpIf(SLJIT_NOT_EQUAL, T3, 0, T2, 0, missL);
+        load64(T4, T3, G.pagePresent);                // 页内位图
+        load64(T6, T1, G.icMask);
+        op2(SLJIT_AND, T4, 0, T4, 0, T6, 0);
+        jumpIfImm(SLJIT_EQUAL, T4, 0, 0, missL);
+        // 取值：新栈顶槽沿用 LOAD_GLOBAL 的 push 约定（sp 以上的槽必须为空）
+        load64(T5, T1, G.icSlot);                     // &page->v[off]
+        pushSlot();
+        topAddr(T0);
+        moveValue(T0, 0, T5, 0, T1, T2);
+        load64(T1, T0, 0);
+        size_t skipInc = newLabel();
+        jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skipInc);
+        load64(T2, T0, 8);
+        op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
+        emitIncrefInline();
+        bind(skipInc);
+        jump(doneL);
     }
 
     // ---------------------------------------------------------------- 属性 IC
@@ -336,7 +470,7 @@ public:
         size_t skipRel = newLabel();
         jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, skipRel);
         op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
-        callC((const void*)&lax_jit_release, SLJIT_ARGS1(W, W));
+        emitReleaseInline();
         bind(skipRel);
         // icall 会破坏全部 scratch，栈顶地址要重新算
         topAddr(T0);
@@ -346,7 +480,7 @@ public:
         jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, skipInc);
         load64(T3, T0, 8);
         op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);
-        callC((const void*)&lax_jit_incref, SLJIT_ARGS1(W, W));
+        emitIncrefInline();
         bind(skipInc);
         jump(doneL);
     }
@@ -616,7 +750,7 @@ public:
         size_t skip = newLabel();
         jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skip);
         op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);   // Obj*（32 位下低 32 位即指针；64 位下完整）
-        callC((const void*)&lax_jit_incref, SLJIT_ARGS1(W, W));
+        emitIncrefInline();
         bind(skip);
     }
 
@@ -627,7 +761,7 @@ public:
         jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skip);
         loadObjPtr(T2, R_LOC, (sljit_sw)(idx * 16 + 8));  // 旧对象指针
         op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
-        callC((const void*)&lax_jit_release, SLJIT_ARGS1(W, W));
+        emitReleaseInline();
         bind(skip);
         // 栈顶 → locals[idx]（所有权转移）
         topAddr(T0);
@@ -645,7 +779,7 @@ public:
         jumpIfImm(SLJIT_NOT_EQUAL, T1, 0, JIT_TAG_OBJ, skip);
         load64(T2, T0, 8);
         op1(SLJIT_MOV, SLJIT_R0, 0, T2, 0);
-        callC((const void*)&lax_jit_release, SLJIT_ARGS1(W, W));
+        emitReleaseInline();
         bind(skip);
         // icall 破坏了全部 scratch（T0 = R0 也在其中），必须重算槽地址，
         // 否则下面的 clearSlot 会往野指针写。
@@ -664,7 +798,7 @@ public:
         size_t skip = newLabel();
         jumpIfImm(SLJIT_NOT_EQUAL, T2, 0, JIT_TAG_OBJ, skip);
         op1(SLJIT_MOV, SLJIT_R0, 0, T3, 0);              // Obj*
-        callC((const void*)&lax_jit_incref, SLJIT_ARGS1(W, W));
+        emitIncrefInline();
         bind(skip);
     }
 

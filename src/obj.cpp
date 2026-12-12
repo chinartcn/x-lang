@@ -568,6 +568,39 @@ std::string strValue(const Value& v) {
 
 StrObj* makeStr(const std::string& s) { return new StrObj(s); }
 
+// ---------------------------------------------------------------- 模块全局表
+void GlobalTable::set(uint32_t uid, const Value& v) {
+    const size_t pi = (size_t)uid >> GlobalPage::kShift;
+    if (pi >= pages.size()) pages.resize(pi + 1, nullptr);
+    GlobalPage* p = pages[pi];
+    if (!p) {
+        p = new GlobalPage();
+        pages[pi] = p;
+    }
+    const uint32_t off = uid & GlobalPage::kMask;
+    p->v[off] = v;
+    if (!p->has(off)) {
+        p->present |= (uint64_t)1 << off;
+        keys.push_back(uid);
+    }
+}
+
+bool GlobalTable::erase(uint32_t uid) {
+    GlobalPage* p = pageOf(uid);
+    if (!p) return false;
+    const uint32_t off = uid & GlobalPage::kMask;
+    if (!p->has(off)) return false;
+    p->present &= ~((uint64_t)1 << off);
+    p->v[off] = Value();
+    // del 全局是冷路径（模块级 `del name`），线性找一次即可
+    for (size_t i = 0; i < keys.size(); i++)
+        if (keys[i] == uid) {
+            keys.erase(keys.begin() + (ptrdiff_t)i);
+            break;
+        }
+    return true;
+}
+
 // ---------------------------------------------------------------- Dict
 void DictObj::set(const Value& k, const Value& v) {
     uint64_t h = hashValue(k);
@@ -595,6 +628,7 @@ bool DictObj::remove(const Value& k) {
     // 现在只是往一块连续数组里重新探测，没有任何堆分配）
     entries.erase(entries.begin() + (ptrdiff_t)hit);
     index.clear();
+    index.reserve(entries.size());
     for (size_t i = 0; i < entries.size(); i++)
         index.insert(hashValue(entries[i].first), i);
     return true;
@@ -2179,7 +2213,7 @@ const std::unordered_map<std::string, NativeMethod>& objMethods() {
 const std::unordered_map<std::string, NativeMethod>& moduleMethods() {
     static const std::unordered_map<std::string, NativeMethod> m = {
         {"__len__", [](VM&, Value self, CallArgs&) -> Value {
-            return Value((int64_t)self.as<ModuleObj>()->attrs.size());
+            return Value((int64_t)self.as<ModuleObj>()->globals.size());
         }},
     };
     return m;
@@ -3074,8 +3108,7 @@ bool loadAttr(VM& vm, const Value& obj, const std::string& name, Value& out,
     if (uid == kUidClass) {
         // 实例的 __class__ 已在上面快路径处理；这里只剩异常对象与内建类型
         if (o->type == ObjType::ExceptionObj) {
-            auto it = vm.builtins.find(static_cast<ExceptionObj*>(o)->type);
-            if (it != vm.builtins.end()) { out = it->second; return true; }
+            if (vm.findBuiltin(static_cast<ExceptionObj*>(o)->type, out)) return true;
         }
         out = builtinTypeClass(o->type);
         return true;
@@ -3361,7 +3394,9 @@ std::vector<std::string> dirOf(const Value& v) {
             break;
         }
         case ObjType::Module: {
-            for (auto& [k, x] : v.as<ModuleObj>()->attrs) out.push_back(uidName(k));
+            v.as<ModuleObj>()->globals.forEach([&](uint32_t k, const Value&) {
+                out.push_back(uidName(k));
+            });
             break;
         }
         default: {
@@ -4659,7 +4694,7 @@ void registerExceptionClasses(VM& vm) {
             auto it = made.find(d.parent);
             if (it != made.end()) c->addBase(it->second);
         }
-        vm.builtins[d.name] = Value(c);
+        vm.builtins.set(internUid(d.name), Value(c));
     }
 }
 

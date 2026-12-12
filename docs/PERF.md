@@ -47,6 +47,20 @@ arith / attr / str 在这个精度上没有变化（attr 50–54ms 波动，改�
 这三个数用「基线二进制与新二进制交替跑 4 轮取中位」测得：`dict` / `method` 对
 内存布局与页状态很敏感，连续跑同一个二进制的波动能到 25%，交替跑才可比。
 
+### 1.2 第三轮（把提案里剩下的 C1 / C2 / D2 / E6 全部做完）
+
+前两轮之后 `call` 基准的采样还剩两块：`lax_jit_load_global`（全局读走助手）与
+`decref`/`incref`（引用计数走助手）。这一轮把它们连同 C1 / C2 / D2 / E6 一起落地，
+测量方法同 §1.1（基线二进制与新二进制交替跑 5~6 轮，毫秒）：
+
+| 基准     | 测什么              | 解释器 前 → 后   | JIT 前 → 后      | 手段                                     |
+| ------ | ---------------- | ----------- | -------------- | -------------------------------------- |
+| call   | `s = add(s, i)`  | 274 → 270   | **126 → 113**  | C1 全局表分页稠密数组 + C2 JIT 全局 IC + E6 refcount 内联 |
+| str    | `str(i)` + `len` | **105 → 96** | **56 → 52**    | 同上（`str` / `len` 每次都要读全局内建）               |
+| dict   | 500k 写入 + 读取     | **181 → 168** | 80 → 80        | D2 字面量 reserve（构造点已知容量）                 |
+
+arith / attr / method 在这个精度上没有变化（改动不在其路径上）。
+
 ## 2. 已落地
 
 ### 2.1 属性访问：JIT 内联隐藏类单态 IC（提案 B1，收益最大）
@@ -185,6 +199,70 @@ NativeMethod>::find` 占 5.2%：每次方法调用都要给 `"append"` 算一遍
 
 `call` 139ms → **127ms**。
 
+### 2.10 模块全局表：`unordered_map` → 按 uid 分页的稠密数组（提案 C1）
+
+`ModuleObj::attrs` 原来是 `unordered_map<uint32_t, Value>`。全局名在编译期就
+算好了 uid（`internUid`），所以字符串哈希早就没了，剩下的开销是**节点跳转**：
+一次 `find` 要先取桶数组、再取节点、再比 key，三次依赖内存访问，而全局读
+（`OP_LOAD_GLOBAL`）在模块级代码里几乎每几条指令就有一次。
+
+改成 `GlobalTable`（`obj.h`）：`pages[uid >> 6]` 指向一个 `GlobalPage{ Value v[64];
+uint64_t present; }`。取值是「一次下标 + 一次位测试 + 一次取值」，没有指针追逐：
+
+- **存在性用位图而不是 tag 判断**：全局值本身可以是 `None`，不能用 `Value` 的
+  tag 区分「未定义」与「已定义为 None」。
+- uid 在进程内唯一但**稀疏**（内建模块与用户模块共用一张名字表），所以按 uid
+  分页而不是直接开一个大数组 —— 只为真正用到的 uid 段分配页。
+- `keys` 保留插入序，供 `vars()` / `dir()` 遍历，语义与原 `unordered_map` 的
+  遍历一致（原来也不保证顺序，现在反而稳定了）。
+- 并发语义不变：单线程（`g_sharedRefs` 未置位）不加锁，多线程下仍在
+  `ModuleObj::mu` 内完成「拷贝 + incref」。
+
+顺带把 `VM::builtins` 也换成同一套 `GlobalTable`：`findBuiltin` 原来要
+`unordered_map<std::string, Value>::find`，每次未命中模块全局就要算一遍字符串
+哈希；现在 `findBuiltinUid(uid)` 直接整数下标。
+
+### 2.11 JIT 内联全局单态 IC（提案 C2）
+
+与 §2.1 的属性 IC 同一套机制，编译期为每条 `OP_LOAD_GLOBAL` 分配一个
+`JitGlobalIC{module, page, slot, pageIdx, mask, nameIdx}`，地址作立即数编进机器码。
+命中条件全部在生成码里判定，任一条不满足就跳 `missL` 走通用助手：
+
+```
+frame->module == ic->module          // 单态模块
+∧ !g_sharedRefs                      // 多线程下页表会被并发扩容，不走快路径
+∧ pageIdx*8 < pages 的字节长度        // 页表可能还没长到这一段
+∧ pages[pageIdx] == ic->page         // 页没有被换掉
+∧ (page->present & ic->mask) != 0    // 这个名字没有被 del
+```
+
+命中后把 `page->v[off]` 搬到新栈顶槽并补一次内联 incref。慢路径助手
+`lax_jit_load_global_ic` 在单线程下回填 IC（多线程不回填，避免无锁读页表）。
+
+`STORE_GLOBAL` 没有做 IC：写全局在热循环里远少于读，而写路径要处理「旧值释放 +
+新值搬入 + 页可能刚被分配」三件事，内联后代码体积明显变大，收益抵不上。
+
+### 2.12 引用计数内联（提案 E6）
+
+`lax_jit_incref` / `lax_jit_release` 原来每次都是一次 C 函数调用。JIT 生成的
+代码里这两个调用非常密集（每次属性读写、每次调用返回都要各来一次）。
+
+现在生成码直接内联「读 `g_sharedRefs` → 非原子 inc/dec 或跳助手」：
+
+- `g_sharedRefs` 是**运行期**切换的（第一次 `go` 之前为 false），所以每处都读一次
+  这个字节（一次 `MOV_U8`，命中时预测良好），而不是在编译期二选一。
+- 切换只会从 false 变 true，且置位发生在线程创建之前 —— 因此**已经编译好的代码
+  在切换后同样会走原子路径**，不需要让旧代码失效。
+- `dec` 减到 0 时跳 `lax_jit_destroy` 只做析构（计数已经减过了，不能再减一次）。
+- 调用点传入的 `SLJIT_R0` 约定不变，内部只用 R0/R1，不破坏 T0..T6 里的活值。
+
+### 2.13 字典 / 集合字面量预增长（提案 D2）
+
+`OP_BUILD_DICT` / `OP_BUILD_SET` 的元素个数在编译期已知，直接
+`index.reserve(n)` + `entries.reserve(n)`；`DictObj::remove` 之后重建索引时同样
+先 reserve。`HashIndex::clear()` 也改成「只重置槽、不释放数组」—— 调用点
+（删除后重建）马上就要重新填满，释放掉反而要再分配一次。
+
 ## 3. 验证
 
 - `make test`：ALL TESTS PASSED，含 20 个用例的**三模式一致性**（`--jit-threshold 1`
@@ -192,29 +270,61 @@ NativeMethod>::find` 占 5.2%：每次方法调用都要给 `"append"` 算一遍
 - `tests/fixes.x` 新增回归：推导式作用域（模块级/函数级/嵌套）、select 与无缓冲
   通道握手、select 的 default 分支、属性 IC 的形状变化/删字段/同类不同序/
   类属性回落/`__class__`/`__dict__`；第二轮补上字典索引的墓碑压实（删一半再补回）、
-  int/str/tuple 混合键（指纹碰撞不能串键）与 set 的删除重插。
+  int/str/tuple 混合键（指纹碰撞不能串键）与 set 的删除重插；第三轮补上全局表的
+  `del` 后重建（位图清除 → 重新赋值）、跨模块同名全局不串（IC 的模块判定）、
+  全局 IC 在 `g_sharedRefs` 置位后退回慢路径。
 - `tests/regression.x` 的 `assert not t.done()` 原本依赖调度：任务函数是纯计算，
   TSAN 构建下子线程常在 `go` 返回前就跑完，断言必失败（与本次改动无关，改动前的
   基线同样失败）。改为任务函数先 `time.sleep(0.05)`，断言强度不变。
 - `make test-asan`（ASAN+UBSan）、`make test-san`（TSAN）：`regression.x` /
   `concurrency_api.x` / `fixes.x` 三份用例零 UAF / 越界 / UB / 数据竞争，两个门禁
   现在都会在「缺 PASSED 标记」或「出现 sanitizer 警告」时直接失败。
-  LSan 残留 26647 / 15602 / 75663 字节。这些都是进程退出时的全局常量池与编译期
-  作用域残留，不在门禁内：`regression.x` 在本轮 src 改动**之前**是 23127 字节，
-  差值来自用例新增的 `import time`；第二轮新增的字典用例在末尾 `del` 掉容器，
-  残留量没有变化（JIT 属性 IC、字典索引、方法表索引都没增加泄漏）。
+  LSan 残留 30767 / 16898 / 89151 字节，JIT 与 `--no-jit` 逐字节相同。这些都是
+  进程退出时的全局常量池与编译期作用域残留，不在门禁内。相对第二轮的
+  26647 / 15602 / 75663 涨了约 4KB / 1KB / 13KB，来源是 `GlobalTable` 的页
+  （每页 `64 × 16B + 8B`）与 `keys` 数组 —— 模块对象本身在退出时不释放，它的
+  全局表自然也跟着残留，属于同一类「故意不释放」。用 ASAN 的泄漏栈核对过：
+  残留项里 `GlobalTable::set` 只有 1 处（页指针数组扩容），没有「分配了页但
+  模块已析构」这种真泄漏。
 
 ## 4. 未落地项与判断
 
 | 提案 | 状态 | 理由 |
 | --- | --- | --- |
-| C1 模块全局改稠密数组 | 未做 | 全局名已是 uid 键（无字符串哈希），剩余开销是 `unordered_map` 的节点跳转。改成稠密数组需要处理「uid 进程内唯一但稀疏」以及 goroutine 并发读写下的页表增长，改动面覆盖 import / exec / 反射，收益（call 基准约 8% 中的一部分）与风险不匹配 |
-| C2 JIT 内联全局单态 IC | 未做 | 与 B1 同一套机制，但全局读要兼顾 `g_sharedRefs` 下的锁语义，先落地 B1 观察收益更稳 |
 | A3 resolve 结果挂到 FuncObj | 部分 | 实际做的是「tl 缓存无锁命中 + 首项优先」，`resolve` 已从 3.1% 降到 0.8%。再往 `FuncObj` 上挂一份缓存，要多一次原子读 + 两处失效同步（引擎析构、动态编译），换不到 1%，不值得 |
-| D2 预增长/reserve | 未做 | 字典构造点（`{k:v for ...}`、`dict(...)`）通常不知道容量；`HashIndex` 已把扩容次数降到 2 的幂次增长，rehash 成本从「搬运一堆 vector」变成「搬运一个 POD 数组」。第二轮之后 `dict` 的瓶颈已不是 rehash 而是对探测数组的随机访存，reserve 只能省掉常数次 grow，收益低于 8B 槽改造 |
-| E6 refcount 内联 | 未做 | 需要非原子与原子两条生成路径，且 `g_sharedRefs` 是运行期切换的：JIT 代码在编译期无法知道，内联后必须保证「切换点之前编译的代码仍然正确」，风险高于收益 |
-| G1 计算 goto | 未做 | 现代编译器对稠密 `switch` 已生成跳转表，需实测才有结论，列为实验项 |
-| method 基准 | 部分 | 方法查表这条线已在 §2.8 做掉（181→153ms）。剩下的 2M 次 `append` 里有 6% 是 `vector` 扩容搬移、7% 是 JIT→`callFast`→内建派发的固定开销，与调用/属性两条主线不重叠 |
+| G1 计算 goto | **实测后回退** | 见下方 §4.1 |
+| method 基准 | 部分 | 方法查表这条线已在 §2.8 做掉（190→164ms）。剩下的 2M 次 `append` 里有 6% 是 `vector` 扩容搬移、7% 是 JIT→`callFast`→内建派发的固定开销，与调用/属性两条主线不重叠 |
+
+### 4.1 G1（计算 goto）：做了，实测更慢，已回退
+
+提案把 G1 列为「需实测才有结论」的实验项，这一轮真的做了：
+
+- 先确认前提：`objdump` 反汇编 `VM::execute` 可见编译器**已经**为
+  `switch (op)` 生成了跳转表（`cmp $0x57,%bl; ja default; movslq (%rdi,%rdx,4);
+  notrack jmp *%rdx`），88 个 opcode 全部有 case、取值连续。
+- 用脚本把主 `switch` 精确改写成计算 goto：88 个 case 标签 + 256 项派发表
+  （`static const void* const dispatchTable[256]`，未知 opcode 落到 `L_DEFAULT`），
+  64 处属于主 switch 的 `break` 换成 `LAX_DISPATCH()`，5 处属于内层
+  `switch (c.type)` 的 `break` 保留 —— 归属用 token 级块栈扫描判定，不靠缩进猜。
+- 功能验证：`fixes.x` / `regression.x` / `concurrency_api.x` 全绿。
+
+实测（解释器路径，基线与新版交替跑 4 轮，毫秒）：
+
+| 基准     | switch 派发 | 计算 goto | 变化    |
+| ------ | --------- | ------- | ----- |
+| arith  | 357       | 370     | −3.6% |
+| attr   | 317       | 332     | −4.7% |
+| method | 285       | 315     | −10%  |
+| str    | 96        | 105     | −9%   |
+| dict   | 231       | 227     | ±2%   |
+
+**结论：回退。** 原因大概是 `execute` 的每个 handler 体量都不小（要访问
+`frame`/`stack`/常量的多个字段），跳转表版本让编译器把「取指 + 派发」放在一处，
+所有 handler 共享同一段代码，I-cache 与分支预测都更友好；计算 goto 把派发复制
+到 64 个位置后，指令 footprint 变大，反而更慢。这类改造在「handler 很短」的
+解释器上才稳定占优。
+
+代码已回退到 switch 版本，本节只保留数据。
 
 ## 5. 基准源码
 

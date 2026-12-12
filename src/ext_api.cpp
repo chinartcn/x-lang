@@ -97,9 +97,9 @@ void lax_register_function(LaxVM* vm, const char* module, const char* name,
     };
     Value f = v->makeNative(name ? name : "ext_fn", wrapper);
     if (mod) {
-        mod->attrs[internUid(name ? name : "ext_fn")] = f;
+        mod->setGlobal(name ? name : "ext_fn", f);
     } else {
-        v->builtins[name ? name : "ext_fn"] = f;
+        v->builtins.set(internUid(name ? name : "ext_fn"), f);
     }
 }
 
