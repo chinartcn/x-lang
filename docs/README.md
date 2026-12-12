@@ -9,6 +9,7 @@
 | 想了解语言能做什么 | [特性总览](FEATURES.md) |
 | 想写 x-lang 程序 | [API 总览](api/README.md) → [语言参考](api/LANGUAGE.md) → [内置函数](api/BUILTINS.md) → [标准库](api/STDLIB.md) |
 | 想用 C++ 扩展运行时 | [扩展 ABI](api/EXTENSION.md) |
+| 想了解性能表现与调优 | [性能记录](PERF.md) |
 | 想理解内部原理 | [架构文档](ARCHITECTURE.md) → [实现文档总览](Achieve/README.md) |
 | 想参与开发 | [贡献者文档](CONTRIBUTING.md) |
 
@@ -22,6 +23,7 @@
 
 - [特性总览](FEATURES.md) — 语言特性、标准库、运行时能力的完整清单
 - [架构文档](ARCHITECTURE.md) — 编译管线、IR、VM、JIT、对象模型与打包格式
+- [性能记录](PERF.md) — 基准数据、优化落地记录、与 CPython 的对照
 
 ## API 接口文档（`api/`）
 
@@ -31,7 +33,7 @@
 | [命令行接口](api/CLI.md) | `lax` 命令、参数、退出码 |
 | [语言参考](api/LANGUAGE.md) | 语法、数据类型、表达式、语句、类型系统、并发 |
 | [内置函数](api/BUILTINS.md) | 全局函数、类型对象、反射与元编程接口 |
-| [标准库](api/STDLIB.md) | `sys`、`os`、`math`、`json`、`time`、`random`、`re`、`argparse`、`ast`、`tokenize` |
+| [标准库](api/STDLIB.md) | 28 个内置模块：`sys` `os` `math` `json` `time` `random` `re` `hashlib` `base64` `uuid` `pathlib` `collections` … |
 | [内建类型方法](api/TYPES.md) | str / list / dict / set / int / float / file / chan / regex 等方法 |
 | [扩展 ABI](api/EXTENSION.md) | C 接口、`lax_extension_register`、编译与打包 |
 
@@ -44,11 +46,13 @@
 | [AST 实现](Achieve/AST.md) | 节点体系、X 宏、Visitor、反射与 dump |
 | [编译器实现](Achieve/COMPILER.md) | 作用域、闭包、代码生成、import、推导式、优化 |
 | [IR 与序列化](Achieve/IR.md) | 指令集、程序结构、二进制格式、反汇编 |
-| [VM 实现](Achieve/VM.md) | 执行帧、主循环、调用约定、生成器、回溯 |
-| [JIT 实现](Achieve/JIT.md) | 热点探测、指令子集、多平台后端、慢速路径 |
-| [对象模型实现](Achieve/OBJECTS.md) | 值表示、引用计数、对象类型、方法表 |
+| [VM 实现](Achieve/VM.md) | 执行帧、主循环、调用链、异常传播与回溯、生成器 |
+| [JIT 实现](Achieve/JIT.md) | 热点探测、指令子集、IC、慢速路径助手、异常通道 |
+| [对象模型实现](Achieve/OBJECTS.md) | 值表示与哨兵、引用计数、隐藏类、字典/全局表布局 |
+| [标准库实现](Achieve/STDLIB.md) | 单文件库选型、模块接入、24 模块实现要点 |
 | [并发实现](Achieve/CONCURRENCY.md) | `go`、`chan`、`select`、`await`、`defer` 的运行时支撑 |
 | [打包与扩展实现](Achieve/PACKAGING.md) | IR 序列化、`lax build` 自拼接、`.so` 加载与内嵌 |
+| [可靠性改造记录](Achieve/RELIABILITY.md) | 并发安全 / 类型语义 / JIT 正确性 / 测试体系 |
 
 ## 贡献者文档
 

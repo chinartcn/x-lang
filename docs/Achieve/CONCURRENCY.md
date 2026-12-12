@@ -23,25 +23,32 @@ x-lang 的并发由五个特性组成：`go`、`chan`、`select`、`await`、`de
 `VM::execute()` 的 `OP_GO` 分支：
 
 ```cpp
-auto state = std::make_shared<TaskState>();   // 共享状态：mutex/cv/done/result/error
+auto state = std::make_shared<TaskState>();   // 共享状态：mutex/cv/done/result/error/exc
 auto* task = new TaskObj(state);
 task->thread = std::thread([this, callable, args, state]() mutable {
     inGoroutine = true;                       // thread_local：子线程禁用 JIT
-    Value result; std::string error;
+    Value result; std::string error; Value raised;
     try { result = callValue(callable, args); }
+    catch (RaisedException& e) { raised = e.exc; error = e.text; }  // 保留异常对象
     catch (XError& e) { error = e.what(); }
     catch (std::exception& e) { error = e.what(); }
     { std::lock_guard<std::mutex> lk(state->mu);
-      state->result = std::move(result); state->error = std::move(error); state->done = true; }
+      state->result = std::move(result); state->error = std::move(error);
+      state->exc = std::move(raised); state->done = true; }
     state->cv.notify_all();
 });
 push(Value(task));                            // 句柄压栈供表达式使用
 ```
 
-- `TaskObj::join()` 等待 `done` 并返回结果；若子线程有错误，在**调用线程重新抛出** `RuntimeError`；
+- `TaskObj::join()` 等待 `done` 并返回结果；若子线程有错误，在**调用线程重新抛出**——
+  x-lang 异常按**原类型**重抛（`RaisedException`，调用方可用同样的 `except` 捕获），
+  其余错误抛 `RuntimeError`；
 - `TaskObj::done()` 查询完成状态；
-- `TaskObj` 析构时若线程仍 joinable 则 `detach`，共享状态由 `shared_ptr` 维持，避免 `std::terminate`；
-- `callStack` 与 `inGoroutine` 均为 `thread_local`，每个 goroutine 有独立回溯栈与 JIT 标志。
+- `TaskObj::join()` 内部用 RAII 保证 `std::thread::join()`（只等 cv 不 join 会让
+  线程句柄与栈滞留，TSAN 报 thread leak，任务数量大时耗光地址空间）；
+- `callStack`、`inGoroutine`、`prog` 均为 `thread_local`，每个 goroutine 有独立
+  回溯栈与 JIT 标志；待传播异常槽（`VM::pendingExc`）同理，见
+  [VM 实现](VM.md) §8.1。
 
 ## 2. `chan` — 通道
 
@@ -102,8 +109,10 @@ if (v.isObj() && v.u.obj->type == ObjType::Generator) {
     Value last;
     try {
         while (true) last = generatorNext(g);   // 驱动到完成
-    } catch (XError&) { /* StopIteration */ }
-    push(last);                                  // 最后一个 yield 值
+    } catch (StopIterationSignal&) { /* 正常耗尽 */ }
+    // 只接住 StopIterationSignal：生成器体内真正的运行时
+    // 错误必须照常向上抛（catch(XError&) 会吞掉它）
+    push(last);
 } else {
     push(v);                                     // 非生成器直接返回
 }
@@ -111,7 +120,10 @@ if (v.isObj() && v.u.obj->type == ObjType::Generator) {
 
 - 被 `await` 的值若是生成器，被驱动到完成，取最后一个 `yield` 值作为结果；
 - 非生成器值原样返回；
-- `async def` 本质上是生成器函数（含 `await` 的函数被标记为生成器以支持挂起），`await` 负责驱动其执行。
+- `async def` 本质上是生成器函数（含 `await` 的函数被标记为生成器以支持挂起），`await` 负责驱动其执行；
+- 生成器体内 raise 时 `generatorNext` 把生成器标记为 `done` 并转回
+  `RaisedException`（它是 C++ 助手边界，必须抛），由本分支的外层 `catch`
+  接着找 handler。
 
 ### 4.3 生成器挂起
 

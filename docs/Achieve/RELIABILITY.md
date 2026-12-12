@@ -53,10 +53,16 @@ JIT 产生错误结果比不 JIT 更糟。实测发现并修复三个严重 bug�
 
 | 入口 | 内容 |
 |------|------|
-| `make test` | 单元测试 + 4 个 .x 功能测试 + JIT 一致性比对 |
-| `make test-unit` | 仅 C++ 单元测试（词法/解析/编译器/IR/运行时，27 项） |
+| `make test` | 单元测试 + 全部 .x 功能测试 + JIT 三模式一致性比对 |
+| `make test-unit` | 仅 C++ 单元测试（词法/解析/编译器/IR/运行时） |
+| `make test-asan` | ASAN + UBSan 构建下运行回归测试，检测内存错误与 UB |
 | `make test-san` | TSAN 构建下运行回归测试，检测数据竞争 |
 | `tests/unit_tests.cpp` | 无外部依赖的单元测试 |
 | `tests/regression.x` | 覆盖并发/类型/JIT 修复的回归脚本 |
+| `tests/fixes.x` | 历轮修复（属性 IC、字典索引、全局表、推导式作用域…）的回归 |
 
-JIT 一致性测试会对同一脚本在 JIT 开/关两种模式下运行并逐字节比对输出，防止语义漂移。
+JIT 一致性测试会对同一脚本在**强制 JIT（`--jit-threshold 1`）/ 默认 / 禁用**
+三种模式下运行并逐字节比对输出，防止语义漂移。
+
+性能基准与 CPython 对照见 [性能记录](../PERF.md)，含 11 项 `bench/*.x` 与
+`bench/compare_py.sh` 驱动。

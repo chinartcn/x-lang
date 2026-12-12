@@ -142,6 +142,11 @@ VM + JIT (x86-64/x86-32/arm64/arm32)
 | 变量 | 作用 |
 |------|------|
 | `LAX_JIT_TRACE=1` | 打印 JIT 函数调用跟踪（参数列表） |
+| `LAX_JIT_STATS=1` | 打印哪些函数编译成功/失败及原因（编译期一次性输出） |
+| `LAX_JIT_DUMP=1` | 打印每个函数的 `maxStack`、生成代码长度、未绑定标签等 |
+| `LAX_JIT_DENY=OP_XXX,OP_YYY` | 让指定指令不进 JIT，用于二分定位「JIT 与解释器结果不一致」 |
+| `LAX_SAMPLE=1` | 1ms 一次 `SIGPROF` 采 PC，退出时按符号聚合打印自身时间占比 |
+| `LAX_PROF=1` | 按函数统计解释执行的指令数与指令频次（JIT 帧不计） |
 
 ## 退出码
 

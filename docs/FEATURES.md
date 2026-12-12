@@ -78,6 +78,7 @@ def parse(text):
 | 运行时错误可捕获 | `ZeroDivisionError` / `IndexError` / `KeyError` / `NameError` / `TypeError` / `AttributeError` / `AssertionError` 等统一进入异常机制 |
 | 自定义异常 | `class AppError(Exception): pass`，支持多层继承与额外属性 |
 | 跨帧传播 | 异常穿过任意层函数调用 / 生成器 / JIT 帧后由最近的匹配 handler 接手 |
+| 传播开销 | 帧间传播走「状态位 + 显式回退」而非 C++ 栈展开，`raise`+`except` 热路径 10 万次约 24ms（与 CPython 同量级） |
 
 ### 2.2 上下文管理器（with）
 
@@ -205,13 +206,13 @@ Exception
 | 能力 | 说明 |
 |------|------|
 | 字节码 IR | 每条指令有固定/变长编码，可 `lax ast --disasm` 查看 |
-| 栈式 VM | 每帧含局部变量槽、cell、栈、指令指针、defer 列表 |
-| JIT | 基于内嵌 SLJIT；x86-64 / x86-32 / arm64 / arm32 单后端（全平台可 JIT；32 位标量运算回退助手）；循环函数首调即编译、其余阈值可配（默认 8）；支持调用、全局读写、整数/浮点运算与比较的本地代码生成；三模式语义一致性测试 |
+| 栈式 VM | 每帧含局部变量槽、cell、栈、指令指针、defer 列表、异常表栈 |
+| JIT | 基于内嵌 SLJIT；x86-64 / x86-32 / arm64 / arm32 单后端（全平台可 JIT；32 位标量运算回退助手）；循环函数首调即编译、其余阈值可配（默认 8）；支持调用、全局读写、属性读写、下标、容器、迭代、整数/浮点运算与比较的本地代码生成（属性/全局读走单态 IC，引用计数内联）；三模式语义一致性测试 |
 | IR 序列化 | 二进制格式 `LAXIR\0` + 版本 + 常量池/名字池/函数表等 |
 | 独立打包 | `lax build` 将自身可执行文件 + IR + `LAXTRAIL` trailer 拼接 |
 | 扩展 ABI | `dlopen` 加载 `.so`，可在打包时把 `.so` 字节内嵌进产物 |
 | 错误诊断 | 带文件/行/列的 `XError`，运行时错误附调用回溯 |
-| 调试 | `--trace` 执行跟踪、`LAX_JIT_TRACE` JIT 跟踪、`--jit-threshold N` 阈值调节、`LAX_JIT_DUMP` 编译诊断 |
+| 调试 | `--trace` 执行跟踪、`LAX_JIT_TRACE` JIT 跟踪、`--jit-threshold N` 阈值调节、`LAX_JIT_DUMP` 编译诊断、`LAX_SAMPLE=1` 采样剖析、`LAX_PROF=1` 指令频次统计 |
 
 详见 [架构文档](ARCHITECTURE.md)。
 

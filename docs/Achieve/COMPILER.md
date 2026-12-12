@@ -190,6 +190,29 @@ LOAD_LOCAL i        # 参数
 STORE_ATTR name
 ```
 
+### 5.8 异常处理（try / except / else / finally）
+
+`try` 体**不产生独立的块作用域**，`except ... as e` 的绑定是普通变量。编译产物由
+两部分组成：
+
+1. **异常表条目** `ExcHandlerEntry {start, end, target, typeIdx}` 追加到
+   `g.excTable`（见 [IR 文档](IR.md) §1.10），覆盖 `[start, end)` 的字节码区间；
+2. **运行时配对指令**：`OP_PUSH_TRY handler_idx`（压入活动条目 + 记录值栈深度）/
+   `OP_POP_TRY`（离开 try 区间时弹出）。
+
+`try` 复合语句的生成：
+
+- 每个 `except` 子句一条独立条目（`typeIdx` 为类型名下标，裸 `except` 是
+  `UINT32_MAX`）；多类型元组 `except (A, B)` 拆成多条条目、共用同一 `target`；
+- `except` 子句各自先 `OP_PUSH_TRY`，try 体结束统一 `OP_POP_TRY`；
+- `else` 块生成在所有 handler 之后（因此其内部异常不被本 try 捕获）；
+- `finally` 单独一条**覆盖整个 try 区域**的裸条目（`typeIdx = UINT32_MAX`），
+  `target` 块末尾是 `OP_RERAISE` —— 正常路径与异常路径都必须穿过 finally 块。
+
+`raise exc` → 求值后 `OP_RAISE`；裸 `raise`（仅限 `except` 内）→ `OP_RERAISE`，
+用 `frame.curExc` 重抛当前异常。运行时的 handler 匹配与传播见
+[VM 实现](VM.md) §8。
+
 ## 6. 常量折叠与优化
 
 - `constFoldExpr()` / `constFoldExprWithArgs()` 对二元/一元运算的字面量表达式做编译期求值；

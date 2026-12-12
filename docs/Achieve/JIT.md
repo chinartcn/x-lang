@@ -19,10 +19,12 @@ x-lang 的 JIT 是**函数级、热点触发、部分指令集**的本地代码�
 ```cpp
 class JitEngine {
 public:
-    static constexpr uint32_t DEFAULT_THRESHOLD = 8;  // 默认热点阈值
-    uint32_t threshold = DEFAULT_THRESHOLD;           // 可由 --jit-threshold 覆盖
+    static constexpr uint32_t THRESHOLD = 8;          // 默认热点阈值
+    uint32_t threshold = THRESHOLD;                   // 可由 --jit-threshold 覆盖
     JitFn lookup(const IRFunc* fn);                   // 查缓存（内部写 thread_local 缓存）
     JitFn resolve(const IRFunc* fn, size_t* outSlots);// 热路径无锁解析，含按阈值触发编译
+    size_t stackSlots(const IRFunc* fn);              // 已编译函数所需值栈槽数
+    bool isDisabled(const IRFunc* fn);                // 是否已被标记为"无法 JIT"
     void recordCall(const IRFunc* fn);                // 计数 + 触发编译
     JitFn compile(const IRFunc& fn);
     JitFn compileWithConsts(const IRFunc& fn, const vector<IRConst>& consts);
@@ -30,17 +32,22 @@ public:
     uint64_t compiledCount = 0, attempted = 0;
     const vector<IRConst>* consts = nullptr;          // VM 设置的当前常量池
     unordered_set<const IRFunc*> disabled;            // 编译失败/不可编译的函数
+    ~JitEngine();                                     // 释放可执行内存与 IC 块
 private:
+    mutable std::mutex mu;                            // counts/cache 的哈希桶须加锁
     unordered_map<const IRFunc*, uint32_t> counts;
     unordered_map<const IRFunc*, JitFn> cache;
     unordered_map<const IRFunc*, size_t> slotCache;   // 各函数所需值栈槽数
     vector<void*> regions;                            // 可执行内存
+    vector<JitAttrIC*> icBlocks;                      // 属性 IC 块（随引擎释放）
+    vector<JitGlobalIC*> gicBlocks;                   // 全局读 IC 块（同上）
 };
 ```
 
 - **循环感知**：含向后跳转（循环）的函数首次调用即编译——热点阈值只统计调用次数，否则「只调用一次但内部跑数百万次循环」的函数永远不会编译。
-- **无锁热路径**：`resolve()` 先查 `thread_local` 的 16 项小缓存，命中即返回；未命中才加锁查全局缓存。已判定不可编译的函数也缓存负结果，避免反复加锁。
-- **栈槽登记**：`compile()` 与 `compileWithConsts()` 都写 `slotCache`；VM 在进入 JIT 前按 `stackSlots()` 预分配 `frame.stack`，避免写入空 vector。
+- **无锁热路径**：`resolve()` 先查 `thread_local` 的 16 项小缓存（已判定不可编译的函数也缓存**负结果**），命中即返回、全程无锁；未命中才加锁查全局缓存。采样显示每调用抢一次互斥锁要占 2% + 3%。
+- **栈槽登记**：`compile()` 与 `compileWithConsts()` 都写 `slotCache`；VM 在进入 JIT 前按 `stackSlots()` 预分配 `frame.stack`，避免写入空 vector（`stack.data()` 为空时会段错误）。
+- **内联缓存槽**：属性 IC（`JitAttrIC`）与全局 IC（`JitGlobalIC`）在编译期为每条指令一次性分配，地址被当作立即数编进机器码，**之后不能再移动或重新分配**（引擎用 `unique_ptr` 持有，翻译失败时自动回收，成功时转交引擎随代码一起释放）。
 
 生成函数签名：
 
@@ -56,9 +63,33 @@ using JitFn = int (*)(VM* vm, Frame* frame, Value* ret);
 
 ## 3. 可编译指令子集
 
-`jitSupports()` 白名单：`OP_PUSH_CONST`、`OP_LOAD_LOCAL`、`OP_STORE_LOCAL`、`OP_LOAD_GLOBAL`、`OP_STORE_GLOBAL`、`OP_POP`、`OP_DUP`、全部二元算术与比较、`OP_UNARY_NEG/POS/NOT`、`OP_CALL`/`OP_CALL_METHOD`、`OP_JUMP`/`OP_JUMP_IF_FALSE`/`OP_JUMP_IF_TRUE`、`OP_RETURN`。
+`jitSupports()` 白名单分三类：
 
-有意不纳入：`CALL_EXPAND`（参数个数运行期才定，栈上界无法静态计算）、`COMPARE_IS/IS_NOT/IN/NOT_IN`、`DEFER`、对象/容器操作、新特性指令等。
+**标量内联**（生成码里直接做，不碰助手）：`OP_PUSH_CONST`（含字符串常量）、
+`OP_LOAD_LOCAL` / `OP_STORE_LOCAL`、`OP_LOAD_GLOBAL` / `OP_STORE_GLOBAL`、
+`OP_POP` / `OP_DUP` / `OP_DUP2` / `OP_NOP`、全部二元算术（`ADD/SUB/MUL/DIV/MOD/
+FLOORDIV/LSHIFT/RSHIFT/BAND/BOR/BXOR/POW`）、全部比较（`EQ/NE/LT/LE/GT/GE/
+IS/IS_NOT/IN/NOT_IN`）、`OP_UNARY_NEG/POS/NOT`、`OP_JUMP` / `OP_JUMP_IF_FALSE` /
+`OP_JUMP_IF_TRUE` / `OP_JUMP_IF_*_OR_POP`、`OP_RETURN`。
+
+**通用辅助指令**（走 `lax_jit_op`，内部直接调解释器那份 `VM::opXxx`，语义只有一份）：
+`OP_LOAD_ATTR` / `OP_STORE_ATTR` / `OP_DELETE_ATTR` / `OP_LOAD_METHOD`、
+`OP_LOAD_INDEX` / `OP_STORE_INDEX` / `OP_DELETE_INDEX`、
+`OP_LOAD_CELL` / `OP_STORE_CELL` / `OP_LOAD_DEREF` / `OP_STORE_DEREF`、
+`OP_GET_ITER` / `OP_FOR_ITER`、`OP_BUILD_LIST/TUPLE/SET/DICT`、
+`OP_UNPACK_SEQUENCE`、`OP_MAKE_FUNCTION`。
+
+**专用助手**（比 `lax_jit_op` 的 switch 分派更省一次往返）：
+`OP_CALL` / `OP_CALL_METHOD` → `lax_jit_call`；属性读写 → `lax_jit_load_attr_ic`
+/ `lax_jit_store_attr_ic`（隐藏类单态 IC）；全局读 → `lax_jit_load_global_ic`
+（单态 IC，慢路径退到 `lax_jit_load_global`）；`OP_FOR_ITER` → `lax_jit_for_iter`。
+
+有意不纳入：`OP_CALL_EXPAND`（参数个数运行期才定，栈上界无法静态计算）、
+`OP_YIELD`（控制流跨 yield）、`OP_RAISE` / `OP_RERAISE`、`DEFER`、以及
+**异常表非空的整个函数**（`jitSupports` 入口直接判定 `fn.excTable.empty()`，
+JIT 帧没有 unwind table，无法在生成码里就地分发 handler）。
+
+新增指令进 JIT 的流程见 [架构文档](../ARCHITECTURE.md) §4.4 的 `LAX_JIT_DENY`。
 
 ## 4. 寄存器与值布局
 
@@ -75,11 +106,11 @@ using JitFn = int (*)(VM* vm, Frame* frame, Value* ret);
 
 `Value` 为 16 字节：`tag`（偏移 0）+ `payload`（偏移 8）。槽顶地址 = `stackBase + sp - 16`，次栈顶 a = `-32`，再次 b = `-48`。Frame 内 `ip` / `locals` / `stack` 的偏移在 `initLayout()` 运行时探测，避免硬编码 `std::vector` 内部布局。
 
-**所有权规则**：二元运算结果写入 a 槽后 `sp -= 16`；凡释放对象必须把槽清空（`tag=TAG_NONE`），所有权转移给 `*ret`/`locals[i]` 时同样清空源槽，否则 Frame 析构会二次 decref（use-after-free）。引用计数统一调用 `lax_jit_incref`/`lax_jit_release`，不内联非原子操作。
+**所有权规则**：二元运算结果写入 a 槽后 `sp -= 16`；凡释放对象必须把槽清空（`tag=TAG_NONE`），所有权转移给 `*ret`/`locals[i]` 时同样清空源槽，否则 Frame 析构会二次 decref（use-after-free）。**引用计数在生成码里已内联**非原子快路径（`emitIncrefInline` / `emitReleaseInline`，读 `g_sharedRefs` 决定走原子还是非原子），`lax_jit_incref` / `lax_jit_release` 只在 `g_sharedRefs` 置位（多线程）时才被调到；`lax_jit_destroy` 只做析构，计数已由内联代码减过、不能再减一次。
 
 ## 5. 助手函数（慢速路径）
 
-`extern "C"` 助手定义在 `src/jit.cpp`，声明在 `src/jit.h`：
+`extern "C"` 助手定义在 `src/jit.cpp`，声明在 `src/jit.h`（**SLJIT 最多 4 个调用参数**，故全部助手都 ≤4 参，结果直接写回调用方指定的栈槽）：
 
 | 助手 | 用途 |
 | --- | --- |
@@ -87,10 +118,35 @@ using JitFn = int (*)(VM* vm, Frame* frame, Value* ret);
 | `lax_jit_compare(vm, op, &a, &b)` | 通用比较（IS/IN、跨类型等） |
 | `lax_jit_unary(vm, op, &top)` | 通用一元运算（负号/正号的非标量路径） |
 | `lax_jit_truthy_pop` / `lax_jit_truthy` | 真值判断（含 OBJ 类型） |
-| `lax_jit_incref` / `lax_jit_release` | 原子引用计数 |
-| `lax_jit_call(vm, frame, spBytes, packed)` | 函数调用（直接读字节码取参数，避免 `decodeInsn` 的堆分配） |
-| `lax_jit_load_global` / `lax_jit_store_global` | 全局读写，返回新 spBytes，出错返回 -1 |
+| `lax_jit_incref` / `lax_jit_release` / `lax_jit_destroy` / `lax_jit_release2` | 原子引用计数与析构（只在 `g_sharedRefs` 置位时被调到） |
+| `lax_jit_call(vm, frame, spBytes, packed)` | 函数调用（直接读字节码取参数，避免 `decodeInsn` 的堆分配；返回新 spBytes） |
+| `lax_jit_load_global` / `lax_jit_store_global` | 全局读写的慢路径，返回新 spBytes |
+| `lax_jit_load_global_ic` | 全局读的单态 IC（`JitGlobalIC`：模块 + 页指针 + 槽址），命中跳过助手 |
+| `lax_jit_load_attr_ic` / `lax_jit_store_attr_ic` | 属性读写的隐藏类单态 IC（`JitAttrIC`：Shape 指针 + 槽下标），未命中退到 `lax_jit_op` 的 `OP_LOAD_ATTR` / `OP_STORE_ATTR` |
+| `lax_jit_op(vm, frame, spBytes, packed)` | 通用辅助指令分派（`packed = (ipOff << 8) \| op`），内部直接调 `VM::opXxx` |
+| `lax_jit_for_iter(vm, frame, spBytes)` | `for` 迭代，返回 `(newsp << 1) \| hasMore`，-1 出错 |
+| `lax_jit_drop(&v)` | 丢弃栈顶槽（`and`/`or` 未走分支时） |
 | `jitLastError()` | 最近一次 JIT 错误信息 |
+| `jitHasRaised()` / `jitTakeRaised(&v)` | 助手捕获到的 x-lang 异常（见下） |
+
+### 5.1 异常通道
+
+JIT 生成码**没有 unwind table**，C++ 异常不能穿过生成的机器码展开。因此所有
+助手的异常出口统一走 `g_jitRaised`（thread_local）：
+
+```cpp
+static void jitCatchRaised(const RaisedException& e) {
+    g_jitRaised = e.exc;      // x-lang 异常对象暂存
+    g_jitError = e.text;
+}
+```
+
+- 助手 `catch (RaisedException&)` → `jitCatchRaised` → 返回 -1（生成码跳错误出口）；
+- 子帧用「待传播槽 + `excMark()`」把异常交上来时（`callFast` 不再 throw），
+  `lax_jit_call` 调 `jitAdoptPending()`：从 `VM::takePendingExc()` 取出，写进
+  同一套 `g_jitRaised` / `g_jitError`，返回 -1 —— 与捕获 C++ 异常的出口完全一致；
+- 生成码退出后由 `execFrame` 读 `jitHasRaised()`，把异常写进 `VM::pendingExc`
+  并返回 `excMark()`，交给解释器帧链继续找 handler（见 [VM 实现](VM.md) §8）。
 
 助手都是 `SLJIT_CALL` 调用，遵循 SLJIT 调用约定：整数实参依次放 R0..R3，icall 会破坏全部 scratch 寄存器，saved 寄存器存活。
 
@@ -105,7 +161,9 @@ using JitFn = int (*)(VM* vm, Frame* frame, Value* ret);
 5. **布尔常量**：用 `pushConstBool` 压 `TAG_BOOL`，不能复用 `TAG_INT`（否则 `True == 1` 语义错误）。
 6. **助手参数寄存器**：调用前先写 R2/R3（&a/&b），再写 R0/R1（vm/op），避免后写覆盖先写。
 7. **一元正号**：必须校验数值类型，非数值回退助手报错。
-8. **错误回溯**：JIT 执行期间维护 `frame->ip` 与 `callStack`，出错时用 `frame->ip` 查行表，回溯与解释器逐帧一致。
+8. **错误回溯**：JIT 执行期间维护 `frame->ip` 与 `callStack`，出错时用 `frame->ip` 查行表，回溯与解释器逐帧一致。`callStack.push_back` 必须在 `jf()` **之前**——函数内部抛错时 `backtrace()` 要能看到"当前帧"这一层，否则回溯会比解释器少一行。
+9. **异常不穿生成码**：C++ 异常绝不能穿过 JIT 生成的机器码（无 unwind table）。所有助手的 `catch` 都在助手内部完成，通过 `g_jitRaised` + 返回 -1 走错误出口（见 §5.1）。
+10. **引用计数内联**：`emitIncrefInline` / `emitReleaseInline` 必须与 `Obj::incref/decref` 的语义一致，且在 `g_sharedRefs` 置位后切换到原子路径；`dec` 减到 0 时跳 `lax_jit_destroy` 只做析构（计数已经减过了，不能再减一次）。
 
 ## 7. 禁用 JIT 的场景
 
@@ -114,7 +172,9 @@ using JitFn = int (*)(VM* vm, Frame* frame, Value* ret);
 | 32 位目标（含调用的函数） | 32 位下 JIT 与嵌套帧/全局助手的 ABI 交互尚未完全验证，含 `OP_CALL*` 的函数回退解释器；纯算术/循环/比较函数仍可 JIT |
 | goroutine 内（`thread_local inGoroutine`） | 避免并发编译/执行的线程安全问题 |
 | 生成器函数 | 控制流跨 yield，不在可编译子集 |
+| 含异常表的函数（`fn.excTable` 非空） | JIT 帧没有 unwind table，无法在生成码里就地分发 handler（见 §5.1） |
 | 含不可编译指令的函数 | 白名单未覆盖 |
+| `--no-jit` | CLI 总开关；另有 `LAX_JIT_DENY=OP_XXX` 做二分定位 |
 
 ## 8. 调试与验证
 

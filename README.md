@@ -2,16 +2,16 @@
 
 **x-lang** 是一门 Python 风格、图灵完备的脚本语言。本项目（`lax`）是它的完整实现：一个用 C++17 编写的编译器与运行时，包含词法分析、语法分析、AST、字节码编译器、寄存器/栈式混合 IR、虚拟机、基于 SLJIT 的四平台 JIT、标准库、C/C++ 扩展 ABI，以及将脚本打包为独立可执行文件的能力。
 
-第三方依赖均为 header-only 单文件库：内嵌的 SLJIT（BSD-2-Clause，`third_party/sljit/`）用于 JIT 代码生成；nlohmann/json（MIT，`third_party/nlohmann/`）用于满血 JSON；自写的 xhash（MIT，`third_party/xhash/`）用于哈希与编码。其余仅用 C++ 标准库与 POSIX 接口（`dlopen`、`mmap`），编译产物为单个可执行文件 `build/lax`。
+第三方依赖均为 header-only 单文件库：内嵌的 SLJIT（BSD-2-Clause，`third_party/sljit/`）用于 JIT 代码生成；nlohmann/json（MIT，`third_party/nlohmann/`）用于满血 JSON；自写的 xhash（MIT，`third_party/xhash/`）用于哈希与编码。其余仅用 C++ 标准库与 POSIX 接口（`dlopen`、`mmap`），编译产物为单个可执行文件 `build/native/lax`。
 
 ## 特性速览
 
 - **语法**：缩进块、`if/elif/else`、`for/while`、`break/continue`（含标签 break）、`match/case` 模式匹配、`switch/case`、列表/字典/集合推导式、生成器表达式（`sum(x for x in y)`）、`lambda`、闭包、生成器、`global/nonlocal`、装饰器、`with` 上下文管理器（`__enter__`/`__exit__`）、`super()` 父类调用、`del`（全局名 / 属性 / 下标元素）。
-- **异常**：`try/except/else/finally`（类型继承匹配、元组类型、`as` 绑定、裸 `except`）、`raise` / 裸 `raise`，内建异常层次（`Exception` → `ArithmeticError` / `LookupError` / `TypeError` / `ValueError` / `RuntimeError` …），运行时错误与 `assert` 同样可捕获，未捕获时打印回溯并以退出码 1 结束。
+- **异常**：`try/except/else/finally`（类型继承匹配、元组类型、`as` 绑定、裸 `except`）、`raise` / 裸 `raise`，内建异常层次（`Exception` → `ArithmeticError` / `LookupError` / `TypeError` / `ValueError` / `RuntimeError` …），运行时错误与 `assert` 同样可捕获，未捕获时打印回溯并以退出码 1 结束。帧间传播走状态位而非 C++ 栈展开，`raise`+`except` 热路径与 CPython 同量级。
 - **类型**：`class`（继承）、`interface`（`implements` 编译期检查）、`enum`、类型注解与泛型、`as` / `satisfies` / `instanceof` / `typeof` / `!`、联合与可选类型、`concept`、`constexpr`、运算符重载。
 - **并发**：`async/await` 协程、`go` goroutine（返回可 `join()` 的 Task 句柄）、`chan` 通道、`select` 非阻塞收发、`defer` 延迟执行、`Lock()` 同步原语。
 - **标准库**：约 50 个内置函数与类型，**28 个内置模块**（满血版）。除基础模块 `os` `sys` `math` `json` `time` `random` `re` `argparse` `ast` `tokenize` 外，新增 `hashlib` `base64` `binascii` `uuid` `urllib.parse` `struct` `csv` `pathlib` `collections` `itertools` `functools` `statistics` `heapq` `bisect` `string` `textwrap` `datetime` `shutil`；json 用 nlohmann/json、哈希编码用自写单文件 xhash。详见 [标准库](docs/api/STDLIB.md)。
-- **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译。
+- **执行引擎**：栈式 VM + 基于 SLJIT 的热点函数 JIT，支持 x86-64、x86-32、arm64、arm32 四种架构（四平台均可 JIT）；循环函数首次调用即编译，其余按可配置阈值（默认 8）编译；属性读写与全局读走单态内联缓存，引用计数内联。与 CPython 3.11 的对照基准见 [性能记录](docs/PERF.md)。
 - **工程能力**：IR 可序列化为二进制，`lax build` 将 VM 自身与 IR 拼接为独立可执行文件；支持 C/C++ 动态扩展并在打包时内嵌。
 
 完整清单见 [特性总览](docs/FEATURES.md)。
@@ -180,22 +180,29 @@ x-lang/
 │   ├── ast.{h,cpp}        # AST 节点体系、Visitor、JSON dump
 │   ├── compiler.{h,cpp}   # 作用域分析、闭包分析、代码生成、优化
 │   ├── ir.{h,cpp}         # 指令集、IR 数据结构、序列化、反汇编
-│   ├── value.h            # 运行时值表示（tagged union）
-│   ├── obj.{h,cpp}        # 对象模型、内建类型方法
-│   ├── vm.{h,cpp}         # 虚拟机主循环、调用、模块、生成器
+│   ├── value.h            # 运行时值表示（tagged union + 控制流哨兵）
+│   ├── obj.{h,cpp}        # 对象模型、内建类型方法、隐藏类、字典/全局表
+│   ├── vm.{h,cpp}         # 虚拟机主循环、调用链、异常传播、模块、生成器
 │   ├── jit.{h,cpp}        # JIT 引擎框架、SLJIT 翻译层、慢速路径助手
 │   ├── jit_sljit.cpp      # 唯一后端：SLJIT Assembler 实现（全平台）
-│   ├── builtins.cpp       # 内置函数与内置模块
+│   ├── alloc.cpp          # 小对象分配器（mmap 区域 + 尺寸类空闲链表）
+│   ├── builtins.cpp       # 内置函数与基础内置模块
+│   ├── stdlib.cpp         # 满血标准库模块（json/hashlib/pathlib/…）
+│   ├── sampler.cpp        # LAX_SAMPLE=1 的采样剖析器
 │   ├── ext_api.cpp        # 扩展 ABI（C 接口 + dlopen）
 │   ├── abi.h              # 对外暴露的扩展头文件
 │   └── main.cpp           # CLI 入口与打包逻辑
 ├── third_party/sljit/     # vendored SLJIT（BSD-2-Clause，四架构 JIT 后端）
+├── third_party/nlohmann/  # vendored nlohmann/json（MIT）
+├── third_party/xhash/     # 自写哈希与编码单文件库（MIT）
 ├── crosstool/             # crosstool-NG 交叉工具链构建脚本与说明
 ├── tests/                 # .x 测试脚本与 C++ 单元测试
+├── bench/                 # 性能基准（11 项 + 与 CPython 的对照驱动）
 ├── extensions/demo.cpp    # C++ 扩展示例（mathx 模块）
 ├── docs/                  # 文档中心
 │   ├── FEATURES.md        # 特性总览
 │   ├── ARCHITECTURE.md    # 架构文档
+│   ├── PERF.md            # 性能记录与 CPython 对照
 │   ├── CONTRIBUTING.md    # 贡献者文档
 │   ├── api/               # API 接口文档（只描述接口与用法）
 │   └── Achieve/           # API 实现文档（具体设计与实现）
@@ -209,6 +216,7 @@ x-lang/
 | [文档中心](docs/README.md)           | 文档导航与阅读路线       |
 | [特性总览](docs/FEATURES.md)         | 语言与运行时能力全景      |
 | [架构文档](docs/ARCHITECTURE.md)     | 编译管线、执行引擎、模块关系  |
+| [性能记录](docs/PERF.md)             | 基准数据、优化落地、与 CPython 对照 |
 | [API 总览](docs/api/README.md)     | 全部对外接口索引        |
 | [实现文档总览](docs/Achieve/README.md) | 各模块的具体实现说明      |
 | [贡献者文档](docs/CONTRIBUTING.md)    | 构建、测试、开发约定与扩展指南 |
@@ -218,6 +226,7 @@ x-lang/
 ```bash
 make test        # 完整测试：单元测试 + 功能测试 + JIT/解释器三模式一致性
 make test-unit   # 仅 C++ 单元测试
+make test-asan   # ASAN + UBSan 内存/未定义行为检测
 make test-san    # TSAN 线程安全检测（需重新编译）
 make arm / arm64 / x86-32   # 交叉编译（见下方"交叉编译"）
 make crosstool   # 用 crosstool-NG 构建交叉工具链（见 crosstool/README.md）
@@ -240,10 +249,23 @@ make crosstool   # 用 crosstool-NG 构建交叉工具链（见 crosstool/README
 ./build/native/lax run tests/del.x                # 删除语句（del 名字/属性/下标）
 ./build/native/lax run tests/genexpr.x            # 生成器表达式（惰性/短路/作用域）
 ./build/native/lax run tests/module_name.x        # 模块自省（__name__ / __file__）
+./build/native/lax run tests/bytearray.x          # 字节数组（bytearray/bytes）
+./build/native/lax run tests/random_module.x      # random 模块
+./build/native/lax run tests/comprehensive.x      # 综合覆盖
+./build/native/lax run tests/fixes.x              # 历轮修复的回归
 ```
 
 以上 `.x` 脚本全部纳入 `make test`：既跑运行时通过性（输出 `PASSED` 标记），也跑
 JIT / 解释器 / 强制预热三种模式的一致性比对。
+
+性能基准（`bench/`，与 CPython 对照的方法与数据见 [性能记录](docs/PERF.md)）：
+
+```bash
+bench/run.sh                        # lax 自身的 6 项基准
+bench/compare_py.sh                 # 11 项，lax JIT / lax 解释器 / CPython 三方交替
+ROUNDS=9 bench/compare_py.sh        # 更多轮次
+PY=/path/to/python3.12 bench/compare_py.sh   # 换 Python 版本
+```
 
 ## 交叉编译
 

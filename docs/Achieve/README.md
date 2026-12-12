@@ -24,9 +24,9 @@ IR            ir（指令集/程序结构/序列化）
 | [AST 实现](AST.md) | `ast.{h,cpp}` | 节点基类、X 宏节点清单、Visitor 双分发、反射字段、JSON dump |
 | [编译器实现](COMPILER.md) | `compiler.{h,cpp}` | 函数上下文树、作用域解析、闭包 cell/free、代码生成、import、推导式、模式匹配、优化 |
 | [IR 与序列化](IR.md) | `ir.{h,cpp}` | Op 指令集、操作数编码、IRProgram 结构、二进制序列化、反汇编 |
-| [VM 实现](VM.md) | `vm.{h,cpp}` | Frame 布局、execute 主循环、调用约定、参数绑定、生成器、模块加载、回溯 |
-| [JIT 实现（SLJIT）](JIT.md) | `jit.{h,cpp}`、`jit_sljit.cpp`、`third_party/sljit/` | 热点探测、可编译子集、SLJIT 寄存器/调用约定、慢速路径助手、语义一致性要点 |
-| [对象模型实现](OBJECTS.md) | `value.h`、`obj.{h,cpp}`、`builtins.cpp` | Value tagged union、引用计数、ObjType、方法表、内建类型方法、内置模块注册 |
+| [VM 实现](VM.md) | `vm.{h,cpp}` | Frame 布局、execute 主循环、调用链（callValueImpl/callFast/callFunction/execFrame）、参数绑定、异常传播（待传播槽 + `excMark()`）、生成器、模块加载、回溯 |
+| [JIT 实现（SLJIT）](JIT.md) | `jit.{h,cpp}`、`jit_sljit.cpp`、`third_party/sljit/` | 热点探测、可编译子集、SLJIT 寄存器/调用约定、属性/全局 IC、慢速路径助手、异常通道、语义一致性要点 |
+| [对象模型实现](OBJECTS.md) | `value.h`、`obj.{h,cpp}`、`builtins.cpp` | Value tagged union 与哨兵、引用计数、ObjType、HashIndex/GlobalTable/Shape、方法表、内建类型方法、内置模块注册 |
 | [标准库实现（满血版）](STDLIB.md) | `stdlib.cpp`、`builtins.cpp`、`third_party/nlohmann/`、`third_party/xhash/` | 单文件库选型、模块接入钩子、InstanceObj 类式对象、24 模块实现要点、四平台验证 |
 | [并发实现](CONCURRENCY.md) | `compiler.cpp`、`vm.cpp`、`obj.h/.cpp` | go/chan/select/await/defer 的编译与运行时实现、线程安全 |
 | [打包与扩展实现](PACKAGING.md) | `main.cpp`、`ext_api.cpp`、`abi.h`、`ir.cpp` | IR 序列化落盘、自拼接打包、嵌入模式启动、dlopen 与内嵌扩展 |

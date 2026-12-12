@@ -22,21 +22,32 @@ make clean && make        # 全量重建
 ## 2. 测试
 
 ```bash
-# 功能测试（应当全部通过）
-./build/lax run tests/new_features.x
-./build/lax run tests/advanced_features.x
-./build/lax run tests/full_test.x
+# 一键跑全量（含 C++ 单元测试 + 功能测试 + JIT/解释器三模式一致性）
+make test
+
+# 分档门禁
+make test-unit   # 仅 C++ 单元测试
+make test-asan   # ASAN + UBSan（内存/未定义行为）
+make test-san    # TSAN（线程安全，需重新编译）
+
+# 单独跑某个功能测试
+./build/native/lax run tests/exceptions.x
 
 # 语法冒烟测试（解析覆盖用，含故意未定义的名字，不用于通过性判断）
-./build/lax ast tests/smoke.x          # 输出 AST JSON
-./build/lax ast tests/smoke.x --disasm # 输出 IR 反汇编
+./build/native/lax ast tests/smoke.x          # 输出 AST JSON
+./build/native/lax ast tests/smoke.x --disasm # 输出 IR 反汇编
 
 # 调试选项
-./build/lax run --trace tests/full_test.x
-LAX_JIT_TRACE=1 ./build/lax run tests/full_test.x
+./build/native/lax run --trace tests/full_test.x
+LAX_JIT_TRACE=1 ./build/native/lax run tests/full_test.x
+LAX_JIT_DUMP=1 ./build/native/lax run tests/full_test.x    # JIT 编译诊断
+LAX_SAMPLE=1 ./build/native/lax run tests/full_test.x      # 1ms 采样剖析
+LAX_JIT_DENY=OP_LOAD_ATTR ./build/native/lax run tests/jit_semantics.x  # 二分定位
 ```
 
-新增测试请放在 `tests/` 下，并在提交前用上述命令验证。
+新增测试请放在 `tests/` 下，并在提交前用上述命令验证。改性能相关代码时跑
+`bench/`（见 [性能记录](PERF.md)）；改 `raise`/`except`、调用约定或 JIT 时，
+JIT 三模式一致性比对是硬性门禁。
 
 ## 3. 代码组织与职责
 
@@ -47,12 +58,15 @@ LAX_JIT_TRACE=1 ./build/lax run tests/full_test.x
 | `src/ast.{h,cpp}` | AST 节点、Visitor、反射字段、JSON dump |
 | `src/compiler.{h,cpp}` | 作用域/闭包分析、字节码生成、import、推导式、优化 |
 | `src/ir.{h,cpp}` | `Op` 枚举、IR 数据结构、序列化、反汇编 |
-| `src/value.h` | `Value` tagged union 与 `ObjType` |
-| `src/obj.{h,cpp}` | 对象结构、引用计数、内建类型方法、运算与索引 |
-| `src/vm.{h,cpp}` | `Frame`、`execute()` 主循环、调用、生成器、模块 |
-| `src/jit.{h,cpp}` | `JitEngine`、支持性检查、慢速路径辅助函数 |
+| `src/value.h` | `Value` tagged union、控制流哨兵与 `ObjType` |
+| `src/obj.{h,cpp}` | 对象结构、引用计数、隐藏类、字典/全局表、内建类型方法、运算与索引 |
+| `src/vm.{h,cpp}` | `Frame`、`execute()` 主循环、调用链、异常传播、生成器、模块 |
+| `src/jit.{h,cpp}` | `JitEngine`、支持性检查、IC 结构、慢速路径辅助函数 |
 | `src/jit_sljit.cpp` | 唯一 JIT 后端：基于 SLJIT 的 `Assembler` 实现（全架构） |
-| `src/builtins.cpp` | 内置函数与内置模块注册 |
+| `src/alloc.cpp` | 小对象分配器（mmap 区域 + 尺寸类空闲链表） |
+| `src/builtins.cpp` | 内置函数与基础内置模块注册 |
+| `src/stdlib.cpp` | 满血标准库模块（json/hashlib/pathlib/…） |
+| `src/sampler.cpp` | `LAX_SAMPLE=1` 的 PC 采样剖析器 |
 | `src/ext_api.cpp`、`abi.h` | 扩展 ABI |
 | `src/main.cpp` | CLI 与打包逻辑 |
 
@@ -62,6 +76,11 @@ LAX_JIT_TRACE=1 ./build/lax run tests/full_test.x
 
 - 所有实现位于 `namespace lax`；对外 C 接口位于 `extern "C"`。
 - 语言级错误用 `XError`（带文件/行/列），运行时错误用 `RuntimeError`。
+- **x-lang 异常不用 C++ `throw` 跨帧传播**：本帧找不到 handler 时写进
+  `VM::pendingExc` 并返回 `excMark()` 哨兵，由上一层帧接着找 handler；
+  只有穿过 C++ 助手（`callValue`）时才转回 `throw RaisedException`。
+  新增任何调用链上的传播点都必须检查 `isExcMark()`，漏掉一处就会把哨兵
+  当成普通 `Value` 传进用户代码（见 [VM 实现](Achieve/VM.md) §8.1）。
 - 字符串拼接使用 `strfmt()`；AST/IR 的字段列表与访问通过宏统一定义，避免遗漏。
 - 新指令必须同步更新：
   1. `ir.h` 的 `Op` 枚举；
@@ -103,6 +122,9 @@ LAX_JIT_TRACE=1 ./build/lax run tests/full_test.x
 - `docs/api/` 只描述**对外接口**：签名、参数、返回值、行为、示例；不要写内部实现。
 - `docs/Achieve/` 描述**具体实现**：数据结构、算法、设计取舍。
 - 新增特性时两处都要更新，保持接口与实现文档分离。
+- 性能相关的改动（基准数据、优化记录、与 CPython 的对照）写入 [性能记录](PERF.md)。
+- 改到异常传播、调用约定、JIT 时，同步检查 [VM 实现](Achieve/VM.md) §8、
+  [JIT 实现](Achieve/JIT.md) §5.1、[对象模型实现](Achieve/OBJECTS.md) §1 的哨兵说明。
 
 ## 9. 提交规范
 
@@ -111,6 +133,7 @@ LAX_JIT_TRACE=1 ./build/lax run tests/full_test.x
 ```
 x-lang: 新增 switch 语句支持
 x-lang: 修复闭包变量捕获的引用计数问题
+perf(vm,jit): raise 传播改为跨帧状态位 + 显式回退
 docs: 补充并发实现文档
 ```
 
@@ -119,5 +142,6 @@ docs: 补充并发实现文档
 ```bash
 git status --short
 make
-./build/lax run tests/full_test.x
+make test
+./build/native/lax run tests/full_test.x
 ```

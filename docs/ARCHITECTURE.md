@@ -87,24 +87,29 @@ x-lang 是一个「**编译到字节码 + 虚拟机解释 + 热点 JIT**」三�
 
 `VM::run(prog)` 建立主帧并调用 `execute()`。`execute(Frame&)` 是核心分派循环：
 
-- 每帧持有 `locals`（局部变量槽）、`cells`、`derefs`、`stack`、`ip`、`module`、`gen`（生成器挂起态）、`defers`（延迟调用）；
+- 每帧持有 `locals`（局部变量槽）、`cells`、`derefs`、`stack`、`ip`、`module`、`gen`（生成器挂起态）、`defers`（延迟调用）、`tryStack`（活动异常条目）；
 - 指令从 `fn->code[frame.ip++]` 取出，操作数由 `rdU8/rdU16/rdU32/rdI32` 读取；
 - 运算、比较、属性访问、下标等委托给 `obj.cpp` 中的通用函数；
-- 调用由 `callValue` / `callFunction` 统一处理：绑定参数、建立新帧、处理生成器、触发 JIT；
-- 异常经 `XError` / `RuntimeError` 抛出，`callStack`（`thread_local`）记录活动帧用于回溯；
+- 调用分三层：`callValueImpl`（不抛的分派核心）/ `callFast`（实参为父帧栈切片的快速路径）/ `callFunction` → `execFrame`（JIT 分派或解释执行）；`callValue` 是 `callValueImpl` 的薄包装，供 C++ 助手使用；
+- **x-lang 异常不走 C++ `throw`**：本帧找不到 handler 时把异常写进 `thread_local` 的待传播槽并返回哨兵 `excMark()`，由上一层帧接着找 handler；只有穿过 C++ 助手（`loadAttr` / `binaryOpValues` / 原生函数…）时才转回 `throw RaisedException`。理由见 [VM 实现](Achieve/VM.md) §8.1：一次 `throw` 的两阶段栈展开实测 10 万次要 224ms，改成状态位后 24ms；
+- `callStack`（`thread_local`）记录活动帧用于回溯；
 - `OP_RETURN` 前按 LIFO 执行 `defer` 列表。
 
 **帧复用。** 每次调用都新建 `Frame` 意味着 4 个 vector 的分配与释放。`callFunction` 改为从线程本地空闲帧池取帧，归还时只 `clear()`、保留 capacity（`FrameHold` 用 RAII 保证 bindArgs 抛错、JIT 报错、执行中抛异常等所有路径都会归还）。安全性依赖 `execute()` 在所有出口都把 `&frame` 从 `callStack` 弹出——帧归还时不可能还有指针指向它。
 
 ### 4.2 对象模型
 
-运行时值 `Value` 是 16 字节的 tagged union：`tag`（`NONE/BOOL/INT/FLOAT/OBJ`）+ 8 字节载荷（bool / int64 / double / `Obj*`）。标量直接内联，对象通过侵入式引用计数管理。
+运行时值 `Value` 是 16 字节的 tagged union：`tag`（`NONE/BOOL/INT/FLOAT/OBJ`）+ 8 字节载荷（bool / int64 / double / `Obj*`）。标量直接内联，对象通过侵入式引用计数管理。另有两个内部哨兵 tag：`yieldMark()`（`0xDEAD`，生成器挂起）与 `excMark()`（`0xDEAE`，待传播异常），它们不是合法的语言级值，绝不能出现在值栈或变量里。
 
-`ObjType` 定义了 str、list、tuple、dict、set、range、func、class、instance、bound method、cell、generator、iterator、file、module、code、slice、pattern、regex match、exception、token、ast node、arg parser、channel、bytearray/bytes（`ByteArrayObj`，`uint8_t` 连续存储）等对象类型。容器方法以静态表形式注册（`obj.cpp`），属性访问走统一路径。
+`ObjType` 定义了 str、list、tuple、dict、set、range、func、class、instance、bound method、cell、generator、iterator、file、module、code、slice、pattern、regex match、exception、token、ast node、arg parser、channel、task、lock、random、bytearray/bytes（`ByteArrayObj`，`uint8_t` 连续存储）等对象类型。容器方法以静态表形式注册（`obj.cpp`），属性访问走统一路径。
 
 **名字 id。** 实例属性表与模块全局表的键不是 `std::string`，而是 `internUid(name)` 得到的 32 位整数。名字在编译期就知道，`IRProgram::nameIds` 在构建/反序列化时一次性翻译，运行期 `LOAD_ATTR` / `STORE_ATTR` / `LOAD_GLOBAL` 只碰整数——不再每次重算字符串哈希、不再比较字符串。这是属性/全局访问的主要成本所在，采样证实占原运行时间 10% 以上。慢路径（反射、`getattr`、内建模块注册）仍按字符串调用，内部 intern 一次。
 
 **内建方法的单例派发。** `lst.append` 这类方法在"方法调用"语义下（`LOAD_METHOD`）不分配绑定对象：`loadAttr` 回传 `(派发函数, self)`，`CALL_METHOD` 把 `self` 作为第 0 个位置参数压入，派发函数取回后转调真实实现。派发函数按 `(类型, 方法)` 在全局开放寻址表里缓存（键是主表 `NativeMethod` 节点的地址，读路径无锁），一次分配、永久复用。值的取值语义（`x.append` 存下来再调用）仍走每次分配的 `BoundMethod`。
+
+**字典 / 集合索引：`HashIndex` 开放寻址。** `DictObj` / `SetObj` 的哈希索引不是 `unordered_map`，而是 8 字节/槽的开放寻址表（`{指纹 fp, entries 下标 idx}`），线性探测 + 墓碑。`entries` 是保序的 `vector`，插入序即遍历序（Python 惯例）。指纹只用于快速排除与定位探测起点，真正的相等判定仍对 key 做——指纹碰撞不会串键。字典/集合字面量在编译期已知元素个数，直接 `reserve`。
+
+**模块全局表：`GlobalTable` 分页稠密数组。** 键是名字 id，值放在按 uid 分页的数组里（64 项/页，页内位图区分「未定义」与「值为 None」）：命中路径 = `pages[uid>>6]` 取页 + 页内一次下标，两次访存、零比较、零哈希，且页一旦分配就不移动/不释放，所以 JIT 的全局读 IC 可以把页指针直接当缓存键比较。
 
 **实例布局：隐藏类（Shape）。** 实例不是哈希表，而是 `Shape* + 值槽数组`：
 
@@ -136,8 +141,11 @@ JIT 基于内嵌的 **SLJIT**（`third_party/sljit/`，BSD-2-Clause）。一套 
 
 - 整数/浮点标量运算、比较走 SLJIT 内联快速路径（有符号比较用 `SLJIT_SIG_*`，浮点比较用 `SLJIT_ORDERED_*` 保证 NaN 语义与解释器一致）；
 - 其余类型/对象操作通过 `lax_jit_binary` / `lax_jit_compare` 等 `extern "C"` 助手走慢速路径；
+- **属性读写走隐藏类单态 IC**（`JitAttrIC`：Shape 指针 + 槽下标），命中直接数组下标，未命中退到 `lax_jit_op` 慢路径回填；**全局读走单态 IC**（`JitGlobalIC`：模块 + 页指针 + 槽址），把 `GlobalTable` 的页指针直接当缓存键比较；
+- **引用计数内联**：生成码里直接做「读 `g_sharedRefs` → 非原子 inc/dec」的快路径，只有多线程才回调 `lax_jit_incref` / `lax_jit_release`；
+- **x-lang 异常不穿生成码**：JIT 帧没有 unwind table，助手捕获到 `RaisedException` 时写进 `g_jitRaised` 并返回 -1，生成码退出后由 `execFrame` 写进待传播槽（见 [JIT 实现](Achieve/JIT.md) §5.1）；
 - 出错时通过 `frame->ip` 查行表生成与解释器一致的回溯；
-- 32 位目标已启用 JIT：寄存器重映射 + 8 字节安全搬运 + 标量运算回退助手；仅含函数调用的函数回退解释器（ABI 交互保守处理）。goroutine 内、生成器函数同样禁用，保证正确性优先。
+- 32 位目标已启用 JIT：寄存器重映射 + 8 字节安全搬运 + 标量运算回退助手；仅含函数调用的函数回退解释器（ABI 交互保守处理）。goroutine 内、生成器函数、含异常表的函数同样禁用，保证正确性优先。
 
 语义一致性由 `make test` 的「JIT 三模式一致性」保证：同一脚本在强制 JIT（`--jit-threshold 1`）、默认、禁用 JIT 下输出必须逐字节相同。审计细节见 [JIT-AUDIT.md](Achieve/JIT-AUDIT.md)。
 
@@ -225,4 +233,7 @@ common.h ──▶ lexer.h ──▶ parser.h ──▶ ast.h
 - `lexer/parser/ast`：前端
 - `compiler`：中端
 - `vm/jit/jit_sljit.cpp`：SLJIT 单后端（third_party/sljit/）
+- `alloc`：小对象分配器（mmap 区域 + 尺寸类空闲链表，sanitizer 构建下自动关闭）
+- `stdlib`：满血标准库模块（nlohmann/json、xhash）
 - `builtins/ext_api/main`：外围设施
+- `sampler`：`LAX_SAMPLE=1` 的 1ms PC 采样剖析
